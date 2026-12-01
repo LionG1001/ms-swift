@@ -55,7 +55,7 @@ bash launch.sh --dry-run hostfile
 bash launch.sh hostfile
 ```
 
-模板选择原生 ACE、TP1/PP4/CP1/EP4、MBS1/GBS64、20 步。ACE 每个 EP 组使用一个 16,384-token 缓冲，`QWEN36_SWIFT_DEPS` 填 qwen-vl-utils 路径即可。训练 worker 设置 `PYTORCH_MUSA_ALLOC_CONF=expandable_segments:True`，用于缓解显存碎片，实际值记录在 `source.node*.log`。
+模板选择原生 ACE、TP1/PP4/CP1/EP4、10/11/11/8 切层、MBS1/GBS128、packed KKT 和 20 步，复跑 8.406% MFU 的配置。ACE 每个 EP 组使用一个 16,384-token 缓冲，`QWEN36_SWIFT_DEPS` 填 qwen-vl-utils 路径即可。训练 worker 设置 `PYTORCH_MUSA_ALLOC_CONF=expandable_segments:True`，用于缓解显存碎片，实际值记录在 `source.node*.log`。
 
 启动后看控制端打印的 `run_dir`。复核 `train.node*.log`、`launcher.node*.exit` 和 `summary.json`。两个节点均退出 0 且汇总通过时，控制端退出 0。验收配方关闭 checkpoint 保存，`summary.json` 记录逐 rank 的 ACE 派发和合并、训练 loss 与 grad norm、有效和监督 token 吞吐，以及 PyTorch 峰值分配和保留显存。
 
@@ -68,18 +68,23 @@ MFU 按有效输入和原始注意力段长度估算模型 FLOPs，分母为每�
 | PP4/EP4，ACE，GBS64 | 20 步，第 11–20 步 | 34.26 | 30,496 | 6.86% | 72.72 GiB |
 | PP4/EP4，ACE 加 packed KKT，GBS64 | 20 步，第 11–20 步 | 31.72 | 32,941 | 7.41% | 72.51 GiB |
 | PP4/EP4，ACE，GBS128 | 8 步，第 3–8 步 | 63.51 | 32,900 | 7.40% | 72.59 GiB |
+| PP4/EP4，ACE 加 packed KKT，10/10/10/10，GBS128 | 20 步，第 11–20 步 | 58.82 | 35,529 | 7.991% | 72.85 GiB |
+| PP4/EP4，ACE 加 packed KKT，10/11/11/8，GBS128 | 20 步，第 11–20 步 | 55.92 | 37,372 | **8.406%** | 65.92 GiB |
 | PP1/EP8，ACE，GBS64，BF16 主梯度，分块词表 CE | 5 步，第 3–5 步 | 27.68 | 37,742 | 8.49% | 79.83 GiB |
 
 - **DeepEP ACE。** `megatron_ace_capacity.py` 在首次创建缓冲前统一各 rank 的容量。GBS64 的 20 步验收中，16 个 rank 合计完成 153,600 次 dispatch 和同样多的 combine。
 - **监督位置词表投影与分块 CE。** `megatron_sparse_sft_head.py` 只投影监督位置。可选 `QWEN36_TILED_VOCAB_CE=1` 使用 `megatron_tiled_vocab_cross_entropy.py`，按块用 FP32 做 logsumexp，反向按块写 BF16 梯度，避免整块 FP32 logits。真实词表大小、12,000 个监督位置的算子对照中，loss 最大绝对差为 `1.91e-6`，额外分配峰值从 22.20 GiB 降到 5.55 GiB。PP1 的 16 个 rank 共命中分块 CE 320 次。
 - **FLA packed KKT。** `benchmark_fla.py` 在 packed BF16 输入上用分离 KKT 路径处理原始段边界。真实 16K GDN 输入的前反向耗时从 88.64 ms 降到 80.05 ms，最大梯度相对 L2 误差 0.206%。加入原生 ACE GBS64 配方后，20 步对照吞吐提高 8.02%，20 步最大 loss 绝对差 0.000797。用 hostfile 的 `# env QWEN36_FLA_PACKED_KKT=1` 启用。[FLA 官方 GDN 实现](https://github.com/fla-org/flash-linear-attention/blob/main/fla/ops/gated_delta_rule/chunk.py)
+- **流水线切层。** `prepare_insqa_megatron.py` 将末段的两层分别移到中间两段。与同样 GBS128、相同 20 步日程的 10/10/10/10 配方相比，吞吐提高 5.19%，最紧卡峰值减少 6.93 GiB。320 条逐 rank 步记录及四个首批次指纹一致，最大 loss 绝对差 0.000349。
 
-复跑 8.49% 短测时，在另一份 hostfile 中设置下面四行，再用同一个 `bash launch.sh hostfile` 启动。此配置的显存余量约 0.17 GiB。
+复跑 8.49% 短测时，在另一份 hostfile 中将相应设置改成下面的值，再用同一个 `bash launch.sh hostfile` 启动。此配置的显存余量约 0.17 GiB。
 
 ```text
 # env QWEN36_SFT_PROFILE=pp1ep8
 # env QWEN36_MAIN_GRADS_DTYPE=bf16
 # env QWEN36_TILED_VOCAB_CE=1
+# env QWEN36_GLOBAL_BATCH=64
+# env QWEN36_FLA_PACKED_KKT=0
 # env QWEN36_TRAIN_STEPS=5
 ```
 

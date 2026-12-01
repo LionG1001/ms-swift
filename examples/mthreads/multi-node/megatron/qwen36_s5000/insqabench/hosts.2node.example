@@ -12,6 +12,9 @@
 # env PYTORCH_JIT=0
 # env QWEN36_EXPERT_TRANSPORT=ace
 # env QWEN36_ACE_TOKEN_CAPACITY=16384
+# env QWEN36_SFT_PROFILE=pp4ep4-tail8
+# env QWEN36_GLOBAL_BATCH=128
+# env QWEN36_FLA_PACKED_KKT=1
 
 # By default the launcher reads data/InsQABench.5feac38b/commonsense_train.json
 # under QWEN36_ROOT. For a different shared path add INSQABENCH_TRAIN_FILE
