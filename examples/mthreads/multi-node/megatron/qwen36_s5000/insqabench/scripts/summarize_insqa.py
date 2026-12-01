@@ -1,0 +1,133 @@
+#!/usr/bin/env python3
+"""Verify a packed InsQABench run and calculate MFU from observed segment lengths."""
+
+import argparse
+import json
+from collections import Counter, defaultdict
+from pathlib import Path
+
+from datacomp_bridge_flops import estimate_model_flops
+from summarize_megatron_sft import summarize
+
+
+def summarize_packed_sft(run):
+    argv = (run / "argv.txt").read_text().splitlines()
+    args = dict(zip(argv[::2], argv[1::2], strict=True))
+    steps = int(args["--train_iters"])
+    length = int(args["--packing_length"])
+    if args["--packing"] != "true" or length != 16384:
+        raise ValueError("Expected 16K packed InsQABench SFT.")
+    warmup = steps - 10 if steps >= 20 else min(2, steps - 1)
+    result = summarize(run, warmup)
+    rows = []
+    attention, head = Counter(), Counter()
+    deepep = {"deepep": {}, "ace": {}}
+    deepep_events = {"deepep_backend": "deepep", "deepep_ace_backend": "ace"}
+    stages = defaultdict(list)
+    recompute_by_rank = {}
+    kkt_by_rank = {}
+    manifest_path = run / "data-manifest.json"
+    manifest = json.loads(manifest_path.read_text()) if manifest_path.is_file() else {}
+    requested_layers = manifest.get("stage_recompute_layers")
+    for rank in range(result["world_size"]):
+        events = [json.loads(line) for line in (run / f"megatron.rank{rank}.jsonl").read_text().splitlines()]
+        step_rows = [row for row in events if row["event"] == "step_end"]
+        rows.append(step_rows)
+        group = next(row for row in events if row["event"] == "parallel_groups")
+        stage = group["pipeline_ranks"].index(rank)
+        memory = {
+            "rank": rank,
+            "peak_allocated_gib": max(row["peak_allocated_bytes"] for row in step_rows) / 2**30,
+            "peak_reserved_gib": max(row["peak_reserved_bytes"] for row in step_rows) / 2**30,
+        }
+        if "allocated_bytes" in step_rows[-1]:
+            memory.update(final_allocated_gib=step_rows[-1]["allocated_bytes"] / 2**30,
+                          final_reserved_gib=step_rows[-1]["reserved_bytes"] / 2**30)
+        stages[stage].append(memory)
+        for event in events:
+            if event["event"] == "attention_backend":
+                attention.update({k: v for k, v in event.items() if k != "event"})
+            if event["event"] == "sparse_sft_head_backend":
+                head.update({k: v for k, v in event.items() if k != "event"})
+                if manifest.get("tiled_vocab_ce") and event.get("tiled_ce", 0) != event.get("sparse", 0):
+                    raise ValueError(f"Tiled cross-entropy was skipped on output rank {rank}.")
+            if event["event"] in deepep_events:
+                backend = deepep_events[event["event"]]
+                deepep[backend][rank] = {op: event.get(op, 0) for op in ("dispatch", "combine")}
+            if event["event"] == "stage_recompute":
+                if event["stage"] != stage:
+                    raise ValueError(f"Recompute stage disagrees with the pipeline group on rank {rank}.")
+                recompute_by_rank[rank] = event["layers"]
+            if event["event"] == "gdn_kkt_backend":
+                kkt_by_rank[rank] = {key: value for key, value in event.items() if key != "event"}
+        if requested_layers and recompute_by_rank.get(rank) != requested_layers[stage]:
+            raise ValueError(f"Stage recompute was not confirmed on rank {rank}.")
+        if manifest.get("packed_separate_kkt"):
+            counts = kkt_by_rank.get(rank, {})
+            if not counts.get("separate_packed") or counts.get("native"):
+                raise ValueError(f"Packed KKT was missing or fell back on rank {rank}: {counts}")
+    if not attention["packed_sdpa"] or attention["fallback"] or not head["sparse"] or head["native"]:
+        raise ValueError("Expected packed SDPA and the supervised-token vocabulary projection.")
+    if manifest.get("tiled_vocab_ce") and head["tiled_ce"] != head["sparse"]:
+        raise ValueError("Expected tiled cross-entropy for all supervised projections.")
+    for group in zip(*rows, strict=True):
+        if (sum(row["packed_batches"] for row in group) != result["global_batch"]
+                or sum(row["padded_input_tokens"] for row in group) != result["global_batch"] * length):
+            raise ValueError("Incomplete packed batch or fixed-length slots.")
+
+    measured = [row for rank in rows for row in rank[warmup:]]
+    packs = sum(row["packed_batches"] for row in measured)
+    tokens = result["global_non_padding_input_tokens"]
+    squared_lengths = sum(row["packed_attention_tokens_squared"] for row in measured)
+    model = json.loads((run / "sft-model-config.json").read_text())
+    text = model["text_config"]
+    query_width = text["num_attention_heads"] * text["head_dim"]
+    full_layers = text["layer_types"].count("full_attention")
+    flops = estimate_model_flops(model, padded_tokens=tokens, length=length,
+                                patches=0, patches_squared=0, merged_tokens=0, mtp_layers=0)
+    # Replace the dense attention term with the sum over original query/answer segments.
+    flops += 6 * query_width * full_layers * (squared_lengths - tokens * length)
+    model_tflops = flops / result["window_seconds"] / result["world_size"] / 1e12
+    transport = "alltoall"
+    if args["--moe_enable_deepep"] == "true":
+        ace_flags = []
+        for node in range(2):
+            source = run / f"source.node{node}.log"
+            flags = [line.split("=", 1)[1] for line in source.read_text().splitlines()
+                     if line.startswith("USE_DEEPEP_ACE=")]
+            if flags not in (["0"], ["1"]):
+                raise ValueError(f"Missing or invalid DeepEP ACE setting in {source.name}.")
+            ace_flags.extend(flags)
+        if ace_flags[0] != ace_flags[1]:
+            raise ValueError("Inconsistent DeepEP ACE settings in the node logs.")
+        transport = "ace" if ace_flags[0] == "1" else "deepep"
+        counts = deepep[transport]
+        if len(counts) != result["world_size"] or any(
+            row["dispatch"] <= 0 or row["combine"] <= 0 for row in counts.values()
+        ):
+            raise ValueError(f"{transport} dispatch and combine were not confirmed on all ranks.")
+    result.update(
+        completed_steps=steps,
+        expert_transport=transport,
+        expert_transport_calls_by_rank=deepep.get(transport, {}),
+        bridge_style_text_model_tflops_per_gpu=model_tflops,
+        bridge_style_text_mfu_percent_at_500_tflops=model_tflops / 5,
+        packing_fill_fraction=tokens / (packs * length),
+        mean_valid_tokens_per_pack=tokens / packs,
+        longest_pack=max(row["longest_pack"] for row in measured),
+        longest_attention_segment=max(row["longest_attention_segment"] for row in measured),
+        packed_sdpa=attention["packed_sdpa"],
+        sparse_vocab_projection=dict(head),
+        device_memory_by_pipeline_stage=dict(sorted(stages.items())),
+        main_grads_dtype=args.get("--main_grads_dtype", "fp32"),
+        recompute_method=args["--recompute_method"],
+        recompute_layers_by_rank=recompute_by_rank,
+        gdn_kkt_by_rank=kkt_by_rank,
+    )
+    return result
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("run", type=Path)
+    print(json.dumps(summarize_packed_sft(parser.parse_args().run), indent=2, allow_nan=False))

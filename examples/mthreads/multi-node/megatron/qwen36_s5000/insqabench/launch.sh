@@ -1,0 +1,340 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+    cat <<'EOF'
+Usage: bash launch.sh HOSTFILE
+       bash launch.sh [--dry-run] [--steps N] [--global-batch N]
+                      [--profile pp4ep4|pp4ep4-tail8|pp2ep8|pp1ep8] [--main-grads-dtype fp32|bf16]
+                      [--expert-transport deepep|alltoall|ace] [--profile-step N] HOSTFILE
+
+Runs Qwen3.6-35B-A3B BF16 SFT on the original InsQABench commonsense split.
+Defaults: two nodes, 16K packing, PP4/EP4, MBS1, GBS64, ordinary DeepEP, 20 steps.
+Use hosts.2node.example for the hostfile format and runtime settings.
+Use --dry-run to show resolved settings without contacting the cluster.
+Optional experiments: QWEN36_STAGE_RECOMPUTE_LAYERS=10,9,9,10 or QWEN36_FLA_PACKED_KKT=1.
+Use QWEN36_TILED_VOCAB_CE=1 to try the memory-bounded BF16 vocabulary loss.
+EOF
+}
+
+die() { printf 'InsQABench: %s\n' "$*" >&2; exit 1; }
+
+dry_run=0 steps= global= transport= profile= grads= profile_step=0
+while (( $# )); do
+    case $1 in
+        --help|-h) usage; exit 0 ;;
+        --dry-run) dry_run=1; shift ;;
+        --steps|--global-batch|--expert-transport|--profile|--main-grads-dtype|--profile-step)
+            (( $# >= 2 )) || die "Missing value for $1."
+            [[ -n $2 ]] || die "Empty value for $1."
+            case $1 in
+                --steps) steps=$2 ;;
+                --global-batch) global=$2 ;;
+                --expert-transport) transport=$2 ;;
+                --profile) profile=$2 ;;
+                --main-grads-dtype) grads=$2 ;;
+                --profile-step) profile_step=$2 ;;
+            esac
+            shift 2 ;;
+        --*) die "Unknown option: $1." ;;
+        *) break ;;
+    esac
+done
+[[ $# == 1 ]] || { usage >&2; exit 2; }
+hostfile=$1
+[[ -f $hostfile && -r $hostfile ]] || die "Cannot read hostfile: $hostfile"
+
+hosts=() pods=()
+declare -A seen_hosts=() seen_pods=() seen_settings=()
+host_pattern='^[[:space:]]*([0-9]{1,3}(\.[0-9]{1,3}){3})[[:space:]]+slots=8[[:space:]]+#[[:space:]]+pod=([a-z0-9]([-a-z0-9]*[a-z0-9])?)[[:space:]]*$'
+env_pattern='^[[:space:]]*#[[:space:]]+env[[:space:]]+([A-Z][A-Z0-9_]*)=([-a-zA-Z0-9_./:+,]+)[[:space:]]*$'
+env_prefix='^[[:space:]]*#[[:space:]]+env([[:space:]]|$)'
+line_no=0
+while IFS= read -r line || [[ -n $line ]]; do
+    (( line_no += 1 ))
+    line=${line%$'\r'}
+    if [[ $line =~ $env_prefix ]]; then
+        [[ $line =~ $env_pattern ]] || die "$hostfile:$line_no: expected '# env KEY=value' with a literal value."
+        key=${BASH_REMATCH[1]} value=${BASH_REMATCH[2]}
+        case $key in
+            QWEN36_ROOT|QWEN36_MODEL_DIR|QWEN36_MEGATRON_STACK|QWEN36_SWIFT_DEPS|QWEN36_K8S_NAMESPACE|\
+            QWEN36_K8S_DEPLOYMENT|QWEN36_IMAGE_DIGEST|INSQABENCH_TRAIN_FILE|MCCL_SOCKET_IFNAME|MASTER_PORT|\
+            BENCHMARK_TIMEOUT_SECONDS|PYTORCH_JIT|QWEN36_SFT_PROFILE|QWEN36_EXPERT_TRANSPORT|QWEN36_ACE_TOKEN_CAPACITY|QWEN36_MAIN_GRADS_DTYPE|\
+            QWEN36_GLOBAL_BATCH|QWEN36_TRAIN_STEPS|\
+            QWEN36_STAGE_RECOMPUTE_LAYERS|QWEN36_FLA_PACKED_KKT|QWEN36_CAPTURE_PACKED_GDN|QWEN36_TILED_VOCAB_CE) ;;
+            *) die "$hostfile:$line_no: unknown runtime setting $key." ;;
+        esac
+        [[ ! ${seen_settings[$key]+x} ]] || die "$hostfile:$line_no: duplicate runtime setting $key."
+        seen_settings[$key]=1
+        if [[ ! -v $key ]]; then printf -v "$key" '%s' "$value"; fi
+        continue
+    fi
+    [[ $line =~ ^[[:space:]]*(#.*)?$ ]] && continue
+    [[ $line =~ $host_pattern ]] || die "$hostfile:$line_no: expected 'IPv4 slots=8 # pod=NAME'."
+    host=${BASH_REMATCH[1]} pod=${BASH_REMATCH[3]}
+    IFS=. read -r -a octets <<< "$host"
+    for octet in "${octets[@]}"; do
+        [[ $octet == 0 || $octet != 0* ]] && (( octet <= 255 )) || die "$hostfile:$line_no: invalid IPv4 address $host."
+    done
+    [[ ! ${seen_hosts[$host]+x} && ! ${seen_pods[$pod]+x} ]] || die "$hostfile:$line_no: duplicate host or Pod."
+    seen_hosts[$host]=1 seen_pods[$pod]=1
+    hosts+=("$host") pods+=("$pod")
+done < "$hostfile"
+(( ${#hosts[@]} == 2 )) || die "$hostfile: expected exactly two 8-GPU hosts."
+
+script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+common="$script_dir/../datacomp/scripts"
+sft_common="$script_dir/../synthetic_sft/entry/common"
+root=${QWEN36_ROOT:-/workspace/qwen36}
+root=${root%/}
+model=${QWEN36_MODEL_DIR:-"$root/models/Qwen3.6-35B-A3B"}
+dataset=${INSQABENCH_TRAIN_FILE:-"$root/data/InsQABench.5feac38b/commonsense_train.json"}
+stack=${QWEN36_MEGATRON_STACK:-/home/deepseekv4}
+deps=${QWEN36_SWIFT_DEPS:-"$root/deps/qwen-vl-utils:$root/deps/fla"}
+namespace=${QWEN36_K8S_NAMESPACE:-default}
+deployment=${QWEN36_K8S_DEPLOYMENT:-qwen36-train}
+digest=${QWEN36_IMAGE_DIGEST:-sha256:c1405d589ddd4812dc30f355e5dd3efe569e21e563271e91e0c4a37355d1a37f}
+iface=${MCCL_SOCKET_IFNAME:-bond0}
+port=${MASTER_PORT:-29659}
+timeout=${BENCHMARK_TIMEOUT_SECONDS:-3600}
+stage_recompute=${QWEN36_STAGE_RECOMPUTE_LAYERS:-}
+packed_kkt=${QWEN36_FLA_PACKED_KKT:-0}
+capture_gdn=${QWEN36_CAPTURE_PACKED_GDN:-0}
+tiled_vocab_ce=${QWEN36_TILED_VOCAB_CE:-0}
+steps=${steps:-${QWEN36_TRAIN_STEPS:-20}}
+global=${global:-${QWEN36_GLOBAL_BATCH:-64}}
+profile=${profile:-${QWEN36_SFT_PROFILE:-pp4ep4}}
+transport=${transport:-${QWEN36_EXPERT_TRANSPORT:-deepep}}
+grads=${grads:-${QWEN36_MAIN_GRADS_DTYPE:-fp32}}
+[[ $grads == fp32 || $grads == bf16 ]] || die "--main-grads-dtype must be fp32 or bf16."
+case $profile in
+    pp4ep4|pp4ep4-tail8) dp=4; trace_ranks=0,4,8,12 ;;
+    pp2ep8) dp=8; trace_ranks=0,8 ;;
+    pp1ep8) dp=16; trace_ranks=0 ;;
+    *) die "--profile must be pp4ep4, pp4ep4-tail8, pp2ep8 or pp1ep8." ;;
+esac
+for path in "$root" "$model" "$dataset" "$stack"; do
+    [[ $path =~ ^/[-a-zA-Z0-9_./+]+$ ]] || die "Expected an absolute shared or container path: $path"
+done
+[[ $deps =~ ^/[-a-zA-Z0-9_./+]+(:/[-a-zA-Z0-9_./+]+)*$ ]] ||
+    die "QWEN36_SWIFT_DEPS must be a colon-separated list of absolute paths."
+for name in "$namespace" "$deployment"; do
+    [[ $name =~ ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$ ]] || die "Invalid namespace or Deployment name: $name"
+done
+[[ $digest =~ ^sha256:[a-f0-9]{64}$ ]] || die "Invalid image digest."
+[[ $steps =~ ^[1-9][0-9]{0,7}$ ]] || die "--steps must be a positive integer."
+[[ $global =~ ^[1-9][0-9]{0,7}$ ]] && (( global % dp == 0 )) ||
+    die "--global-batch must be a positive multiple of $dp for $profile."
+[[ $port =~ ^[1-9][0-9]{0,4}$ ]] && (( port <= 65535 )) ||
+    die "MASTER_PORT must be between 1 and 65535."
+[[ $timeout =~ ^[1-9][0-9]{0,7}$ ]] && (( timeout >= 60 )) ||
+    die "BENCHMARK_TIMEOUT_SECONDS must be at least 60."
+[[ $profile_step =~ ^(0|[1-9][0-9]{0,7})$ ]] && (( profile_step <= steps )) ||
+    die "The profile step must be between zero and the total number of steps."
+if [[ -n $stage_recompute ]]; then
+    [[ $stage_recompute =~ ^(1[01]|[0-9])(,(1[01]|[0-9])){3}$ ]] ||
+        die "QWEN36_STAGE_RECOMPUTE_LAYERS needs four comma-separated counts from 0 to 11."
+    case $profile in
+        pp4ep4) max_layers=(10 10 10 10) ;;
+        pp4ep4-tail8) max_layers=(10 11 11 8) ;;
+        *) die "Stage recompute overrides require a PP4 profile." ;;
+    esac
+    IFS=, read -r -a replay_layers <<< "$stage_recompute"
+    for stage in "${!max_layers[@]}"; do
+        (( replay_layers[stage] <= max_layers[stage] )) ||
+            die "Recompute count exceeds the decoder layer count for stage $stage."
+    done
+fi
+[[ $packed_kkt =~ ^[01]$ && $capture_gdn =~ ^[01]$ ]] ||
+    die "QWEN36_FLA_PACKED_KKT and QWEN36_CAPTURE_PACKED_GDN each accept 0 or 1."
+[[ $tiled_vocab_ce =~ ^[01]$ ]] || die "QWEN36_TILED_VOCAB_CE accepts 0 or 1."
+if [[ -v PYTORCH_JIT && ! $PYTORCH_JIT =~ ^[01]$ ]]; then
+    die "PYTORCH_JIT accepts 0 or 1."
+fi
+if (( capture_gdn && (steps != 1 || packed_kkt || profile_step) )) || [[ $capture_gdn == 1 && -n $stage_recompute ]]; then
+    die "Packed GDN capture requires --steps 1 and the default recompute and KKT paths, with profiling off."
+fi
+trace=0
+if (( profile_step )); then trace=1; fi
+case $transport in
+    alltoall|deepep) use_ace=0; capacity=0 ;;
+    ace)
+        use_ace=1
+        capacity=${QWEN36_ACE_TOKEN_CAPACITY:-32768}
+        [[ $capacity =~ ^[1-9][0-9]{0,7}$ ]] && (( capacity >= 16384 )) ||
+            die "ACE capacity must cover one 16K pack."
+        ;;
+    *) die "Expected alltoall, deepep or ace expert transport." ;;
+esac
+
+# Keep the bundle list here so a dry run can catch an incomplete checkout.
+config="$script_dir/configs/insqa-megatron-sft.argv"
+worker_sources=(
+    "$common/benchmark_fla.py"
+    "$common/benchmark_megatron_sft.py"
+    "$common/datacomp_bridge_flops.py"
+    "$common/megatron_ace_capacity.py"
+    "$common/megatron_loss_reporting.py"
+    "$common/megatron_musa_sdpa.py"
+    "$common/megatron_musa_stream_autotune.py"
+    "$common/megatron_te_permutation_prefix.py"
+    "$common/megatron_weighted_swiglu.py"
+    "$common/profile_megatron_step.py"
+    "$common/run_pod_megatron_benchmark.sh"
+    "$common/summarize_megatron_sft.py"
+    "$sft_common/megatron_sparse_sft_head.py"
+    "$script_dir/scripts/prepare_insqa_megatron.py"
+    "$script_dir/scripts/summarize_insqa.py"
+)
+if (( capture_gdn )); then worker_sources+=("$script_dir/scripts/probe_packed_kkt.py"); fi
+if (( tiled_vocab_ce )); then worker_sources+=("$sft_common/megatron_tiled_vocab_cross_entropy.py"); fi
+for file in "$config" "${worker_sources[@]}"; do
+    [[ -f $file && -r $file ]] || die "Missing source file: $file. Restore the full example or extract the source backup."
+done
+
+printf 'mode=sft profile=%s world_size=16 seq_length=16384 micro_batch=1 global_batch=%s steps=%s expert_transport=%s ace_capacity=%s profile_step=%s master=%s:%s\n' \
+    "$profile" "$global" "$steps" "$transport" "$capacity" "$profile_step" "${hosts[0]}" "$port"
+printf 'deployment=%s/%s\nimage_digest=%s\nshared_root=%s\nmodel=%s\ndataset=%s\n' \
+    "$namespace" "$deployment" "$digest" "$root" "$model" "$dataset"
+printf 'stage_recompute=%s packed_kkt=%s capture_packed_gdn=%s\n' "${stage_recompute:-uniform}" "$packed_kkt" "$capture_gdn"
+printf 'main_grads_dtype=%s tiled_vocab_ce=%s\n' "$grads" "$tiled_vocab_ce"
+if [[ -v PYTORCH_JIT ]]; then printf 'pytorch_jit=%s\n' "$PYTORCH_JIT"; fi
+for rank in "${!pods[@]}"; do
+    printf 'node_rank=%s host=%s pod=%s/%s\n' "$rank" "${hosts[$rank]}" "$namespace" "${pods[$rank]}"
+done
+if (( dry_run )); then exit 0; fi
+
+command -v kubectl >/dev/null || die "kubectl is required on the control host."
+kube=(kubectl -n "$namespace")
+uid=$("${kube[@]}" get deployment "$deployment" --request-timeout=10s -o 'jsonpath={.metadata.uid}') ||
+    die "Cannot read Deployment $namespace/$deployment. Check kubectl context and hostfile settings."
+identity_path='{.status.phase}|{.status.conditions[?(@.type=="Ready")].status}|{.spec.hostNetwork}|{.status.podIP}|{.status.hostIP}|{.status.containerStatuses[?(@.name=="main")].imageID}|{.metadata.deletionTimestamp}'
+for rank in "${!pods[@]}"; do
+    pod=${pods[$rank]} host=${hosts[$rank]}
+    identity=$("${kube[@]}" get pod "$pod" --request-timeout=10s -o "jsonpath=$identity_path") ||
+        die "Cannot read Pod $namespace/$pod. Refresh the hostfile from kubectl get pods -o wide."
+    [[ $identity == "Running|True|true|$host|$host|"*"$digest|" ]] || die "Pod readiness, host identity or image changed: $pod."
+    owner=$("${kube[@]}" get pod "$pod" --request-timeout=10s -o 'jsonpath={.metadata.ownerReferences[?(@.controller==true)].name}')
+    [[ -n $uid && -n $owner ]] || die "Missing workload owner for $pod."
+    actual_uid=$("${kube[@]}" get rs "$owner" --request-timeout=10s -o 'jsonpath={.metadata.ownerReferences[?(@.controller==true)].uid}')
+    [[ $actual_uid == "$uid" ]] || die "Pod $pod does not belong to deployment $deployment."
+    "${kube[@]}" exec "$pod" -c main -- bash -ec '
+        die() { printf "%s\n" "$*" >&2; exit 1; }
+        test "$(cat "$1/download/verify.exit")" = 0 || die "Missing verified model marker under $1/download."
+        test -r "$2/config.json" && test -r "$2/model.safetensors.index.json" || die "Model files not found: $2"
+        test -r "$3" || die "InsQABench training file not found: $3"
+        test -w "$1/runs" || die "Create a writable shared run directory: $1/runs"
+        IFS=: read -r -a paths <<< "$4"
+        for path in "${paths[@]}"; do test -d "$path" || die "Missing Python dependency directory: $path"; done
+        for repo in ms-swift Megatron-LM mcore-bridge megatron-lm-musa-patch; do
+            git -C "$9/$repo" rev-parse --verify HEAD >/dev/null || die "Missing framework checkout: $9/$repo"
+        done
+        ip -4 -o addr show dev "$5" | grep -Fq -- " $6/" || die "Host IP $6 not found on network interface $5."
+        gmi=$(mthreads-gmi)
+        test "$(grep -Ec "^[[:space:]]*[0-9]+[[:space:]]+[^[:space:]]+.*\|[0-9A-Fa-f:]+\.0[[:space:]]*\|" <<< "$gmi")" = 8 ||
+            die "Expected eight visible MUSA cards."
+        grep -Fq "No running processes found" <<< "$gmi" || die "The Pod already has a GPU process."
+        flock -n /tmp/gl-qwen36-benchmark.lock true || die "Another benchmark is starting or running in this Pod."
+        if [[ $7 == 0 ]]; then
+            listeners=$(ss -H -ltn "( sport = :$8 )")
+            test -z "$listeners" || die "Rendezvous port $8 is in use. Set MASTER_PORT in the hostfile."
+        fi
+    ' bash "$root" "$model" "$dataset" "$deps" "$iface" "$host" "$rank" "$port" "$stack" ||
+        die "Preflight failed in $namespace/$pod. See the check above."
+done
+
+client_logs=$(mktemp -d "${TMPDIR:-/tmp}/insqabench-megatron-client.XXXXXXXX")
+bundle="$client_logs/bundle"
+mkdir -p "$bundle/scripts" "$bundle/configs"
+# Send the same source to both Pods through their shared run directory.
+cp "${worker_sources[@]}" "$bundle/scripts/"
+cp "$config" "$bundle/configs/"
+archive="$client_logs/entry.tar.gz"
+tar -C "$bundle" -czf "$archive" scripts configs
+checksum=$(sha256sum "$archive")
+checksum=${checksum%% *}
+run=$("${kube[@]}" exec -i "${pods[0]}" -c main -- bash -ec '
+    staging=$(mktemp -d "$1/runs/qwen36-megatron.XXXXXXXX")
+    cat > "$staging/entry.tar.gz"
+    printf "%s  %s\n" "$2" "$staging/entry.tar.gz" | sha256sum -c >&2
+    tar -xzf "$staging/entry.tar.gz" -C "$staging"
+    python3 "$staging/scripts/prepare_insqa_megatron.py" --source "$3" --model "$4" \
+        --base-argv "$staging/configs/insqa-megatron-sft.argv" --run-dir "$staging/train" \
+        --profile "${10}" --main-grads-dtype "${11}" --steps "$5" --micro-batch 1 --global-batch "$6" \
+        --length 16384 --packing 1 --expert-transport "$7" --stage-recompute "$8" --packed-kkt "$9" --tiled-vocab-ce "${12}"
+' bash "$root" "$checksum" "$dataset" "$model" "$steps" "$global" "$transport" "$stage_recompute" "$packed_kkt" "$profile" "$grads" "$tiled_vocab_ce" < "$archive") ||
+    die "Could not stage the source or prepare $dataset. See the error above."
+[[ $run == "$root"/runs/qwen36-megatron.*/train && $run != *$'\n'* ]] || die "Unexpected run directory."
+scripts="${run%/train}/scripts"
+for pod in "${pods[@]}"; do
+    "${kube[@]}" exec "$pod" -c main -- bash -ec '
+        printf "%s  %s\n" "$1" "$2/../entry.tar.gz" | sha256sum -c
+        sha256sum -c "$2/dataset.sha256"
+    ' bash "$checksum" "$run"
+done
+
+printf 'run_dir=%s\nclient_logs=%s\n' "$run" "$client_logs"
+worker_env=(
+    MASTER_ADDR="${hosts[0]}" MASTER_PORT="$port" MCCL_SOCKET_IFNAME="$iface"
+    BENCHMARK_TIMEOUT_SECONDS="$timeout" QWEN36_NUM_NODES=2 QWEN36_MEGATRON_STACK="$stack"
+    QWEN36_SWIFT_DEPS="$deps" QWEN36_REQUIRE_FLA=1 QWEN36_TRAINING_MODE=sft
+    TORCH_COMPILE_DISABLE=1 QWEN36_MUSA_STREAM_AUTOTUNE=1
+    QWEN36_MUSA_SDPA=1 QWEN36_DEFER_LOSS_REPORTING=1 QWEN36_WEIGHTED_SWIGLU=1
+    QWEN36_FLA_GATED_RMSNORM=1 QWEN36_FLA_SHORT_CONV=1 QWEN36_FLA_GROUPED_GDN=1
+    QWEN36_FLA_SEPARATE_KKT=1 QWEN36_TE_PERMUTATION_PREFIX=1
+    QWEN36_STAGE_RECOMPUTE_LAYERS="$stage_recompute" QWEN36_FLA_PACKED_KKT="$packed_kkt"
+    QWEN36_CAPTURE_PACKED_GDN="$capture_gdn"
+    QWEN36_SPARSE_SFT_HEAD=1 QWEN36_FINGERPRINT_BATCH=1
+    QWEN36_TILED_VOCAB_CE="$tiled_vocab_ce"
+    USE_DEEPEP_ACE="$use_ace" QWEN36_ACE_TOKEN_CAPACITY="$capacity" DEEPEP_ACE_NUM_BUFFERS=1
+    QWEN36_PROFILE_STEP="$profile_step" QWEN36_PROFILE_RANKS="$trace_ranks"
+    QWEN36_PROFILE_PACKED_SFT="$trace" QWEN36_PROFILE_EXPERT_GEMM="$trace" QWEN36_PROFILE_PIPELINE_P2P="$trace"
+    QWEN36_PROFILE_DEEPEP_ACE="$((trace * use_ace))"
+)
+if [[ -v PYTORCH_JIT ]]; then worker_env+=(PYTORCH_JIT="$PYTORCH_JIT"); fi
+pids=()
+for rank in "${!pods[@]}"; do
+    "${kube[@]}" exec "${pods[$rank]}" -c main -- env "${worker_env[@]}" \
+        bash "$scripts/run_pod_megatron_benchmark.sh" "$root" "$run" "$rank" "$scripts/benchmark_megatron_sft.py" \
+        > "$client_logs/node$rank.log" 2>&1 &
+    pids+=("$!")
+done
+failed=0
+for rank in "${!pids[@]}"; do
+    status=0
+    wait "${pids[$rank]}" || status=$?
+    printf 'node_rank=%s kubectl_exit=%s log=%s\n' "$rank" "$status" "$client_logs/node$rank.log"
+    if (( status )); then failed=1; fi
+done
+(( failed == 0 )) || die "Training failed. See $client_logs and $run/train.node*.log."
+
+"${kube[@]}" exec "${pods[0]}" -c main -- bash -ec '
+    cd "$2"
+    wait_for_file() {
+        for attempt in {1..10}; do
+            if [[ -s $1 ]]; then return; fi
+            sleep 1
+        done
+        printf "Expected result file is missing: %s/%s\n" "$PWD" "$1" >&2
+        return 1
+    }
+    for node in 0 1; do
+        marker="launcher.node$node.exit"
+        wait_for_file "$marker"
+        [[ $(<"$marker") == 0 ]] || { printf "%s is nonzero\n" "$marker" >&2; exit 1; }
+    done
+    if (( $4 )); then
+        wait_for_file packed-gdn.rank0.pt
+        printf "packed_gdn=%s/packed-gdn.rank0.pt\n" "$PWD"
+    elif (( $3 )); then
+        IFS=, read -r -a ranks <<< "$5"
+        for rank in "${ranks[@]}"; do wait_for_file "step$3.rank$rank.json.gz"; done
+        printf "Trace directory=%s step=%s ranks=%s\n" "$PWD" "$3" "$5"
+    else
+        python3 "$1" "$PWD" > summary.json.tmp
+        mv -T -- summary.json.tmp summary.json
+        printf "summary=%s/summary.json\n" "$PWD"
+        cat summary.json
+    fi
+' bash "$scripts/summarize_insqa.py" "$run" "$profile_step" "$capture_gdn" "$trace_ranks" ||
+    die "Could not verify the results in $run. Worker logs remain in $client_logs."

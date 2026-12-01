@@ -11,3 +11,7 @@ swift sft \
     --use_hf 1 \
     ...
 ```
+
+## Moore Threads MUSA
+
+- [Qwen3.6-35B-A3B 16K InsQABench SFT on two S5000 nodes](mthreads/multi-node/megatron/qwen36_s5000/insqabench/README.md)

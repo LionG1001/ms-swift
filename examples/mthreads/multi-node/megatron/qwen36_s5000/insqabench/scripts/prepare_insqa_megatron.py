@@ -1,0 +1,128 @@
+#!/usr/bin/env python3
+"""Prepare a real InsQABench SFT run using the pinned historical Megatron CLI."""
+import argparse
+import hashlib
+import json
+from pathlib import Path
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--source", type=Path, required=True)
+    parser.add_argument("--base-argv", type=Path, required=True)
+    parser.add_argument("--run-dir", type=Path, required=True)
+    parser.add_argument("--model", type=Path, required=True)
+    parser.add_argument("--steps", type=int, default=8)
+    parser.add_argument("--length", type=int, default=4096)
+    parser.add_argument("--global-batch", type=int, default=32)
+    parser.add_argument("--micro-batch", type=int, default=1)
+    layouts = {
+        "pp1ep8": (8, (40,)),
+        "pp2ep8": (8, (19, 21)),
+        "pp4ep4": (4, (10, 10, 10, 10)),
+        "pp4ep4-tail8": (4, (10, 11, 11, 8)),
+    }
+    parser.add_argument("--profile", choices=layouts, default="pp2ep8")
+    parser.add_argument("--main-grads-dtype", choices=("fp32", "bf16"), default="fp32")
+    parser.add_argument("--dynamic", action="store_true")
+    parser.add_argument("--packing", choices=("0", "1"), default="0")
+    parser.add_argument("--expert-transport", choices=("ace", "deepep", "alltoall"), default="ace")
+    parser.add_argument("--save-every", type=int, default=0)
+    parser.add_argument("--stage-recompute", default="")
+    parser.add_argument("--packed-kkt", choices=("0", "1"), default="0")
+    parser.add_argument("--tiled-vocab-ce", choices=("0", "1"), default="0")
+    args = parser.parse_args()
+    experts, decoder_layers = layouts[args.profile]
+    pipeline = len(decoder_layers)
+    layout = "E" + "|".join(f"t*{count}" for count in decoder_layers) + "L"
+    if min(args.steps, args.length, args.global_batch, args.micro_batch) <= 0:
+        parser.error("steps, length, global batch and micro batch must be positive")
+    if args.global_batch % (16 // pipeline * args.micro_batch):
+        parser.error("global batch must be divisible by DP × micro batch")
+    if args.save_every < 0:
+        parser.error("save interval must be non-negative")
+    stage_recompute = []
+    if args.stage_recompute:
+        try:
+            stage_recompute = [int(value) for value in args.stage_recompute.split(",")]
+        except ValueError:
+            parser.error("stage recompute counts must be integers")
+        if (pipeline != 4 or len(stage_recompute) != 4
+                or any(not 0 <= count <= layers for count, layers in zip(stage_recompute, decoder_layers))):
+            parser.error("stage recompute requires PP4 and valid counts for each stage")
+    if args.packed_kkt == "1" and (args.packing != "1" or args.micro_batch != 1 or args.length != 16384):
+        parser.error("packed KKT requires 16K packing with micro batch 1")
+    payload = args.source.read_bytes()
+    digest = hashlib.sha256(payload).hexdigest()
+    if digest != "25e585d781fc625dfe1b17365613c846ad0506d2491e5c1e00d897c273b64ef2":
+        raise ValueError("Expected the pinned original commonsense training split")
+    rows = json.loads(payload)
+    if not isinstance(rows, list) or len(rows) != 8922:
+        raise ValueError("Expected 8,922 training records")
+    lines = args.base_argv.read_text(encoding="utf-8").splitlines()
+    if len(lines) % 2 or any(not value.startswith("--") for value in lines[::2]):
+        raise ValueError("Expected one CLI flag/value per pair of lines")
+    options = dict(zip(lines[::2], lines[1::2]))
+    if len(options) != len(lines) // 2:
+        raise ValueError("Duplicate CLI flag in base argv")
+    run = args.run_dir.resolve()
+    run.mkdir(exist_ok=False)
+    messages = run / "messages.jsonl"
+    with messages.open("x", encoding="utf-8") as out:
+        for index, row in enumerate(rows, 1):
+            if not isinstance(row, dict) or any(
+                not isinstance(row.get(key), str) for key in ("system", "instruction", "output")
+            ):
+                raise ValueError(f"Invalid system, instruction or output field at record {index}")
+            turns = [{"role": "system", "content": row["system"]},
+                     {"role": "user", "content": row["instruction"]},
+                     {"role": "assistant", "content": row["output"]}]
+            out.write(json.dumps({"messages": turns}, ensure_ascii=False) + "\n")
+    for key in ("--loss_scale", "--use_chat_template"):
+        options.pop(key, None)
+    options.update({
+        "--dataset": str(messages), "--output_dir": str(run / "output"),
+        "--max_length": str(args.length), "--global_batch_size": str(args.global_batch),
+        "--micro_batch_size": str(args.micro_batch), "--train_iters": str(args.steps),
+        "--pipeline_model_parallel_size": str(pipeline),
+        "--expert_model_parallel_size": str(experts),
+        "--pipeline_model_parallel_layout": layout,
+        "--recompute_granularity": "full", "--recompute_method": "uniform",
+        "--recompute_num_layers": "1", "--main_grads_dtype": args.main_grads_dtype,
+        "--cross_entropy_fusion_impl": "native",
+        "--megatron_extra_kwargs": json.dumps({"variable_seq_lengths": args.dynamic and args.packing == "0"}),
+    })
+    if args.save_every:
+        options.update({"--save_steps": str(args.save_every), "--no_save_optim": "false",
+                        "--no_save_rng": "false"})
+    if stage_recompute:
+        options.update({"--recompute_method": "block", "--recompute_num_layers": str(min(decoder_layers))})
+    if args.packing == "1":
+        options.update({
+            "--packing": "true", "--padding_free": "true", "--packing_length": str(args.length),
+            "--attention_backend": "flash", "--dataset_num_proc": "1", "--packing_num_proc": "1",
+        })
+    if args.expert_transport == "alltoall":
+        options.update({"--moe_token_dispatcher_type": "alltoall", "--moe_enable_deepep": "false"})
+    options["--model"] = str(args.model)
+    (run / "argv.txt").write_text("".join(f"{key}\n{value}\n" for key, value in options.items()))
+    messages_digest = hashlib.sha256(messages.read_bytes()).hexdigest()
+    (run / "dataset.sha256").write_text(f"{digest}  {args.source.resolve()}\n{messages_digest}  {messages}\n")
+    (run / "sft-model-config.json").write_bytes((args.model / "config.json").read_bytes())
+    manifest = dict(source=str(args.source), source_sha256=digest, records=len(rows),
+                    messages_sha256=messages_digest,
+                    conversion="system/user/assistant strings preserved in source order",
+                    base_argv=str(args.base_argv),
+                    base_argv_sha256=hashlib.sha256(args.base_argv.read_bytes()).hexdigest())
+    if stage_recompute:
+        manifest["stage_recompute_layers"] = stage_recompute
+    if args.packed_kkt == "1":
+        manifest["packed_separate_kkt"] = True
+    if args.tiled_vocab_ce == "1":
+        manifest["tiled_vocab_ce"] = True
+    (run / "data-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    print(run)
+
+
+if __name__ == "__main__":
+    main()

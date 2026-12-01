@@ -1,0 +1,22 @@
+# Set the shared paths and the actual namespace, Deployment and image digest.
+# These are literal values. Use absolute paths, with no quotes or shell expansion.
+# env QWEN36_ROOT=/workspace/qwen36
+# env QWEN36_MODEL_DIR=/workspace/qwen36/models/Qwen3.6-35B-A3B
+# env QWEN36_MEGATRON_STACK=/home/deepseekv4
+# env QWEN36_SWIFT_DEPS=/workspace/qwen36/deps/qwen-vl-utils
+# env QWEN36_K8S_NAMESPACE=default
+# env QWEN36_K8S_DEPLOYMENT=qwen36-train
+# env QWEN36_IMAGE_DIGEST=sha256:b91601ac87255e93bd97f2f7593c91fa65fcf8a7cd360cbe70028a2cb3694a45
+# env MCCL_SOCKET_IFNAME=bond0
+# env MASTER_PORT=29659
+# env PYTORCH_JIT=0
+# env QWEN36_EXPERT_TRANSPORT=ace
+# env QWEN36_ACE_TOKEN_CAPACITY=16384
+
+# By default the launcher reads data/InsQABench.5feac38b/commonsense_train.json
+# under QWEN36_ROOT. For a different shared path add INSQABENCH_TRAIN_FILE
+# using the same literal setting format above.
+
+# First host is the rendezvous. Replace both IPs and Pod names with Ready Pods.
+192.0.2.10 slots=8 # pod=insqabench-node-a
+192.0.2.11 slots=8 # pod=insqabench-node-b
