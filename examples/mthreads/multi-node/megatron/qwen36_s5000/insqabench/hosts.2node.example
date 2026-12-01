@@ -19,6 +19,8 @@
 # env QWEN36_TILED_VOCAB_CE=1
 # env QWEN36_HEAD_RECOMPUTE_ROWS=4096
 # env QWEN36_SINGLE_PARAM_GATHER=1
+# env QWEN36_STAGE_RECOMPUTE_LAYERS=39
+# env QWEN36_MATE_WGRAD=direct
 
 # By default the launcher reads data/InsQABench.5feac38b/commonsense_train.json
 # under QWEN36_ROOT. For a different shared path add INSQABENCH_TRAIN_FILE

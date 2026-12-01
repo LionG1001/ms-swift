@@ -55,7 +55,7 @@ bash launch.sh --dry-run hostfile
 bash launch.sh hostfile
 ```
 
-模板复跑 9.697% MFU 的 20 步配置。使用原生 ACE、TP1/PP1/CP1/EP8、MBS1/GBS128、packed KKT、BF16 主梯度，词表头按 4,096 个监督位置重算。ACE 每个 EP 组使用一个 16,384-token 缓冲，`QWEN36_SWIFT_DEPS` 填 qwen-vl-utils 路径即可。训练 worker 设置 `PYTORCH_MUSA_ALLOC_CONF=expandable_segments:True`，用于缓解显存碎片，实际值记录在 `source.node*.log`。
+模板复跑 10.265% MFU 的 20 步配置，最紧卡驱动峰值 74.75 GiB。使用原生 ACE、TP1/PP1/CP1/EP8、MBS1/GBS128、packed KKT、BF16 主梯度和 MATE 专家权重梯度。重算前 39 层，词表头按 4,096 个监督位置重算。ACE 每个 EP 组使用一个 16,384-token 缓冲，`QWEN36_SWIFT_DEPS` 填 qwen-vl-utils 路径即可。训练 worker 设置 `PYTORCH_MUSA_ALLOC_CONF=expandable_segments:True`，用于缓解显存碎片，实际值记录在 `source.node*.log`。
 
 启动后看控制端打印的 `run_dir`。复核 `train.node*.log`、`launcher.node*.exit` 和 `summary.json`。两个节点均退出 0 且汇总通过时，控制端退出 0。验收配方关闭 checkpoint 保存，`summary.json` 记录逐 rank 的 ACE 派发和合并、训练 loss 与 grad norm、有效和监督 token 吞吐，以及 PyTorch 峰值分配和保留显存。
 
@@ -75,6 +75,7 @@ MFU 按有效输入和原始注意力段长度估算模型 FLOPs，分母为每�
 | PP1/EP8，同配方重算前 39 层 | 20 步，第 11–20 步 | 47.93 | 43,597 | 9.806% | 75.20 GiB |
 | PP1/EP8，保留三层全注意力激活，2,048 词表头分块，MATE 专家权重梯度 | 20 步，第 11–20 步 | 47.52 | 43,976 | 9.891% | 79.73 GiB |
 | PP1/EP8，同配方加 MUSA 路由前缀和 | 20 步，第 11–20 步 | 45.52 | 45,906 | **10.325%** | 79.83 GiB |
+| PP1/EP8，重算前 39 层、MATE 专家权重梯度、MUSA 路由前缀和（模板） | 20 步，第 11–20 步 | 45.78 | 45,641 | **10.265%** | 74.75 GiB |
 
 - **DeepEP ACE。** `megatron_ace_capacity.py` 在首次创建缓冲前统一各 rank 的容量。GBS64 的 20 步验收中，16 个 rank 合计完成 153,600 次 dispatch 和同样多的 combine。
 - **监督位置词表投影与分块 CE。** `megatron_sparse_sft_head.py` 只投影监督位置。可选 `QWEN36_TILED_VOCAB_CE=1` 使用 `megatron_tiled_vocab_cross_entropy.py`，按块用 FP32 做 logsumexp，反向按块写 BF16 梯度，避免整块 FP32 logits。真实词表大小、12,000 个监督位置的算子对照中，loss 最大绝对差为 `1.91e-6`，额外分配峰值从 22.20 GiB 降到 5.55 GiB。PP1 的 16 个 rank 共命中分块 CE 320 次。
@@ -83,9 +84,9 @@ MFU 按有效输入和原始注意力段长度估算模型 FLOPs，分母为每�
 - **专家重排前缀和。** `scripts/megatron_te_permutation_prefix.py` 接到镜像 BF16 路径使用的 `make_row_id_map_musa`。对每个 block 先求一次计数前缀和，再写出两种布局的行号表。16 个 rank 首次调用都校验两张表逐元素相同。与相同节点、相同参数的 9.891% 组相比，20 步吞吐提高 4.39%，320 条逐步数据计数及 16 个首批指纹一致，最大 loss 差 0.001203。
 - **流水线切层。** `prepare_insqa_megatron.py` 将末段的两层分别移到中间两段。与同样 GBS128、相同 20 步日程的 10/10/10/10 配方相比，吞吐提高 5.19%，最紧卡峰值减少 6.93 GiB。320 条逐 rank 步记录及四个首批次指纹一致，最大 loss 绝对差 0.000349。
 
-在 PP1 模板加入 `# env QWEN36_STAGE_RECOMPUTE_LAYERS=39`，保留最后一层的前向激活。20 步双机验证达到 9.806% MFU，最紧卡峰值 75.20 GiB。
+模板通过 `# env QWEN36_STAGE_RECOMPUTE_LAYERS=39` 保留最后一层前向激活。该拓扑加入 MATE 和新的路由前缀和后，两组节点均有达到 10% 的配方，模板保留约 5.25 GiB 的显存余量。
 
-复跑 10.325% 的性能配方时，复制 PP1 模板，按下列值填写。20 步内 16 个 rank 各命中 FC1 和 FC2 权重梯度直写 6,400 次。在相同样本计数和优化日程的双机对照中，MATE 配方的吞吐比 TE 高 1.84%，最大 loss 绝对差为 0.000999。加入 MUSA 路由前缀和后，该组最紧卡余量约 0.17 GiB。[MATE GEMM 文档](https://mate-docs.mthreads.com/latest/api/gemm.html)
+复跑 10.325% 的性能配方时，复制 PP1 模板，移除 `QWEN36_STAGE_RECOMPUTE_LAYERS` 行，并按下列值填写。20 步内 16 个 rank 各命中 FC1 和 FC2 权重梯度直写 6,400 次。在相同样本计数和优化日程的双机对照中，MATE 配方的吞吐比 TE 高 1.84%，最大 loss 绝对差为 0.000999。加入 MUSA 路由前缀和后，该组最紧卡余量约 0.17 GiB。[MATE GEMM 文档](https://mate-docs.mthreads.com/latest/api/gemm.html)
 
 ```text
 # env QWEN36_HEAD_RECOMPUTE_ROWS=2048
@@ -93,7 +94,7 @@ MFU 按有效输入和原始注意力段长度估算模型 FLOPs，分母为每�
 # env QWEN36_MATE_WGRAD=direct
 ```
 
-复跑显存余量较大的 8.406% 配置时，在另一份 hostfile 中把相应设置改成下面的值。其余设置沿用模板，继续使用 `bash launch.sh hostfile`。
+复跑显存余量较大的 8.406% 配置时，复制模板并移除 `QWEN36_STAGE_RECOMPUTE_LAYERS` 和 `QWEN36_MATE_WGRAD` 两行，按下面的值修改对应设置，然后运行 `bash launch.sh hostfile`。
 
 ```text
 # env QWEN36_SFT_PROFILE=pp4ep4-tail8
