@@ -48,9 +48,9 @@ def main():
             stage_recompute = [int(value) for value in args.stage_recompute.split(",")]
         except ValueError:
             parser.error("stage recompute counts must be integers")
-        if (pipeline != 4 or len(stage_recompute) != 4
+        if (len(stage_recompute) != pipeline
                 or any(not 0 <= count <= layers for count, layers in zip(stage_recompute, decoder_layers))):
-            parser.error("stage recompute requires PP4 and valid counts for each stage")
+            parser.error("stage recompute requires one valid count per stage")
     if args.packed_kkt == "1" and (args.packing != "1" or args.micro_batch != 1 or args.length != 16384):
         parser.error("packed KKT requires 16K packing with micro batch 1")
     if (not 0 <= args.head_recompute_rows < args.length

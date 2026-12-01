@@ -134,14 +134,17 @@ done
 [[ $profile_step =~ ^(0|[1-9][0-9]{0,7})$ ]] && (( profile_step <= steps )) ||
     die "The profile step must be between zero and the total number of steps."
 if [[ -n $stage_recompute ]]; then
-    [[ $stage_recompute =~ ^(1[01]|[0-9])(,(1[01]|[0-9])){3}$ ]] ||
-        die "QWEN36_STAGE_RECOMPUTE_LAYERS needs four comma-separated counts from 0 to 11."
+    [[ $stage_recompute =~ ^(0|[1-9][0-9]?)(,(0|[1-9][0-9]?))*$ ]] ||
+        die "QWEN36_STAGE_RECOMPUTE_LAYERS needs one non-negative count per stage."
     case $profile in
         pp4ep4) max_layers=(10 10 10 10) ;;
         pp4ep4-tail8) max_layers=(10 11 11 8) ;;
-        *) die "Stage recompute overrides require a PP4 profile." ;;
+        pp2ep8) max_layers=(19 21) ;;
+        pp1ep8) max_layers=(40) ;;
     esac
     IFS=, read -r -a replay_layers <<< "$stage_recompute"
+    (( ${#replay_layers[@]} == ${#max_layers[@]} )) ||
+        die "Specify one recompute count per stage."
     for stage in "${!max_layers[@]}"; do
         (( replay_layers[stage] <= max_layers[stage] )) ||
             die "Recompute count exceeds the decoder layer count for stage $stage."
