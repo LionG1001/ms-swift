@@ -60,7 +60,7 @@ while IFS= read -r line || [[ -n $line ]]; do
             QWEN36_ROOT|QWEN36_MODEL_DIR|QWEN36_MEGATRON_STACK|QWEN36_SWIFT_DEPS|QWEN36_K8S_NAMESPACE|\
             QWEN36_K8S_DEPLOYMENT|QWEN36_IMAGE_DIGEST|INSQABENCH_TRAIN_FILE|MCCL_SOCKET_IFNAME|MASTER_PORT|\
             BENCHMARK_TIMEOUT_SECONDS|PYTORCH_JIT|QWEN36_SFT_PROFILE|QWEN36_EXPERT_TRANSPORT|QWEN36_ACE_TOKEN_CAPACITY|QWEN36_MAIN_GRADS_DTYPE|\
-            QWEN36_GLOBAL_BATCH|QWEN36_TRAIN_STEPS|\
+            QWEN36_GLOBAL_BATCH|QWEN36_TRAIN_STEPS|QWEN36_SAVE_ACTIVATION_LAYERS|QWEN36_MATE_WGRAD|\
             QWEN36_STAGE_RECOMPUTE_LAYERS|QWEN36_FLA_PACKED_KKT|QWEN36_CAPTURE_PACKED_GDN|QWEN36_TILED_VOCAB_CE|QWEN36_HEAD_RECOMPUTE_ROWS|QWEN36_SINGLE_PARAM_GATHER) ;;
             *) die "$hostfile:$line_no: unknown runtime setting $key." ;;
         esac
@@ -98,11 +98,13 @@ iface=${MCCL_SOCKET_IFNAME:-bond0}
 port=${MASTER_PORT:-29659}
 timeout=${BENCHMARK_TIMEOUT_SECONDS:-3600}
 stage_recompute=${QWEN36_STAGE_RECOMPUTE_LAYERS:-}
+retain_layers=${QWEN36_SAVE_ACTIVATION_LAYERS:-}
 packed_kkt=${QWEN36_FLA_PACKED_KKT:-0}
 capture_gdn=${QWEN36_CAPTURE_PACKED_GDN:-0}
 tiled_vocab_ce=${QWEN36_TILED_VOCAB_CE:-0}
 head_recompute_rows=${QWEN36_HEAD_RECOMPUTE_ROWS:-0}
 single_param_gather=${QWEN36_SINGLE_PARAM_GATHER:-0}
+mate_wgrad=${QWEN36_MATE_WGRAD:-0}
 steps=${steps:-${QWEN36_TRAIN_STEPS:-20}}
 global=${global:-${QWEN36_GLOBAL_BATCH:-64}}
 profile=${profile:-${QWEN36_SFT_PROFILE:-pp4ep4}}
@@ -152,11 +154,19 @@ if [[ -n $stage_recompute ]]; then
 fi
 [[ $packed_kkt =~ ^[01]$ && $capture_gdn =~ ^[01]$ ]] ||
     die "QWEN36_FLA_PACKED_KKT and QWEN36_CAPTURE_PACKED_GDN each accept 0 or 1."
+if [[ -n $retain_layers ]]; then
+    [[ $retain_layers =~ ^[1-9][0-9]?(,[1-9][0-9]?)*$ ]] ||
+        die "QWEN36_SAVE_ACTIVATION_LAYERS needs comma-separated decoder layer numbers."
+    [[ $profile == pp1ep8 && -z $stage_recompute ]] ||
+        die "Selected activation retention needs PP1/EP8 and full-uniform recompute."
+fi
 [[ $tiled_vocab_ce =~ ^[01]$ ]] || die "QWEN36_TILED_VOCAB_CE accepts 0 or 1."
 [[ $head_recompute_rows =~ ^(0|[1-9][0-9]{0,4})$ ]] && (( head_recompute_rows < 16384 )) ||
     die "QWEN36_HEAD_RECOMPUTE_ROWS needs a count below 16384."
 (( head_recompute_rows == 0 || tiled_vocab_ce == 1 )) || die "Head recompute requires tiled cross-entropy."
 [[ $single_param_gather =~ ^[01]$ ]] || die "QWEN36_SINGLE_PARAM_GATHER accepts 0 or 1."
+[[ $mate_wgrad == 0 || ($mate_wgrad == direct && $profile == pp1ep8 && $grads == bf16) ]] ||
+    die "MATE direct wgrad requires PP1/EP8 and BF16 main gradients."
 if [[ -v PYTORCH_JIT && ! $PYTORCH_JIT =~ ^[01]$ ]]; then
     die "PYTORCH_JIT accepts 0 or 1."
 fi
@@ -195,7 +205,9 @@ worker_sources=(
     "$script_dir/scripts/prepare_insqa_megatron.py"
     "$script_dir/scripts/summarize_insqa.py"
 )
+if [[ $mate_wgrad == direct ]]; then worker_sources+=("$common/megatron_mate_wgrad.py"); fi
 if (( single_param_gather )); then worker_sources+=("$common/megatron_param_sync.py"); fi
+if [[ -n $retain_layers ]]; then worker_sources+=("$common/megatron_retain_decoder_activations.py"); fi
 if (( capture_gdn )); then worker_sources+=("$script_dir/scripts/probe_packed_kkt.py"); fi
 if (( tiled_vocab_ce )); then worker_sources+=("$sft_common/megatron_tiled_vocab_cross_entropy.py"); fi
 for file in "$config" "${worker_sources[@]}"; do
@@ -209,6 +221,7 @@ printf 'deployment=%s/%s\nimage_digest=%s\nshared_root=%s\nmodel=%s\ndataset=%s\
 printf 'stage_recompute=%s packed_kkt=%s capture_packed_gdn=%s\n' "${stage_recompute:-uniform}" "$packed_kkt" "$capture_gdn"
 printf 'main_grads_dtype=%s tiled_vocab_ce=%s\n' "$grads" "$tiled_vocab_ce"
 printf 'head_recompute_rows=%s single_param_gather=%s\n' "$head_recompute_rows" "$single_param_gather"
+if [[ -n $retain_layers ]]; then printf 'retained_decoder_layers=%s\n' "$retain_layers"; fi
 if [[ -v PYTORCH_JIT ]]; then printf 'pytorch_jit=%s\n' "$PYTORCH_JIT"; fi
 for rank in "${!pods[@]}"; do
     printf 'node_rank=%s host=%s pod=%s/%s\n' "$rank" "${hosts[$rank]}" "$namespace" "${pods[$rank]}"
@@ -273,8 +286,8 @@ run=$("${kube[@]}" exec -i "${pods[0]}" -c main -- bash -ec '
         --base-argv "$staging/configs/insqa-megatron-sft.argv" --run-dir "$staging/train" \
         --profile "${10}" --main-grads-dtype "${11}" --steps "$5" --micro-batch 1 --global-batch "$6" \
         --length 16384 --packing 1 --expert-transport "$7" --stage-recompute "$8" --packed-kkt "$9" \
-        --tiled-vocab-ce "${12}" --head-recompute-rows "${13}"
-' bash "$root" "$checksum" "$dataset" "$model" "$steps" "$global" "$transport" "$stage_recompute" "$packed_kkt" "$profile" "$grads" "$tiled_vocab_ce" "$head_recompute_rows" < "$archive") ||
+        --tiled-vocab-ce "${12}" --head-recompute-rows "${13}" --save-activation-layers "${14}"
+' bash "$root" "$checksum" "$dataset" "$model" "$steps" "$global" "$transport" "$stage_recompute" "$packed_kkt" "$profile" "$grads" "$tiled_vocab_ce" "$head_recompute_rows" "$retain_layers" < "$archive") ||
     die "Could not stage the source or prepare $dataset. See the error above."
 [[ $run == "$root"/runs/qwen36-megatron.*/train && $run != *$'\n'* ]] || die "Unexpected run directory."
 scripts="${run%/train}/scripts"
@@ -299,6 +312,7 @@ worker_env=(
     QWEN36_SPARSE_SFT_HEAD=1 QWEN36_FINGERPRINT_BATCH=1
     QWEN36_TILED_VOCAB_CE="$tiled_vocab_ce"
     QWEN36_HEAD_RECOMPUTE_ROWS="$head_recompute_rows" QWEN36_SINGLE_PARAM_GATHER="$single_param_gather"
+    QWEN36_SAVE_ACTIVATION_LAYERS="$retain_layers" QWEN36_MATE_WGRAD="$mate_wgrad"
     USE_DEEPEP_ACE="$use_ace" QWEN36_ACE_TOKEN_CAPACITY="$capacity" DEEPEP_ACE_NUM_BUFFERS=1
     QWEN36_PROFILE_STEP="$profile_step" QWEN36_PROFILE_RANKS="$trace_ranks"
     QWEN36_PROFILE_PACKED_SFT="$trace" QWEN36_PROFILE_EXPERT_GEMM="$trace" QWEN36_PROFILE_PIPELINE_P2P="$trace"

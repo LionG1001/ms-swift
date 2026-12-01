@@ -25,10 +25,13 @@ def summarize_packed_sft(run):
     deepep_events = {"deepep_backend": "deepep", "deepep_ace_backend": "ace"}
     stages = defaultdict(list)
     recompute_by_rank = {}
+    retained_by_rank = {}
     kkt_by_rank = {}
     manifest_path = run / "data-manifest.json"
     manifest = json.loads(manifest_path.read_text()) if manifest_path.is_file() else {}
     requested_layers = manifest.get("stage_recompute_layers")
+    retained = manifest.get("retained_decoder_layers")
+    expected_hits = steps * result["global_batch"] // (result["world_size"] * result["micro_batch"])
     for rank in range(result["world_size"]):
         events = [json.loads(line) for line in (run / f"megatron.rank{rank}.jsonl").read_text().splitlines()]
         step_rows = [row for row in events if row["event"] == "step_end"]
@@ -58,10 +61,14 @@ def summarize_packed_sft(run):
                 if event["stage"] != stage:
                     raise ValueError(f"Recompute stage disagrees with the pipeline group on rank {rank}.")
                 recompute_by_rank[rank] = event["layers"]
+            if event["event"] == "retained_decoder_layers":
+                retained_by_rank[rank] = event["calls_by_layer"]
             if event["event"] == "gdn_kkt_backend":
                 kkt_by_rank[rank] = {key: value for key, value in event.items() if key != "event"}
         if requested_layers and recompute_by_rank.get(rank) != requested_layers[stage]:
             raise ValueError(f"Stage recompute was not confirmed on rank {rank}.")
+        if retained and retained_by_rank.get(rank) != {str(layer): expected_hits for layer in retained}:
+            raise ValueError(f"Retained decoder activations were not confirmed on rank {rank}.")
         if manifest.get("packed_separate_kkt"):
             counts = kkt_by_rank.get(rank, {})
             if not counts.get("separate_packed") or counts.get("native"):
@@ -124,6 +131,7 @@ def summarize_packed_sft(run):
         main_grads_dtype=args.get("--main_grads_dtype", "fp32"),
         recompute_method=args["--recompute_method"],
         recompute_layers_by_rank=recompute_by_rank,
+        retained_decoder_layers_by_rank=retained_by_rank,
         gdn_kkt_by_rank=kkt_by_rank,
     )
     return result

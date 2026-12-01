@@ -215,6 +215,15 @@ def main() -> None:
                 if tilelang_split_batch8 and (not tilelang_gdn or self.args.micro_batch_size != 8):
                     raise ValueError("Split TileLang GDN requires TileLang GDN and micro_batch_size=8.")
                 stage_recompute = os.environ.get("QWEN36_STAGE_RECOMPUTE_LAYERS")
+                retain_layers = os.environ.get("QWEN36_SAVE_ACTIVATION_LAYERS")
+                self.retained_activation_counts = None
+                if retain_layers:
+                    from megatron_retain_decoder_activations import retain_decoder_activations
+
+                    layers = tuple(int(value) for value in retain_layers.split(","))
+                    self.retained_activation_counts, self.restore_activation_checkpoints = (
+                        retain_decoder_activations(self.trainer, layers)
+                    )
                 physical_stages = set(range(self.args.pipeline_model_parallel_size))
                 full_gdn_stages = {
                     int(stage) for stage in os.environ.get("QWEN36_TILELANG_GDN_FULL_STAGES", "").split(",") if stage
@@ -544,6 +553,9 @@ def main() -> None:
                     emit({"event": "causal_mask_elision", **causal_mask_counts})
                 if self.checkpoint_routing_counts is not None:
                     emit({"event": "checkpoint_routing", **self.checkpoint_routing_counts})
+                if self.retained_activation_counts is not None:
+                    emit({"event": "retained_decoder_layers", "calls_by_layer": self.retained_activation_counts})
+                    self.restore_activation_checkpoints()
                 if self.sdpa_counts is not None:
                     emit({"event": "attention_backend", **self.sdpa_counts})
                 if self.mate_wgrad_counts is not None:

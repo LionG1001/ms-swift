@@ -32,6 +32,7 @@ def main():
     parser.add_argument("--packed-kkt", choices=("0", "1"), default="0")
     parser.add_argument("--tiled-vocab-ce", choices=("0", "1"), default="0")
     parser.add_argument("--head-recompute-rows", type=int, default=0)
+    parser.add_argument("--save-activation-layers", default="")
     args = parser.parse_args()
     experts, decoder_layers = layouts[args.profile]
     pipeline = len(decoder_layers)
@@ -56,6 +57,18 @@ def main():
     if (not 0 <= args.head_recompute_rows < args.length
             or (args.head_recompute_rows and args.tiled_vocab_ce != "1")):
         parser.error("head recompute needs tiled cross-entropy and a row count below the sequence length")
+    model_config = (args.model / "config.json").read_bytes()
+    retained = []
+    if args.save_activation_layers:
+        try:
+            retained = [int(value) for value in args.save_activation_layers.split(",")]
+        except ValueError:
+            parser.error("activation retention layer numbers must be integers")
+        kinds = json.loads(model_config)["text_config"]["layer_types"]
+        if (pipeline != 1 or stage_recompute or args.packing != "1" or args.length != 16384
+                or retained != sorted(set(retained))
+                or any(not 1 <= layer <= len(kinds) or kinds[layer - 1] != "full_attention" for layer in retained)):
+            parser.error("activation retention needs 16K packed PP1 and distinct, sorted full-attention layers")
     payload = args.source.read_bytes()
     digest = hashlib.sha256(payload).hexdigest()
     if digest != "25e585d781fc625dfe1b17365613c846ad0506d2491e5c1e00d897c273b64ef2":
@@ -112,7 +125,7 @@ def main():
     (run / "argv.txt").write_text("".join(f"{key}\n{value}\n" for key, value in options.items()))
     messages_digest = hashlib.sha256(messages.read_bytes()).hexdigest()
     (run / "dataset.sha256").write_text(f"{digest}  {args.source.resolve()}\n{messages_digest}  {messages}\n")
-    (run / "sft-model-config.json").write_bytes((args.model / "config.json").read_bytes())
+    (run / "sft-model-config.json").write_bytes(model_config)
     manifest = dict(source=str(args.source), source_sha256=digest, records=len(rows),
                     messages_sha256=messages_digest,
                     conversion="system/user/assistant strings preserved in source order",
@@ -126,6 +139,8 @@ def main():
         manifest["tiled_vocab_ce"] = True
     if args.head_recompute_rows:
         manifest["head_recompute_rows"] = args.head_recompute_rows
+    if retained:
+        manifest["retained_decoder_layers"] = retained
     (run / "data-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
     print(run)
 
