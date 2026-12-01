@@ -31,6 +31,7 @@ def main():
     parser.add_argument("--stage-recompute", default="")
     parser.add_argument("--packed-kkt", choices=("0", "1"), default="0")
     parser.add_argument("--tiled-vocab-ce", choices=("0", "1"), default="0")
+    parser.add_argument("--head-recompute-rows", type=int, default=0)
     args = parser.parse_args()
     experts, decoder_layers = layouts[args.profile]
     pipeline = len(decoder_layers)
@@ -52,6 +53,9 @@ def main():
             parser.error("stage recompute requires PP4 and valid counts for each stage")
     if args.packed_kkt == "1" and (args.packing != "1" or args.micro_batch != 1 or args.length != 16384):
         parser.error("packed KKT requires 16K packing with micro batch 1")
+    if (not 0 <= args.head_recompute_rows < args.length
+            or (args.head_recompute_rows and args.tiled_vocab_ce != "1")):
+        parser.error("head recompute needs tiled cross-entropy and a row count below the sequence length")
     payload = args.source.read_bytes()
     digest = hashlib.sha256(payload).hexdigest()
     if digest != "25e585d781fc625dfe1b17365613c846ad0506d2491e5c1e00d897c273b64ef2":
@@ -120,6 +124,8 @@ def main():
         manifest["packed_separate_kkt"] = True
     if args.tiled_vocab_ce == "1":
         manifest["tiled_vocab_ce"] = True
+    if args.head_recompute_rows:
+        manifest["head_recompute_rows"] = args.head_recompute_rows
     (run / "data-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
     print(run)
 

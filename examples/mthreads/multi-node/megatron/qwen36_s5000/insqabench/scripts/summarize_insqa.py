@@ -70,6 +70,8 @@ def summarize_packed_sft(run):
         raise ValueError("Expected packed SDPA and the supervised-token vocabulary projection.")
     if manifest.get("tiled_vocab_ce") and head["tiled_ce"] != head["sparse"]:
         raise ValueError("Expected tiled cross-entropy for all supervised projections.")
+    if manifest.get("head_recompute_rows") and not head["checkpointed_projection"]:
+        raise ValueError("Expected checkpointed vocabulary projections.")
     for group in zip(*rows, strict=True):
         if (sum(row["packed_batches"] for row in group) != result["global_batch"]
                 or sum(row["padded_input_tokens"] for row in group) != result["global_batch"] * length):

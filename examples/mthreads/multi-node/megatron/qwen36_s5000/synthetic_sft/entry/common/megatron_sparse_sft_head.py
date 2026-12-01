@@ -4,9 +4,20 @@ import os
 from collections import Counter
 
 
+def checkpointed_projection(project_and_loss, hidden, targets, rows_per_chunk):
+    import torch
+    from torch.utils.checkpoint import checkpoint
+
+    losses = [
+        checkpoint(project_and_loss, features, labels, use_reentrant=False, preserve_rng_state=False)
+        for features, labels in zip(hidden.split(rows_per_chunk), targets.split(rows_per_chunk), strict=True)
+    ]
+    return torch.cat(losses)
+
+
 def supervised_positions_loss(
     *, hidden_states, output_layer, output_weight, labels, runtime_gather_output,
-    compute_language_model_loss, counts=None, tiled_loss=None,
+    compute_language_model_loss, counts=None, tiled_loss=None, rows_per_chunk=0,
 ):
     import torch
 
@@ -26,16 +37,30 @@ def supervised_positions_loss(
         counts["input_positions"] += flat_labels.numel()
     hidden = hidden_states.reshape(-1, hidden_states.shape[-1]).index_select(0, positions)
     targets = flat_labels.index_select(0, positions).unsqueeze(0)
-    logits, _ = output_layer(
-        input_=hidden.unsqueeze(1), weight=output_weight, runtime_gather_output=runtime_gather_output,
-    )
-    if (tiled_loss is not None and logits.dtype == torch.bfloat16
-            and logits.device.type == "musa" and logits.is_contiguous()):
-        loss = tiled_loss(logits.squeeze(1), targets.flatten())
+
+    def project(features):
+        logits, _ = output_layer(
+            input_=features.unsqueeze(1), weight=output_weight, runtime_gather_output=runtime_gather_output,
+        )
+        return logits
+
+    if rows_per_chunk and hidden.shape[0] > rows_per_chunk:
+        def project_and_loss(features, targets):
+            return tiled_loss(project(features).squeeze(1), targets)
+
+        loss = checkpointed_projection(project_and_loss, hidden, targets.flatten(), rows_per_chunk)
         if counts is not None:
             counts["tiled_ce"] += 1
+            counts["checkpointed_projection"] += 1
     else:
-        loss = compute_language_model_loss(targets, logits).flatten()
+        logits = project(hidden)
+        if (tiled_loss is not None and logits.dtype == torch.bfloat16
+                and logits.device.type == "musa" and logits.is_contiguous()):
+            loss = tiled_loss(logits.squeeze(1), targets.flatten())
+            if counts is not None:
+                counts["tiled_ce"] += 1
+        else:
+            loss = compute_language_model_loss(targets, logits).flatten()
     restored = loss.new_zeros(flat_labels.shape).index_copy(0, positions, loss)
     return restored.reshape(labels.shape[1], labels.shape[0]).transpose(0, 1).contiguous()
 
@@ -46,10 +71,13 @@ def enable_sparse_sft_head(trainer):
     if trainer.args.task_type != "causal_lm":
         raise ValueError("The supervised-only head requires causal LM labels.")
     tiled_loss = None
+    rows_per_chunk = int(os.environ.get("QWEN36_HEAD_RECOMPUTE_ROWS", "0"))
     if os.environ.get("QWEN36_TILED_VOCAB_CE") == "1":
         from megatron_tiled_vocab_cross_entropy import tiled_vocab_cross_entropy
 
         tiled_loss = tiled_vocab_cross_entropy
+    if rows_per_chunk < 0 or (rows_per_chunk and tiled_loss is None):
+        raise ValueError("Chunked head recompute requires a positive row count and tiled cross-entropy.")
     counts = Counter()
     for model in trainer.unwrapped_models:
         gpt = model.language_model
@@ -86,7 +114,7 @@ def enable_sparse_sft_head(trainer):
                 hidden_states=hidden, output_layer=gpt.output_layer, output_weight=output_weight,
                 labels=labels, runtime_gather_output=kwargs.get("runtime_gather_output"),
                 compute_language_model_loss=gpt.compute_language_model_loss, counts=counts,
-                tiled_loss=tiled_loss,
+                tiled_loss=tiled_loss, rows_per_chunk=rows_per_chunk,
             )
 
         gpt._postprocess = postprocess
