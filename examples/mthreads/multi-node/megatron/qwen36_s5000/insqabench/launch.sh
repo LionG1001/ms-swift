@@ -93,7 +93,7 @@ stack=${QWEN36_MEGATRON_STACK:-/home/deepseekv4}
 deps=${QWEN36_SWIFT_DEPS:-"$root/deps/qwen-vl-utils:$root/deps/fla"}
 namespace=${QWEN36_K8S_NAMESPACE:-default}
 deployment=${QWEN36_K8S_DEPLOYMENT:-qwen36-train}
-digest=${QWEN36_IMAGE_DIGEST:-sha256:c1405d589ddd4812dc30f355e5dd3efe569e21e563271e91e0c4a37355d1a37f}
+digest=${QWEN36_IMAGE_DIGEST:-sha256:b91601ac87255e93bd97f2f7593c91fa65fcf8a7cd360cbe70028a2cb3694a45}
 iface=${MCCL_SOCKET_IFNAME:-bond0}
 port=${MASTER_PORT:-29659}
 timeout=${BENCHMARK_TIMEOUT_SECONDS:-3600}
@@ -196,7 +196,7 @@ worker_sources=(
     "$common/megatron_loss_reporting.py"
     "$common/megatron_musa_sdpa.py"
     "$common/megatron_musa_stream_autotune.py"
-    "$common/megatron_te_permutation_prefix.py"
+    "$script_dir/scripts/megatron_te_permutation_prefix.py"
     "$common/megatron_weighted_swiglu.py"
     "$common/profile_megatron_step.py"
     "$common/run_pod_megatron_benchmark.sh"
