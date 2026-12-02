@@ -269,9 +269,6 @@ fence_ace_combine=${QWEN36_PACKED_EP_COMBINE_EVENT:-0}
 protect_ace_reuse=${QWEN36_PACKED_EP_REUSE_FENCE:-0}
 [[ $protect_ace_reuse =~ ^[01]$ ]] && (( ! protect_ace_reuse || fence_ace_combine )) ||
     die "ACE staging reuse diagnostics require the combine event diagnostic."
-fence_ace_permute=${QWEN36_PACKED_EP_PERMUTE_BWD_FENCE:-0}
-[[ $fence_ace_permute =~ ^[01]$ ]] && (( ! fence_ace_permute || protect_ace_reuse )) ||
-    die "The ACE permute backward fence requires the slot reuse fence."
 single_ace_slot=${QWEN36_PACKED_EP_SINGLE_BUFFER:-0}
 [[ $single_ace_slot =~ ^[01]$ ]] && (( ! single_ace_slot || protect_ace_reuse )) ||
     die "The single ACE buffer experiment requires the reuse fence."
@@ -442,7 +439,7 @@ worker_env=(
     USE_DEEPEP_ACE="$use_ace" QWEN36_ACE_TOKEN_CAPACITY="$capacity" DEEPEP_ACE_NUM_BUFFERS="$ace_buffers"
     QWEN36_PACKED_EP_SCHEDULE="$ep_overlap" QWEN36_ADAM_MOMENTS="$adam_moments"
     QWEN36_PACKED_EP_COMBINE_EVENT="$fence_ace_combine"
-    QWEN36_PACKED_EP_REUSE_FENCE="$protect_ace_reuse" QWEN36_PACKED_EP_PERMUTE_BWD_FENCE="$fence_ace_permute"
+    QWEN36_PACKED_EP_REUSE_FENCE="$protect_ace_reuse"
     QWEN36_PROFILE_STEP="$profile_step" QWEN36_PROFILE_RANKS="$trace_ranks"
     QWEN36_PROFILE_PACKED_SFT="$trace" QWEN36_PROFILE_EXPERT_GEMM="$trace" QWEN36_PROFILE_PIPELINE_P2P="$trace"
     QWEN36_PROFILE_DEEPEP_ACE="$((trace * use_ace))"
