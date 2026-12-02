@@ -1383,7 +1383,15 @@ def _run_qwen3_5_gated_delta_net_sequence_parallel_forward(
     head_slice = slice(sp_rank * local_num_v_heads, (sp_rank + 1) * local_num_v_heads) if sp_enabled else slice(None)
     g = -mod.A_log[head_slice].float().exp() * F.softplus(a.float() + mod.dt_bias[head_slice])
 
-    if local_num_v_heads // local_num_k_heads > 1:
+    use_grouped_qk = (
+        os.getenv('QWEN36_FLA_GROUPED_GDN') == 'swift_packed'
+        and mod.training and not sp_enabled and cache_params is None
+        and query.device.type == 'musa' and query.dtype == torch.bfloat16
+        and query.shape == key.shape == (1, 16384, 16, 128)
+        and value.shape == (1, 16384, 32, 128)
+        and _has_multiple_sequences(cu_seqlens)
+        and selected_chunk_gated_delta_rule is chunk_gated_delta_rule)
+    if local_num_v_heads // local_num_k_heads > 1 and not use_grouped_qk:
         repeat = local_num_v_heads // local_num_k_heads
         query = query.repeat_interleave(repeat, dim=2)
         key = key.repeat_interleave(repeat, dim=2)

@@ -418,10 +418,12 @@ def main() -> None:
                         tilelang_modules=tilelang_modules,
                         tilelang_split_batch8=tilelang_split_batch8,
                     )
-                if grouped_gdn == "probe_qk":
+                if grouped_gdn in ("probe_qk", "swift_packed"):
                     from benchmark_fla import diagnose_fla_packed_qk_grouping
 
-                    self.fla_grouped_counts = diagnose_fla_packed_qk_grouping(emit)
+                    self.fla_grouped_counts = diagnose_fla_packed_qk_grouping(
+                        emit, require_swift_grouping=grouped_gdn == "swift_packed",
+                    )
                 packed_kkt = os.environ.get("QWEN36_FLA_PACKED_KKT") == "1"
                 if packed_kkt or os.environ.get("QWEN36_FLA_SEPARATE_KKT") == "1":
                     from benchmark_fla import enable_fla_separate_kkt

@@ -217,8 +217,8 @@ def enable_fla_grouped_gdn(
     return counts
 
 
-def diagnose_fla_packed_qk_grouping(emit):
-    """Change FLA's Q/K input only, keeping the framework's original packed forward."""
+def diagnose_fla_packed_qk_grouping(emit, *, require_swift_grouping=False):
+    """Check packed FLA Q/K heads, optionally grouping an existing adjacent repeat."""
     import torch
     from fla.ops.gated_delta_rule.chunk import ChunkGatedDeltaRuleFunction
 
@@ -240,6 +240,8 @@ def diagnose_fla_packed_qk_grouping(emit):
             return original(q, k, v, *args)
         if q.shape != v.shape or k.shape != v.shape:
             raise ValueError("Unexpected 16K GDN head geometry in the trained path.")
+        if require_swift_grouping:
+            raise RuntimeError("The experimental Swift packed path still duplicates Q/K heads.")
         if not counts["grouped_from_repeat"]:
             if not all(torch.equal(t[:, :, ::2, :], t[:, :, 1::2, :]) for t in (q, k)):
                 raise RuntimeError("The original Q/K inputs are not repeated in adjacent pairs.")
