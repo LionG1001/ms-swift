@@ -229,6 +229,12 @@ esac
 
 adam_moments=${QWEN36_ADAM_MOMENTS:-fp32}
 [[ $adam_moments == fp32 || $adam_moments == bf16 ]] || die "Expected fp32 or bf16 Adam moments."
+mate_gdn_prefill=${QWEN36_MATE_GDN_PREFILL:-0}
+[[ $mate_gdn_prefill =~ ^[01]$ ]] || die "The MATE GDN prefill switch expects 0 or 1."
+if (( mate_gdn_prefill )); then
+    [[ $profile == pp1ep8 && $packed_kkt == 1 && ${QWEN36_FLA_GROUPED_GDN:-} == swift_packed ]] ||
+        die "MATE GDN prefill requires the Swift packed Q/K recipe."
+fi
 ep_overlap=${QWEN36_PACKED_EP_SCHEDULE:-0}
 [[ $ep_overlap =~ ^[01]$ ]] || die "The experimental EP overlap switch expects 0 or 1."
 ace_buffers=1
@@ -258,6 +264,7 @@ worker_sources=(
     "$script_dir/scripts/summarize_insqa.py"
 )
 if [[ $mate_wgrad == direct ]]; then worker_sources+=("$common/megatron_mate_wgrad.py"); fi
+if (( mate_gdn_prefill )); then worker_sources+=("$script_dir/scripts/megatron_fla_mate_prefill.py"); fi
 if (( ep_overlap )); then worker_sources+=("$script_dir/scripts/megatron_packed_ep_schedule.py"); fi
 if (( single_param_gather )); then worker_sources+=("$common/megatron_param_sync.py"); fi
 if [[ -n $retain_layers ]]; then worker_sources+=("$common/megatron_retain_decoder_activations.py"); fi
@@ -281,6 +288,7 @@ for rank in "${!pods[@]}"; do
     printf 'node_rank=%s host=%s pod=%s/%s\n' "$rank" "${hosts[$rank]}" "$namespace" "${pods[$rank]}"
 done
 if [[ $adam_moments == bf16 ]]; then printf 'adam_moments=bf16\n'; fi
+if (( mate_gdn_prefill )); then printf 'mate_gdn_prefill=1\n'; fi
 if (( ep_overlap )); then printf 'packed_ep_schedule=1 ace_buffers=%s\n' "$ace_buffers"; fi
 if (( profile_step )); then printf 'profile_ranks=%s\n' "$trace_ranks"; fi
 if (( dry_run )); then exit 0; fi
@@ -371,6 +379,7 @@ worker_env=(
     QWEN36_HEAD_RECOMPUTE_ROWS="$head_recompute_rows" QWEN36_SINGLE_PARAM_GATHER="$single_param_gather"
     QWEN36_SAVE_ACTIVATION_LAYERS="$retain_layers" QWEN36_MATE_WGRAD="$mate_wgrad"
     QWEN36_SAVE_GDN_LAYERS="$retain_gdn"
+    QWEN36_MATE_GDN_PREFILL="$mate_gdn_prefill"
     USE_DEEPEP_ACE="$use_ace" QWEN36_ACE_TOKEN_CAPACITY="$capacity" DEEPEP_ACE_NUM_BUFFERS="$ace_buffers"
     QWEN36_PACKED_EP_SCHEDULE="$ep_overlap" QWEN36_ADAM_MOMENTS="$adam_moments"
     QWEN36_PROFILE_STEP="$profile_step" QWEN36_PROFILE_RANKS="$trace_ranks"

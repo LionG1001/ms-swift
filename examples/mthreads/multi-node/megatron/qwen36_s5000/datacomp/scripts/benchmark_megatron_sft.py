@@ -432,6 +432,11 @@ def main() -> None:
                     from benchmark_fla import enable_fla_separate_kkt
 
                     self.fla_kkt_counts = enable_fla_separate_kkt(packed=packed_kkt)
+                self.mate_gdn_prefill_counts = None
+                if os.environ.get("QWEN36_MATE_GDN_PREFILL") == "1":
+                    from megatron_fla_mate_prefill import enable_packed_mate_gdn_prefill
+
+                    self.mate_gdn_prefill_counts, self.restore_mate_gdn_prefill = enable_packed_mate_gdn_prefill()
                 if rank == 0 and os.environ.get("QWEN36_CAPTURE_PACKED_GDN") == "1":
                     from probe_packed_kkt import capture_first_gdn
 
@@ -572,6 +577,9 @@ def main() -> None:
                 if self.retained_activation_counts is not None:
                     emit({"event": "retained_decoder_layers", "calls_by_layer": self.retained_activation_counts})
                     self.restore_activation_checkpoints()
+                if self.mate_gdn_prefill_counts is not None:
+                    emit({"event": "mate_gdn_prefill", **self.mate_gdn_prefill_counts})
+                    self.restore_mate_gdn_prefill()
                 if self.sdpa_counts is not None:
                     emit({"event": "attention_backend", **self.sdpa_counts})
                 if self.mate_wgrad_counts is not None:
