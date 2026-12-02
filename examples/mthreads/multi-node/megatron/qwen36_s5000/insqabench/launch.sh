@@ -239,6 +239,12 @@ if (( mate_gdn_prefill )); then
     [[ $profile == pp1ep8 && $packed_kkt == 1 && $grouped_gdn == swift_packed ]] ||
         die "MATE GDN prefill requires the Swift packed Q/K recipe."
 fi
+balance_experts=${QWEN36_INSQA_BALANCE_EXPERTS:-0}
+[[ $balance_experts =~ ^[01]$ ]] || die "The balanced expert switch expects 0 or 1."
+if (( balance_experts )); then
+    [[ $profile == pp1ep8 && $use_ace == 1 ]] && (( steps < 1000 )) ||
+        die "Balanced experts require PP1/EP8 ACE and a run below the checkpoint interval."
+fi
 ep_overlap=${QWEN36_PACKED_EP_SCHEDULE:-0}
 [[ $ep_overlap =~ ^[01]$ ]] || die "The experimental EP overlap switch expects 0 or 1."
 ace_buffers=1
@@ -269,6 +275,10 @@ worker_sources=(
 )
 if [[ $mate_wgrad == direct ]]; then worker_sources+=("$common/megatron_mate_wgrad.py"); fi
 if (( mate_gdn_prefill )); then worker_sources+=("$script_dir/scripts/megatron_fla_mate_prefill.py"); fi
+if (( balance_experts )); then
+    worker_sources+=("$script_dir/scripts/megatron_expert_placement.py"
+                     "$script_dir/configs/insqa-ep8-expert-placement.json")
+fi
 if (( ep_overlap )); then worker_sources+=("$script_dir/scripts/megatron_packed_ep_schedule.py"); fi
 if (( single_param_gather )); then worker_sources+=("$common/megatron_param_sync.py"); fi
 if [[ -n $retain_layers ]]; then worker_sources+=("$common/megatron_retain_decoder_activations.py"); fi
@@ -294,6 +304,7 @@ done
 if [[ $adam_moments == bf16 ]]; then printf 'adam_moments=bf16\n'; fi
 if [[ $grouped_gdn == swift_packed ]]; then printf 'swift_packed_qk=1\n'; fi
 if (( mate_gdn_prefill )); then printf 'mate_gdn_prefill=1\n'; fi
+if (( balance_experts )); then printf 'balanced_experts=1\n'; fi
 if (( expert_load_step )); then printf 'expert_load_step=%s\n' "$expert_load_step"; fi
 if (( ep_overlap )); then printf 'packed_ep_schedule=1 ace_buffers=%s\n' "$ace_buffers"; fi
 if (( profile_step )); then printf 'profile_ranks=%s\n' "$trace_ranks"; fi
@@ -398,6 +409,7 @@ worker_env=(
     QWEN36_PROFILE_DEEPEP_ACE="$((trace * use_ace))"
 )
 if [[ -v PYTORCH_JIT ]]; then worker_env+=(PYTORCH_JIT="$PYTORCH_JIT"); fi
+if (( balance_experts )); then worker_env+=(QWEN36_EXPERT_PLACEMENT="$scripts/insqa-ep8-expert-placement.json"); fi
 pids=()
 for rank in "${!pods[@]}"; do
     "${kube[@]}" exec "${pods[$rank]}" -c main -- env "${worker_env[@]}" \
