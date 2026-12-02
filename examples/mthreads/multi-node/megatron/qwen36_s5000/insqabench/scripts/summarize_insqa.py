@@ -42,12 +42,14 @@ def summarize_packed_sft(run):
     retained_by_rank = {}
     kkt_by_rank = {}
     mate_forward_by_rank = {}
+    gdn_backward_by_rank = {}
     manifest_path = run / "data-manifest.json"
     manifest = json.loads(manifest_path.read_text()) if manifest_path.is_file() else {}
     requested_layers = manifest.get("stage_recompute_layers")
     selective = tuple(map(int, filter(None, worker_setting(run, "QWEN36_SAVE_GDN_LAYERS", "").split(","))))
     retained = (*manifest.get("retained_decoder_layers", ()), *selective)
     uses_mate_prefill = worker_setting(run, "QWEN36_MATE_GDN_PREFILL", "0") == "1"
+    uses_packed_backward = worker_setting(run, "QWEN36_FLA_GDN_BWD_TUNE", "0") == "1"
     expected_hits = steps * result["global_batch"] // (result["world_size"] * result["micro_batch"])
     for rank in range(result["world_size"]):
         events = [json.loads(line) for line in (run / f"megatron.rank{rank}.jsonl").read_text().splitlines()]
@@ -84,6 +86,8 @@ def summarize_packed_sft(run):
                 kkt_by_rank[rank] = {key: value for key, value in event.items() if key != "event"}
             if event["event"] == "mate_gdn_prefill":
                 mate_forward_by_rank[rank] = {key: value for key, value in event.items() if key != "event"}
+            if event["event"] == "fla_gdn_backward_tuning":
+                gdn_backward_by_rank[rank] = {key: value for key, value in event.items() if key != "event"}
             if event["event"] == "selective_gdn_retention" and tuple(event["layers"]) != selective:
                 raise ValueError(f"Unexpected selective GDN layers on rank {rank}.")
         if requested_layers and recompute_by_rank.get(rank) != requested_layers[stage]:
@@ -99,6 +103,10 @@ def summarize_packed_sft(run):
             counts = kkt_by_rank.get(rank, {})
             if not counts.get("separate_packed") or counts.get("native"):
                 raise ValueError(f"Packed KKT was missing or fell back on rank {rank}: {counts}")
+        if uses_packed_backward:
+            counts = gdn_backward_by_rank.get(rank, {})
+            if set(counts) != {"wy", "dhu"} or not counts["wy"] or counts["wy"] != counts["dhu"]:
+                raise ValueError(f"Tuned GDN backward was missing or fell back on rank {rank}: {counts}")
     if not attention["packed_sdpa"] or attention["fallback"] or not head["sparse"] or head["native"]:
         raise ValueError("Expected packed SDPA and the supervised-token vocabulary projection.")
     if manifest.get("tiled_vocab_ce") and head["tiled_ce"] != head["sparse"]:
@@ -154,6 +162,7 @@ def summarize_packed_sft(run):
         selective_gdn_layers=selective,
         gdn_kkt_by_rank=kkt_by_rank,
         mate_gdn_prefill_by_rank=mate_forward_by_rank,
+        gdn_backward_tuning_by_rank=gdn_backward_by_rank,
     )
     return result
 

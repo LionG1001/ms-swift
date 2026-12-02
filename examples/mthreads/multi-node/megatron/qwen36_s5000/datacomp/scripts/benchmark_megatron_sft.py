@@ -437,6 +437,11 @@ def main() -> None:
                     from megatron_fla_mate_prefill import enable_packed_mate_gdn_prefill
 
                     self.mate_gdn_prefill_counts, self.restore_mate_gdn_prefill = enable_packed_mate_gdn_prefill()
+                self.gdn_backward_counts = None
+                if os.environ.get("QWEN36_FLA_GDN_BWD_TUNE") == "1":
+                    from megatron_fla_gdn_backward import enable_packed_gdn_backward_tuning
+
+                    self.gdn_backward_counts, self.restore_gdn_backward = enable_packed_gdn_backward_tuning()
                 if rank == 0 and os.environ.get("QWEN36_CAPTURE_PACKED_GDN") == "1":
                     from probe_packed_kkt import capture_first_gdn
 
@@ -580,6 +585,9 @@ def main() -> None:
                 if self.mate_gdn_prefill_counts is not None:
                     emit({"event": "mate_gdn_prefill", **self.mate_gdn_prefill_counts})
                     self.restore_mate_gdn_prefill()
+                if self.gdn_backward_counts is not None:
+                    emit({"event": "fla_gdn_backward_tuning", **self.gdn_backward_counts})
+                    self.restore_gdn_backward()
                 if self.sdpa_counts is not None:
                     emit({"event": "attention_backend", **self.sdpa_counts})
                 if self.mate_wgrad_counts is not None:
