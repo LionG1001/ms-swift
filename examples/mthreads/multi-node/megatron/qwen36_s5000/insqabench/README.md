@@ -65,6 +65,7 @@ bash launch-pp4-ep4.sh hostfile
 | `bash launch-retained-gdn-te-rmsnorm.sh hostfile` | 保留 8 层 GDN 激活并融合零中心 RMSNorm。 |
 | `bash launch-retained-gdn-state.sh hostfile` | 在串行 ACE 配方的重算阶段，由 MATE 前向保存块状态供 FLA 反向使用。 |
 | `bash launch-shared-expert-overlap.sh hostfile` | 让共享专家的计算与路由专家的传输重叠。 |
+| `bash launch-retained-gdn-state-shared-expert.sh hostfile` | 组合 GDN 块状态复用和共享专家重叠。 |
 | `bash launch-retain-gdn.sh hostfile` | 使用 BF16 动量，保留 8 个 GDN 子层的激活，已选层的专家 MLP 继续重算。 |
 | `bash launch-deepep.sh hostfile` | 使用普通 DeepEP 执行专家传输。 |
 
