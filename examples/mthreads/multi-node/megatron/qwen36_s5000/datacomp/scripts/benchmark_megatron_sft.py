@@ -111,6 +111,13 @@ def main() -> None:
             from megatron_ace_capacity import set_ace_token_capacity
 
             emit({"event": "ace_uniform_capacity", **set_ace_token_capacity(ace_capacity)})
+        fla_rmsnorm_counts = None
+        if os.environ.get("QWEN36_FLA_RMSNORM") == "1":
+            from megatron_fla_rmsnorm import enable_fla_rmsnorm
+
+            if os.environ.get("QWEN36_TE_RMSNORM") == "1":
+                raise ValueError("Select one fused RMSNorm backend.")
+            fla_rmsnorm_counts = enable_fla_rmsnorm()
         te_rmsnorm_counts = None
         if os.environ.get("QWEN36_TE_RMSNORM") == "1":
             from megatron_te_rmsnorm import enable_te_rmsnorm
@@ -558,6 +565,8 @@ def main() -> None:
                     if not self.masked_caption_ce_counts["calls"]:
                         raise RuntimeError("Masked caption cross entropy did not run.")
                     emit({"event": "masked_caption_cross_entropy", **self.masked_caption_ce_counts})
+                if fla_rmsnorm_counts is not None:
+                    emit({"event": "fla_rmsnorm_backend", **fla_rmsnorm_counts})
                 if te_rmsnorm_counts is not None:
                     emit({"event": "te_rmsnorm_backend", **te_rmsnorm_counts})
                 if deferred_p2p_sends is not None:
