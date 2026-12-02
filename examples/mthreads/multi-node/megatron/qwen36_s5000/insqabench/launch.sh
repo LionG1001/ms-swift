@@ -212,7 +212,7 @@ fi
     die "QWEN36_HEAD_RECOMPUTE_ROWS needs a count below 16384."
 (( head_recompute_rows == 0 || tiled_vocab_ce == 1 )) || die "Head recompute requires tiled cross-entropy."
 [[ $single_param_gather =~ ^[01]$ ]] || die "QWEN36_SINGLE_PARAM_GATHER accepts 0 or 1."
-[[ $mate_wgrad == 0 || ($mate_wgrad == direct && $profile == pp1ep8 && $grads == bf16) ]] ||
+[[ $mate_wgrad == 0 || (($mate_wgrad == direct || $mate_wgrad == full) && $profile == pp1ep8 && $grads == bf16) ]] ||
     die "MATE direct wgrad requires PP1/EP8 and BF16 main gradients."
 if [[ -v PYTORCH_JIT && ! $PYTORCH_JIT =~ ^[01]$ ]]; then
     die "PYTORCH_JIT accepts 0 or 1."
@@ -269,6 +269,8 @@ route_sample_step=${QWEN36_ROUTE_SAMPLE_STEP:-0}
 if (( route_sample_step && ! balance_experts )); then die "Route sampling requires the balanced expert recipe."; fi
 ep_overlap=${QWEN36_PACKED_EP_SCHEDULE:-0}
 [[ $ep_overlap =~ ^[01]$ ]] || die "The experimental EP overlap switch expects 0 or 1."
+[[ $mate_wgrad != full || $ep_overlap == 0 ]] ||
+    die "MATE expert forward and input-gradient kernels require the serial ACE schedule."
 (( ! mate_gdn_state || ! ep_overlap )) ||
     die "MATE training-state reuse currently requires serial activation checkpoint replay."
 shared_overlap=${QWEN36_SHARED_EXPERT_OVERLAP:-0}
@@ -312,7 +314,7 @@ worker_sources=(
     "$script_dir/scripts/prepare_insqa_megatron.py"
     "$script_dir/scripts/summarize_insqa.py"
 )
-if [[ $mate_wgrad == direct ]]; then worker_sources+=("$common/megatron_mate_wgrad.py"); fi
+if [[ $mate_wgrad == direct || $mate_wgrad == full ]]; then worker_sources+=("$common/megatron_mate_wgrad.py"); fi
 if (( te_rmsnorm )); then worker_sources+=("$common/megatron_te_rmsnorm.py"); fi
 if (( fla_rmsnorm )); then worker_sources+=("$common/megatron_fla_rmsnorm.py"); fi
 if (( mate_gdn_prefill )); then worker_sources+=("$script_dir/scripts/megatron_fla_mate_prefill.py"); fi
@@ -359,6 +361,7 @@ if (( route_sample_step )); then printf 'expert_route_sample_step=%s\n' "$route_
 if (( expert_load_step )); then printf 'expert_load_step=%s\n' "$expert_load_step"; fi
 if (( ep_overlap )); then printf 'packed_ep_schedule=1 ace_buffers=%s\n' "$ace_buffers"; fi
 if (( shared_overlap )); then printf 'shared_expert_overlap=1\n'; fi
+if [[ $mate_wgrad == full ]]; then printf 'mate_expert_full_projection=1\n'; fi
 if (( fence_ace_combine )); then printf 'ace_combine_payload_event=1\n'; fi
 if (( protect_ace_reuse )); then printf 'ace_combine_slot_reuse_fence=1\n'; fi
 if (( profile_step )); then printf 'profile_ranks=%s\n' "$trace_ranks"; fi

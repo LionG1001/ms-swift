@@ -176,7 +176,7 @@ def main() -> None:
         mate_wgrad_mode = os.environ.get("QWEN36_MATE_WGRAD")
         mate_layout_counts = None
         restore_mate_layout = None
-        if mate_wgrad_mode == "direct":
+        if mate_wgrad_mode in ("direct", "full"):
             from megatron_mate_wgrad import enable_mate_wgrad_layout
 
             mate_layout_counts, restore_mate_layout = enable_mate_wgrad_layout()
@@ -422,10 +422,13 @@ def main() -> None:
                         self.trainer, tilelang=attention_mode == "tilelang", grouped_kv=grouped_kv,
                         attention_prefix=datacomp_mlp_rows.attention_prefix if trim_masked_attention else None,
                     )
-                if mate_wgrad_mode in ("1", "direct"):
+                if mate_wgrad_mode in ("1", "direct", "full"):
                     from megatron_mate_wgrad import enable_mate_wgrad
 
-                    self.mate_wgrad_counts = enable_mate_wgrad(direct_only=mate_wgrad_mode == "direct")
+                    self.mate_wgrad_counts = enable_mate_wgrad(
+                        direct_only=mate_wgrad_mode in ("direct", "full"),
+                        include_forward_and_dgrad=mate_wgrad_mode == "full",
+                    )
                 if os.environ.get("QWEN36_WEIGHTED_SWIGLU") == "1":
                     from megatron_weighted_swiglu import enable_weighted_swiglu
 
@@ -623,6 +626,11 @@ def main() -> None:
                 if self.sdpa_counts is not None:
                     emit({"event": "attention_backend", **self.sdpa_counts})
                 if self.mate_wgrad_counts is not None:
+                    if mate_wgrad_mode == "full" and not all(
+                        self.mate_wgrad_counts[f"mate_{projection}_{phase}_direct"] > 0
+                        for projection in ("fc1", "fc2") for phase in ("forward", "dgrad")
+                    ):
+                        raise RuntimeError("MATE forward or input-gradient projections did not run.")
                     emit({"event": "mate_wgrad_backend", **self.mate_wgrad_counts})
                 if mate_layout_counts is not None:
                     emit({"event": "mate_wgrad_layout", **mate_layout_counts})
