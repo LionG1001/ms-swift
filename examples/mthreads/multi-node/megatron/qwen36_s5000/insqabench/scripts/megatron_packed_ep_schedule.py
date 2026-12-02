@@ -75,6 +75,39 @@ def _build_schedule_plan(
     )
 
 
+def _keep_ace_owned_storage(emit):
+    from megatron.core.pipeline_parallel.utils import ScheduleNode
+
+    original = ScheduleNode._forward
+    recorded = False
+
+    @wraps(original)
+    def forward(node, *inputs):
+        nonlocal recorded
+        if not node.free_input or node.name != "moe_combine":
+            return original(node, *inputs)
+        storages = [(tensor, tensor.untyped_storage()) for tensor in inputs if tensor is not None]
+        if all(storage.resizable() for _, storage in storages):
+            return original(node, *inputs)
+
+        # ACE owns its registered staging buffer. Release only Torch-owned inputs.
+        node.free_input = False
+        try:
+            output = original(node, *inputs)
+        finally:
+            node.free_input = True
+        for tensor, storage in storages:
+            tensor.record_stream(node.stream)
+            if storage.resizable():
+                storage.resize_(0)
+        if not recorded:
+            emit({"event": "packed_ep_preserved_ace_staging"})
+            recorded = True
+        return output
+
+    ScheduleNode._forward = forward
+
+
 def enable_packed_ep_schedule(emit):
     from mcore_bridge.model.mm_gpt_model import MultimodalGPTModel
     from mcore_bridge.model.mm_gpts.qwen3_5 import Qwen3_5MoeGatedDeltaNet
@@ -83,6 +116,7 @@ def enable_packed_ep_schedule(emit):
     original = MegatronTrainer.forward_step
     if hasattr(MultimodalGPTModel, "build_schedule_plan") or "return_schedule_plan" in signature(original).parameters:
         raise RuntimeError("Unexpected Megatron bridge schedule API.")
+    _keep_ace_owned_storage(emit)
     recorded = False
 
     @wraps(original)
