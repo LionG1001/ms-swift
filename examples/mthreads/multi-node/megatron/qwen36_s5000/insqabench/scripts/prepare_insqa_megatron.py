@@ -33,6 +33,7 @@ def main():
     parser.add_argument("--tiled-vocab-ce", choices=("0", "1"), default="0")
     parser.add_argument("--head-recompute-rows", type=int, default=0)
     parser.add_argument("--save-activation-layers", default="")
+    parser.add_argument("--ep-overlap", choices=("0", "1"), default="0")
     args = parser.parse_args()
     experts, decoder_layers = layouts[args.profile]
     pipeline = len(decoder_layers)
@@ -57,6 +58,12 @@ def main():
     if (not 0 <= args.head_recompute_rows < args.length
             or (args.head_recompute_rows and args.tiled_vocab_ce != "1")):
         parser.error("head recompute needs tiled cross-entropy and a row count below the sequence length")
+    ep_overlap = args.ep_overlap == "1"
+    if ep_overlap and (args.profile != "pp1ep8" or args.expert_transport != "ace"
+                       or args.main_grads_dtype != "bf16" or args.packing != "1"
+                       or args.length != 16384 or args.micro_batch != 1
+                       or stage_recompute != [39] or args.save_activation_layers):
+        parser.error("Packed EP overlap requires the default PP1/EP8 BF16 16K ACE recipe.")
     model_config = (args.model / "config.json").read_bytes()
     retained = []
     if args.save_activation_layers:
@@ -114,6 +121,10 @@ def main():
                         "--no_save_rng": "false"})
     if stage_recompute:
         options.update({"--recompute_method": "block", "--recompute_num_layers": str(min(decoder_layers))})
+    if ep_overlap:
+        extra = json.loads(options["--megatron_extra_kwargs"])
+        extra["overlap_moe_expert_parallel_comm"] = True
+        options["--megatron_extra_kwargs"] = json.dumps(extra)
     if args.packing == "1":
         options.update({
             "--packing": "true", "--padding_free": "true", "--packing_length": str(args.length),
@@ -141,6 +152,8 @@ def main():
         manifest["head_recompute_rows"] = args.head_recompute_rows
     if retained:
         manifest["retained_decoder_layers"] = retained
+    if ep_overlap:
+        manifest["packed_ep_schedule"] = True
     (run / "data-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
     print(run)
 

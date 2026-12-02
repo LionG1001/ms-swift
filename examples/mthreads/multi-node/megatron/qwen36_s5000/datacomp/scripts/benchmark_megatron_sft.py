@@ -97,6 +97,10 @@ def main() -> None:
             log.write(json.dumps(row, allow_nan=False) + "\n")
 
         emit({"event": "training_mode", "mode": training_mode})
+        if os.environ.get("QWEN36_PACKED_EP_SCHEDULE") == "1":
+            from megatron_packed_ep_schedule import enable_packed_ep_schedule
+
+            enable_packed_ep_schedule(emit)
         ace_capacity = int(os.environ.get("QWEN36_ACE_TOKEN_CAPACITY", "0"))
         if ace_capacity:
             if os.environ.get("USE_DEEPEP_ACE") != "1":
@@ -404,11 +408,14 @@ def main() -> None:
 
                     self.fla_conv_counts = enable_fla_short_convolution()
                 grouped_gdn = os.environ.get("QWEN36_FLA_GROUPED_GDN")
-                if grouped_gdn in ("1", "fused_decay"):
+                if grouped_gdn in ("1", "fused_decay", "packed", "packed_fused_decay"):
                     from benchmark_fla import enable_fla_grouped_gdn
 
                     self.fla_grouped_counts = enable_fla_grouped_gdn(
-                        fuse_decay=grouped_gdn == "fused_decay", emit=emit, tilelang_modules=tilelang_modules,
+                        fuse_decay=grouped_gdn.endswith("fused_decay"),
+                        packed=grouped_gdn.startswith("packed"),
+                        emit=emit,
+                        tilelang_modules=tilelang_modules,
                         tilelang_split_batch8=tilelang_split_batch8,
                     )
                 packed_kkt = os.environ.get("QWEN36_FLA_PACKED_KKT") == "1"

@@ -8,6 +8,7 @@ Usage: bash launch.sh [--dry-run] [--steps N] HOSTFILE
 Runs Qwen3.6-35B-A3B BF16 SFT on two 8-card S5000 nodes.
 The recommended run uses 16K packing, PP1/EP8, MBS1, GBS128, DeepEP ACE and 20 steps.
 Use --steps N to change run length. The strategy-specific launchers accept the same option.
+For diagnostics, use --profile-step N with optional --profile-ranks 0,8.
 
 Use hosts.2node.example for the two Pod IPs and names, namespace, Deployment,
 and the absolute paths for shared data, model weights, frameworks and dependencies.
@@ -17,12 +18,12 @@ EOF
 
 die() { printf 'InsQABench: %s\n' "$*" >&2; exit 1; }
 
-dry_run=0 steps= global= transport= profile= grads= profile_step=0
+dry_run=0 steps= global= transport= profile= grads= profile_step=0 selected_trace_ranks=
 while (( $# )); do
     case $1 in
         --help|-h) usage; exit 0 ;;
         --dry-run) dry_run=1; shift ;;
-        --steps|--global-batch|--expert-transport|--profile|--main-grads-dtype|--profile-step)
+        --steps|--global-batch|--expert-transport|--profile|--main-grads-dtype|--profile-step|--profile-ranks)
             (( $# >= 2 )) || die "Missing value for $1."
             [[ -n $2 ]] || die "Empty value for $1."
             case $1 in
@@ -32,6 +33,7 @@ while (( $# )); do
                 --profile) profile=$2 ;;
                 --main-grads-dtype) grads=$2 ;;
                 --profile-step) profile_step=$2 ;;
+                --profile-ranks) selected_trace_ranks=$2 ;;
             esac
             shift 2 ;;
         --*) die "Unknown option: $1." ;;
@@ -157,6 +159,18 @@ timeout=${BENCHMARK_TIMEOUT_SECONDS:-$(( steps > 50 ? steps * 72 : 3600 ))}
     die "BENCHMARK_TIMEOUT_SECONDS must be at least 60."
 [[ $profile_step =~ ^(0|[1-9][0-9]{0,7})$ ]] && (( profile_step <= steps )) ||
     die "The profile step must be between zero and the total number of steps."
+if [[ -n $selected_trace_ranks ]]; then
+    (( profile_step > 0 )) || die "--profile-ranks requires a positive --profile-step."
+    [[ $selected_trace_ranks =~ ^([0-9]|1[0-5])(,([0-9]|1[0-5]))*$ ]] ||
+        die "--profile-ranks must be a comma-separated list of ranks from 0 to 15."
+    declare -A seen_trace_ranks=()
+    IFS=, read -r -a requested_ranks <<< "$selected_trace_ranks"
+    for rank in "${requested_ranks[@]}"; do
+        [[ ! ${seen_trace_ranks[$rank]+x} ]] || die "Duplicate profile rank: $rank."
+        seen_trace_ranks[$rank]=1
+    done
+    trace_ranks=$selected_trace_ranks
+fi
 if [[ -n $stage_recompute ]]; then
     [[ $stage_recompute =~ ^(0|[1-9][0-9]?)(,(0|[1-9][0-9]?))*$ ]] ||
         die "QWEN36_STAGE_RECOMPUTE_LAYERS needs one non-negative count per stage."
@@ -208,6 +222,15 @@ case $transport in
     *) die "Expected alltoall, deepep or ace expert transport." ;;
 esac
 
+ep_overlap=${QWEN36_PACKED_EP_SCHEDULE:-0}
+[[ $ep_overlap =~ ^[01]$ ]] || die "The experimental EP overlap switch expects 0 or 1."
+ace_buffers=1
+if (( ep_overlap )); then
+    [[ $profile == pp1ep8 && $use_ace == 1 && $grads == bf16 && $stage_recompute == 39 && -z $retain_layers ]] ||
+        die "Packed EP overlap requires the default PP1/EP8 BF16 ACE recipe."
+    ace_buffers=2
+fi
+
 # Keep the bundle list here so a dry run can catch an incomplete checkout.
 config="$script_dir/configs/insqa-megatron-sft.argv"
 worker_sources=(
@@ -228,6 +251,7 @@ worker_sources=(
     "$script_dir/scripts/summarize_insqa.py"
 )
 if [[ $mate_wgrad == direct ]]; then worker_sources+=("$common/megatron_mate_wgrad.py"); fi
+if (( ep_overlap )); then worker_sources+=("$script_dir/scripts/megatron_packed_ep_schedule.py"); fi
 if (( single_param_gather )); then worker_sources+=("$common/megatron_param_sync.py"); fi
 if [[ -n $retain_layers ]]; then worker_sources+=("$common/megatron_retain_decoder_activations.py"); fi
 if (( capture_gdn )); then worker_sources+=("$script_dir/scripts/probe_packed_kkt.py"); fi
@@ -248,6 +272,8 @@ if [[ -v PYTORCH_JIT ]]; then printf 'pytorch_jit=%s\n' "$PYTORCH_JIT"; fi
 for rank in "${!pods[@]}"; do
     printf 'node_rank=%s host=%s pod=%s/%s\n' "$rank" "${hosts[$rank]}" "$namespace" "${pods[$rank]}"
 done
+if (( ep_overlap )); then printf 'packed_ep_schedule=1 ace_buffers=%s\n' "$ace_buffers"; fi
+if (( profile_step )); then printf 'profile_ranks=%s\n' "$trace_ranks"; fi
 if (( dry_run )); then exit 0; fi
 
 command -v kubectl >/dev/null || die "kubectl is required on the control host."
@@ -308,8 +334,8 @@ run=$("${kube[@]}" exec -i "${pods[0]}" -c main -- bash -ec '
         --base-argv "$staging/configs/insqa-megatron-sft.argv" --run-dir "$staging/train" \
         --profile "${10}" --main-grads-dtype "${11}" --steps "$5" --micro-batch 1 --global-batch "$6" \
         --length 16384 --packing 1 --expert-transport "$7" --stage-recompute "$8" --packed-kkt "$9" \
-        --tiled-vocab-ce "${12}" --head-recompute-rows "${13}" --save-activation-layers "${14}"
-' bash "$root" "$checksum" "$dataset" "$model" "$steps" "$global" "$transport" "$stage_recompute" "$packed_kkt" "$profile" "$grads" "$tiled_vocab_ce" "$head_recompute_rows" "$retain_layers" < "$archive") ||
+        --tiled-vocab-ce "${12}" --head-recompute-rows "${13}" --save-activation-layers "${14}" --ep-overlap "${15}"
+' bash "$root" "$checksum" "$dataset" "$model" "$steps" "$global" "$transport" "$stage_recompute" "$packed_kkt" "$profile" "$grads" "$tiled_vocab_ce" "$head_recompute_rows" "$retain_layers" "$ep_overlap" < "$archive") ||
     die "Could not stage the source or prepare $dataset. See the error above."
 [[ $run == "$root"/runs/qwen36-megatron.*/train && $run != *$'\n'* ]] || die "Unexpected run directory."
 scripts="${run%/train}/scripts"
@@ -327,7 +353,7 @@ worker_env=(
     QWEN36_SWIFT_DEPS="$deps" QWEN36_REQUIRE_FLA=1 QWEN36_TRAINING_MODE=sft
     TORCH_COMPILE_DISABLE=1 QWEN36_MUSA_STREAM_AUTOTUNE=1
     QWEN36_MUSA_SDPA=1 QWEN36_DEFER_LOSS_REPORTING=1 QWEN36_WEIGHTED_SWIGLU=1
-    QWEN36_FLA_GATED_RMSNORM=1 QWEN36_FLA_SHORT_CONV=1 QWEN36_FLA_GROUPED_GDN=1
+    QWEN36_FLA_GATED_RMSNORM=1 QWEN36_FLA_SHORT_CONV=1 QWEN36_FLA_GROUPED_GDN="${QWEN36_FLA_GROUPED_GDN:-1}"
     QWEN36_FLA_SEPARATE_KKT=1 QWEN36_TE_PERMUTATION_PREFIX=1
     QWEN36_STAGE_RECOMPUTE_LAYERS="$stage_recompute" QWEN36_FLA_PACKED_KKT="$packed_kkt"
     QWEN36_CAPTURE_PACKED_GDN="$capture_gdn"
@@ -335,7 +361,8 @@ worker_env=(
     QWEN36_TILED_VOCAB_CE="$tiled_vocab_ce"
     QWEN36_HEAD_RECOMPUTE_ROWS="$head_recompute_rows" QWEN36_SINGLE_PARAM_GATHER="$single_param_gather"
     QWEN36_SAVE_ACTIVATION_LAYERS="$retain_layers" QWEN36_MATE_WGRAD="$mate_wgrad"
-    USE_DEEPEP_ACE="$use_ace" QWEN36_ACE_TOKEN_CAPACITY="$capacity" DEEPEP_ACE_NUM_BUFFERS=1
+    USE_DEEPEP_ACE="$use_ace" QWEN36_ACE_TOKEN_CAPACITY="$capacity" DEEPEP_ACE_NUM_BUFFERS="$ace_buffers"
+    QWEN36_PACKED_EP_SCHEDULE="$ep_overlap"
     QWEN36_PROFILE_STEP="$profile_step" QWEN36_PROFILE_RANKS="$trace_ranks"
     QWEN36_PROFILE_PACKED_SFT="$trace" QWEN36_PROFILE_EXPERT_GEMM="$trace" QWEN36_PROFILE_PIPELINE_P2P="$trace"
     QWEN36_PROFILE_DEEPEP_ACE="$((trace * use_ace))"

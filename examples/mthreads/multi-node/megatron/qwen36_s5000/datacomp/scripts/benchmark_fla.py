@@ -107,13 +107,21 @@ def enable_fla_short_convolution():
     return counts
 
 
-def enable_fla_grouped_gdn(*, fuse_decay=False, emit=None, tilelang_modules=(), tilelang_split_batch8=False):
-    """Run grouped GDN, optionally using TileLang on selected recomputed layers."""
+def enable_fla_grouped_gdn(
+    *, fuse_decay=False, packed=False, packed_chunk_size=64, packed_state_v_first=False, emit=None,
+    tilelang_modules=(), tilelang_split_batch8=False
+):
+    """Pass grouped Q/K to FLA without duplicating heads. Preserve packed segment boundaries."""
     import torch
     from torch.nn.functional import softplus
     from transformers.models.qwen3_5_moe import modeling_qwen3_5_moe as model
 
-    if fuse_decay:
+    if packed_chunk_size not in (16, 32, 64):
+        raise ValueError("Packed GDN chunk size must be 16, 32, or 64.")
+    alternate_packed_layout = packed_chunk_size != 64 or packed_state_v_first
+    if alternate_packed_layout and not packed:
+        raise ValueError("A packed GDN layout requires the packed grouped path.")
+    if fuse_decay or alternate_packed_layout:
         from fla.ops.gated_delta_rule import chunk_gated_delta_rule
     if tilelang_modules:
         from fla.modules.l2norm import l2norm
@@ -124,10 +132,20 @@ def enable_fla_grouped_gdn(*, fuse_decay=False, emit=None, tilelang_modules=(), 
 
     @wraps(original)
     def forward(module, hidden_states, cache_params=None, attention_mask=None, **kwargs):
+        cu_seqlens = kwargs.get("cu_seq_lens_q")
+        packed_input = (
+            packed and kwargs.keys() == {"cu_seq_lens_q"}
+            and attention_mask is None
+            and hidden_states.shape == (1, 16384, 2048)
+            and isinstance(cu_seqlens, torch.Tensor)
+            and cu_seqlens.device == hidden_states.device
+            and cu_seqlens.dtype in (torch.int32, torch.int64)
+            and cu_seqlens.is_contiguous() and cu_seqlens.ndim == 1 and cu_seqlens.numel() >= 2
+        )
+        fixed_input = not kwargs and hidden_states.ndim == 3 and hidden_states.shape[1:] == (4096, 2048)
         if (
-            not module.training or cache_params is not None or kwargs
+            not module.training or cache_params is not None or not (fixed_input or packed_input)
             or hidden_states.device.type != "musa" or hidden_states.dtype != torch.bfloat16
-            or hidden_states.ndim != 3 or hidden_states.shape[1:] != (4096, 2048)
             or (module.num_k_heads, module.num_v_heads, module.head_k_dim, module.head_v_dim) != (16, 32, 128, 128)
         ):
             counts["native"] += 1
@@ -140,21 +158,21 @@ def enable_fla_grouped_gdn(*, fuse_decay=False, emit=None, tilelang_modules=(), 
         beta_logit = module.in_proj_b(hidden_states)
         decay = module.in_proj_a(hidden_states)
         mixed_qkv = model.causal_conv1d_fn(
-            mixed_qkv, module.conv1d.weight.squeeze(1), module.conv1d.bias, activation=module.activation,
+            mixed_qkv, module.conv1d.weight.squeeze(1), module.conv1d.bias, activation=module.activation, **kwargs,
         ).transpose(1, 2)
         q, k, v = (
             tensor.reshape(batch, length, -1, module.head_k_dim)
             for tensor in mixed_qkv.split((module.key_dim, module.key_dim, module.value_dim), dim=-1)
         )
         fused_decay = (
-            fuse_decay and batch == 4 and decay.dtype == torch.bfloat16 and decay.is_contiguous()
+            fuse_decay and (batch == 4 or packed_input) and decay.dtype == torch.bfloat16 and decay.is_contiguous()
             and module.A_log.shape == module.dt_bias.shape == (32,)
             and module.A_log.dtype == module.dt_bias.dtype == decay.dtype
             and module.A_log.device == module.dt_bias.device == decay.device
             and module.A_log.is_contiguous() and module.dt_bias.is_contiguous()
         )
         split_batch = tilelang_split_batch8 and batch == 8
-        if module in tilelang_modules and (batch == 4 or split_batch):
+        if fixed_input and module in tilelang_modules and (batch == 4 or split_batch):
             decay = -module.A_log.float().exp() * softplus(decay.float() + module.dt_bias)
             beta = beta_logit.sigmoid()
             if split_batch:
@@ -171,22 +189,24 @@ def enable_fla_grouped_gdn(*, fuse_decay=False, emit=None, tilelang_modules=(), 
             else:
                 output, _ = gated_delta_net(l2norm(q), l2norm(k), v, decay, beta, backend="tilelang")
             counts["tilelang"] += 1
-        elif fused_decay:
-            # The Transformers adapter filters FLA's keyword arguments against its explicit signature.
-            output, _ = chunk_gated_delta_rule(
-                q, k, v, g=decay, beta=beta_logit.sigmoid(), initial_state=None,
-                output_final_state=False, use_qk_l2norm_in_kernel=True, cu_seqlens=None,
-                use_gate_in_kernel=True, A_log=module.A_log, dt_bias=module.dt_bias,
-            )
         else:
-            decay = -module.A_log.float().exp() * softplus(decay.float() + module.dt_bias)
-            output, _ = model.torch_chunk_gated_delta_rule(
+            use_direct_fla = fused_decay or (packed_input and alternate_packed_layout)
+            delta_rule = chunk_gated_delta_rule if use_direct_fla else model.torch_chunk_gated_delta_rule
+            extra = {}
+            if fused_decay:
+                # The Transformers hub adapter filters extra FLA keywords.
+                extra.update(use_gate_in_kernel=True, A_log=module.A_log, dt_bias=module.dt_bias)
+            else:
+                decay = -module.A_log.float().exp() * softplus(decay.float() + module.dt_bias)
+            if packed_input and alternate_packed_layout:
+                extra.update(chunk_size=packed_chunk_size, state_v_first=packed_state_v_first)
+            output, _ = delta_rule(
                 q, k, v, g=decay, beta=beta_logit.sigmoid(), initial_state=None,
-                output_final_state=False, use_qk_l2norm_in_kernel=True, cu_seqlens=None,
+                output_final_state=False, use_qk_l2norm_in_kernel=True, cu_seqlens=cu_seqlens, **extra,
             )
         output = module.norm(output.reshape(-1, module.head_v_dim), gate.reshape(-1, module.head_v_dim))
         result = module.out_proj(output.reshape(batch, length, -1))
-        counts["grouped"] += 1
+        counts["grouped_packed" if packed_input else "grouped"] += 1
         if fuse_decay:
             counts["fused_decay" if fused_decay else "eager_decay"] += 1
             if fused_decay and counts["fused_decay"] == 1 and emit is not None:
@@ -213,7 +233,7 @@ def enable_fla_separate_kkt(*, packed=False):
     @wraps(original)
     def forward(k, v, g=None, beta=None, cu_seqlens=None, chunk_size=64, chunk_indices=None):
         if (
-            chunk_size != 64 or k.device.type != "musa" or k.dtype != torch.bfloat16
+            chunk_size not in (16, 32, 64) or k.device.type != "musa" or k.dtype != torch.bfloat16
             or k.ndim != 4 or k.shape[2] not in (16, 32) or k.shape[3] != 128
             or v.shape != (*k.shape[:2], 32, 128)
             or v.device != k.device or v.dtype != k.dtype
@@ -225,7 +245,9 @@ def enable_fla_separate_kkt(*, packed=False):
             counts["native"] += 1
             return original(k, v, g, beta, cu_seqlens, chunk_size, chunk_indices)
 
-        fixed_4k = k.shape[1] == 4096 and cu_seqlens is None and chunk_indices is None
+        fixed_4k = (
+            chunk_size == 64 and k.shape[1] == 4096 and cu_seqlens is None and chunk_indices is None
+        )
         packed_16k = (
             packed and k.shape[:2] == (1, 16384)
             and cu_seqlens is not None and cu_seqlens.ndim == 1 and cu_seqlens.numel() >= 2
