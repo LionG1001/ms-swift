@@ -247,10 +247,13 @@ def main() -> None:
                 gdn_only_layers = tuple(int(x) for x in os.environ.get("QWEN36_SAVE_GDN_LAYERS", "").split(",") if x)
                 self.retained_activation_counts = None
                 self.replay_combine_counts = None
+                replay_fc2_skip = None
                 if os.environ.get("QWEN36_SKIP_REPLAY_COMBINE") == "1":
                     from megatron_replay_combine import enable_replay_combine
 
-                    self.replay_combine_counts = enable_replay_combine(self.trainer, emit)
+                    self.replay_combine_counts, replay_fc2_skip = enable_replay_combine(
+                        self.trainer, emit, skip_routed_tail=os.environ.get("QWEN36_SKIP_REPLAY_MOE_TAIL") == "1",
+                    )
                 if retain_layers or gdn_only_layers:
                     from megatron_retain_decoder_activations import retain_decoder_activations
 
@@ -433,6 +436,7 @@ def main() -> None:
                     self.mate_wgrad_counts = enable_mate_wgrad(
                         direct_only=mate_wgrad_mode in ("direct", "full"),
                         include_forward_and_dgrad=mate_wgrad_mode == "full",
+                        replay_fc2_skip=replay_fc2_skip,
                     )
                 if os.environ.get("QWEN36_WEIGHTED_SWIGLU") == "1":
                     from megatron_weighted_swiglu import enable_weighted_swiglu
@@ -620,6 +624,10 @@ def main() -> None:
                 if self.replay_combine_counts is not None:
                     if not self.replay_combine_counts["skipped_calls"]:
                         raise RuntimeError("Replay combine was enabled but did not run.")
+                    if os.environ.get("QWEN36_SKIP_REPLAY_MOE_TAIL") == "1":
+                        counts = self.replay_combine_counts
+                        if not counts["skipped_fc2_forward"] == counts["skipped_unpermute_forward"] == counts["skipped_calls"]:
+                            raise RuntimeError("The routed expert tail was skipped only in some checkpoints.")
                     emit({"event": "replay_combine", **self.replay_combine_counts})
                     self.restore_activation_checkpoints()
                 if self.mate_gdn_prefill_counts is not None:

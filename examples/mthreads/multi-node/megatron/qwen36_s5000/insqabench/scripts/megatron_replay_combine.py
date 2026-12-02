@@ -5,7 +5,7 @@ from contextvars import ContextVar
 from functools import wraps
 
 
-def enable_replay_combine(trainer, emit):
+def enable_replay_combine(trainer, emit, *, skip_routed_tail=False):
     import torch
     from mcore_bridge.model.modules.transformer_layer import TransformerLayer
     from megatron.core.tensor_parallel import activation_replay
@@ -45,6 +45,7 @@ def enable_replay_combine(trainer, emit):
             raise ValueError(f"Unsupported replay combine token dispatcher: {type(dispatcher)!r}.")
 
     replay_rows = ContextVar("replay_combine_rows", default=None)
+    routed_replay = ContextVar("routed_expert_replay", default=False)
     counts = Counter()
     transport = token_dispatcher.fused_combine
 
@@ -86,8 +87,61 @@ def enable_replay_combine(trainer, emit):
 
         return run
 
+    def record_fc2_skip():
+        if not routed_replay.get():
+            return False
+        counts["skipped_fc2_forward"] += 1
+        return True
+
     for layer in block.layers:
         manager = layer.mlp.token_dispatcher._comm_manager
         manager.combine = wrap_combine(manager)
+        if skip_routed_tail:
+            _enable_routed_tail(layer.mlp, manager, activation_replay, routed_replay, counts)
     token_dispatcher.fused_combine = fused_combine
-    return counts
+    return counts, record_fc2_skip if skip_routed_tail else None
+
+
+def _enable_routed_tail(experts, manager, activation_replay, routed_replay, counts):
+    import torch
+    from transformer_engine.pytorch import permutation
+
+    routed = experts.routed_experts_compute
+    restore = manager.get_restored_hidden_states_by_experts
+
+    class ReplayUnpermute(permutation._moe_unpermute_mask_map):
+        @staticmethod
+        def forward(ctx, inp, row_id_map, merging_probs, restore_shape, pad_offsets, preallocated_act_f):
+            if (
+                not permutation.use_musa_kernel or inp.dtype != torch.bfloat16 or inp.ndim != 2
+                or not inp.numel() or merging_probs is not None or pad_offsets is not None
+                or row_id_map.ndim != 2 or row_id_map.shape != (32, restore_shape[0])
+                or inp.shape[1] != restore_shape[1]
+            ):
+                raise RuntimeError("Unexpected replay unpermute layout.")
+            ctx.save_for_backward(row_id_map, None)
+            ctx.num_tokens, ctx.hidden_size = restore_shape
+            ctx.num_experts, ctx.num_permuted_tokens = row_id_map.shape[0], inp.shape[0]
+            ctx.with_probs = False
+            return inp.new_empty(restore_shape)
+
+    @wraps(routed)
+    def routed_experts(*args, **kwargs):
+        state = routed_replay.set(activation_replay.is_replaying())
+        try:
+            return routed(*args, **kwargs)
+        finally:
+            routed_replay.reset(state)
+
+    @wraps(restore)
+    def restore_hidden_states(hidden_states):
+        if not activation_replay.is_replaying():
+            return restore(hidden_states)
+        counts["skipped_unpermute_forward"] += 1
+        return ReplayUnpermute.apply(
+            hidden_states, manager.reversed_mapping_for_combine, None,
+            manager.hidden_shape_before_permute, None, None,
+        )
+
+    experts.routed_experts_compute = routed_experts
+    manager.get_restored_hidden_states_by_experts = restore_hidden_states

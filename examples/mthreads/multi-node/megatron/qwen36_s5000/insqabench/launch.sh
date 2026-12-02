@@ -277,6 +277,9 @@ shared_overlap=${QWEN36_SHARED_EXPERT_OVERLAP:-0}
 [[ $shared_overlap =~ ^[01]$ ]] || die "The shared-expert overlap switch expects 0 or 1."
 replay_combine=${QWEN36_SKIP_REPLAY_COMBINE:-0}
 [[ $replay_combine =~ ^[01]$ ]] || die "The replay combine switch expects 0 or 1."
+replay_tail=${QWEN36_SKIP_REPLAY_MOE_TAIL:-0}
+[[ $replay_tail =~ ^[01]$ ]] && (( ! replay_tail || replay_combine )) ||
+    die "Skipping the replay expert tail requires skipping replay combine."
 if (( replay_combine )); then
     [[ $mate_wgrad == full && $use_ace == 1 && $ep_overlap == 0 ]] ||
         die "Replay combine requires the serial MATE full ACE recipe."
@@ -369,6 +372,7 @@ if (( expert_load_step )); then printf 'expert_load_step=%s\n' "$expert_load_ste
 if (( ep_overlap )); then printf 'packed_ep_schedule=1 ace_buffers=%s\n' "$ace_buffers"; fi
 if (( shared_overlap )); then printf 'shared_expert_overlap=1\n'; fi
 if (( replay_combine )); then printf 'skip_replay_combine=1\n'; fi
+if (( replay_tail )); then printf 'skip_replay_moe_tail=1\n'; fi
 if [[ $mate_wgrad == full ]]; then printf 'mate_expert_full_projection=1\n'; fi
 if (( fence_ace_combine )); then printf 'ace_combine_payload_event=1\n'; fi
 if (( protect_ace_reuse )); then printf 'ace_combine_slot_reuse_fence=1\n'; fi
@@ -472,6 +476,7 @@ worker_env=(
     USE_DEEPEP_ACE="$use_ace" QWEN36_ACE_TOKEN_CAPACITY="$capacity" DEEPEP_ACE_NUM_BUFFERS="$ace_buffers"
     QWEN36_PACKED_EP_SCHEDULE="$ep_overlap" QWEN36_ADAM_MOMENTS="$adam_moments"
     QWEN36_SHARED_EXPERT_OVERLAP="$shared_overlap" QWEN36_SKIP_REPLAY_COMBINE="$replay_combine"
+    QWEN36_SKIP_REPLAY_MOE_TAIL="$replay_tail"
     QWEN36_PACKED_EP_COMBINE_EVENT="$fence_ace_combine"
     QWEN36_PACKED_EP_REUSE_FENCE="$protect_ace_reuse"
     QWEN36_PROFILE_STEP="$profile_step" QWEN36_PROFILE_RANKS="$trace_ranks"

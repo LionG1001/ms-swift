@@ -86,7 +86,7 @@ def enable_mate_wgrad_layout():
     return counts, restore
 
 
-def enable_mate_wgrad(*, direct_only=False, include_forward_and_dgrad=False):
+def enable_mate_wgrad(*, direct_only=False, include_forward_and_dgrad=False, replay_fc2_skip=None):
     import torch
     from mate.gemm import ragged_k_moe_gemm_16bit, ragged_m_moe_gemm_16bit
     from musa_patch.mate_fc2_wgrad import _joined_rows, _stacked_outputs
@@ -118,6 +118,9 @@ def enable_mate_wgrad(*, direct_only=False, include_forward_and_dgrad=False):
         if stacked_weights is None or joined_input is None:
             counts[f"te_{projection}_{phase}_layout"] += 1
             return False
+        # The replay-only unpermute rebuilds autograd using the saved row map.
+        if replay_fc2_skip and projection == "fc2" and phase == "forward" and replay_fc2_skip():
+            return True
         metadata = torch.tensor(splits, dtype=torch.int32, device=output.device)
         kwargs = {"major_b_mode": "N"} if layout == "NN" else {}
         ragged_m_moe_gemm_16bit(joined_input, stacked_weights, metadata, output,
