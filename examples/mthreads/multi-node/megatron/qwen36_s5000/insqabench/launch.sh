@@ -247,9 +247,12 @@ fi
 balance_experts=${QWEN36_INSQA_BALANCE_EXPERTS:-0}
 [[ $balance_experts =~ ^[01]$ ]] || die "The balanced expert switch expects 0 or 1."
 if (( balance_experts )); then
-    [[ $profile == pp1ep8 && $use_ace == 1 ]] && (( steps < 1000 )) ||
-        die "Balanced experts require PP1/EP8 ACE and a run below the checkpoint interval."
+    [[ $profile == pp1ep8 && $use_ace == 1 ]] || die "Balanced experts require PP1/EP8 ACE."
 fi
+route_sample_step=${QWEN36_ROUTE_SAMPLE_STEP:-0}
+[[ $route_sample_step =~ ^(0|[1-9][0-9]{0,5})$ ]] && (( route_sample_step <= steps )) ||
+    die "The route sample step must be within the run."
+if (( route_sample_step && ! balance_experts )); then die "Route sampling requires the balanced expert recipe."; fi
 ep_overlap=${QWEN36_PACKED_EP_SCHEDULE:-0}
 [[ $ep_overlap =~ ^[01]$ ]] || die "The experimental EP overlap switch expects 0 or 1."
 ace_buffers=1
@@ -312,6 +315,7 @@ if [[ $grouped_gdn == swift_packed ]]; then printf 'swift_packed_qk=1\n'; fi
 if (( mate_gdn_prefill )); then printf 'mate_gdn_prefill=1\n'; fi
 if (( tune_gdn_backward )); then printf 'tuned_fla_gdn_backward=1\n'; fi
 if (( balance_experts )); then printf 'balanced_experts=1\n'; fi
+if (( route_sample_step )); then printf 'expert_route_sample_step=%s\n' "$route_sample_step"; fi
 if (( expert_load_step )); then printf 'expert_load_step=%s\n' "$expert_load_step"; fi
 if (( ep_overlap )); then printf 'packed_ep_schedule=1 ace_buffers=%s\n' "$ace_buffers"; fi
 if (( profile_step )); then printf 'profile_ranks=%s\n' "$trace_ranks"; fi
@@ -417,7 +421,12 @@ worker_env=(
     QWEN36_PROFILE_DEEPEP_ACE="$((trace * use_ace))"
 )
 if [[ -v PYTORCH_JIT ]]; then worker_env+=(PYTORCH_JIT="$PYTORCH_JIT"); fi
-if (( balance_experts )); then worker_env+=(QWEN36_EXPERT_PLACEMENT="$scripts/insqa-ep8-expert-placement.json"); fi
+if (( balance_experts )); then
+    worker_env+=(QWEN36_EXPERT_PLACEMENT="$scripts/insqa-ep8-expert-placement.json" QWEN36_SAVE_CHECKPOINTS=0)
+fi
+if (( route_sample_step )); then
+    worker_env+=(QWEN36_ROUTE_SAMPLE_STEP="$route_sample_step" QWEN36_ROUTE_SAMPLE_RANKS=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15)
+fi
 pids=()
 for rank in "${!pods[@]}"; do
     "${kube[@]}" exec "${pods[$rank]}" -c main -- env "${worker_env[@]}" \
