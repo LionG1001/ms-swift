@@ -204,6 +204,20 @@ def main() -> None:
                 nonlocal datacomp_mlp_rows
                 if self.args.context_parallel_size != 1:
                     raise ValueError("This token recorder requires CP1.")
+                if os.environ.get("QWEN36_SHARED_EXPERT_OVERLAP") == "1":
+                    from megatron.core.transformer.moe.moe_layer import MoELayer
+
+                    routed = [
+                        module for model in self.trainer.unwrapped_models for module in model.modules()
+                        if isinstance(module, MoELayer)
+                    ]
+                    if len(routed) != 40 or any(
+                        module.shared_experts is None or not module.config.moe_shared_expert_overlap
+                        or module.token_dispatcher.shared_experts is not module.shared_experts
+                        for module in routed
+                    ):
+                        raise RuntimeError("Shared experts were not attached to the Flex dispatcher.")
+                    emit({"event": "shared_expert_overlap", "layers": len(routed)})
                 self.te_wgrad_overlap_layers = ()
                 if os.environ.get("QWEN36_TE_WGRAD_OVERLAP_AUDIT") == "1":
                     from megatron.core.transformer.moe.moe_layer import MoELayer

@@ -271,6 +271,12 @@ ep_overlap=${QWEN36_PACKED_EP_SCHEDULE:-0}
 [[ $ep_overlap =~ ^[01]$ ]] || die "The experimental EP overlap switch expects 0 or 1."
 (( ! mate_gdn_state || ! ep_overlap )) ||
     die "MATE training-state reuse currently requires serial activation checkpoint replay."
+shared_overlap=${QWEN36_SHARED_EXPERT_OVERLAP:-0}
+[[ $shared_overlap =~ ^[01]$ ]] || die "The shared-expert overlap switch expects 0 or 1."
+if (( shared_overlap )); then
+    [[ $profile == pp1ep8 && $transport == ace && $ep_overlap == 0 ]] ||
+        die "Shared-expert overlap requires the serial PP1/EP8 ACE schedule."
+fi
 fence_ace_combine=${QWEN36_PACKED_EP_COMBINE_EVENT:-0}
 [[ $fence_ace_combine =~ ^[01]$ ]] && (( ! fence_ace_combine || ep_overlap )) ||
     die "ACE combine event diagnostics require the packed EP schedule."
@@ -352,6 +358,7 @@ if (( balance_experts )); then printf 'expert_layout=%s\n' "$expert_layout"; fi
 if (( route_sample_step )); then printf 'expert_route_sample_step=%s\n' "$route_sample_step"; fi
 if (( expert_load_step )); then printf 'expert_load_step=%s\n' "$expert_load_step"; fi
 if (( ep_overlap )); then printf 'packed_ep_schedule=1 ace_buffers=%s\n' "$ace_buffers"; fi
+if (( shared_overlap )); then printf 'shared_expert_overlap=1\n'; fi
 if (( fence_ace_combine )); then printf 'ace_combine_payload_event=1\n'; fi
 if (( protect_ace_reuse )); then printf 'ace_combine_slot_reuse_fence=1\n'; fi
 if (( profile_step )); then printf 'profile_ranks=%s\n' "$trace_ranks"; fi
@@ -419,8 +426,9 @@ run=$("${kube[@]}" exec -i "${pods[0]}" -c main -- bash -ec '
         --base-argv "$staging/configs/insqa-megatron-sft.argv" --run-dir "$staging/train" \
         --profile "${10}" --main-grads-dtype "${11}" --steps "$5" --micro-batch 1 --global-batch "$6" \
         --length 16384 --packing 1 --expert-transport "$7" --stage-recompute "$8" --packed-kkt "$9" \
-        --tiled-vocab-ce "${12}" --head-recompute-rows "${13}" --save-activation-layers "${14}" --ep-overlap "${15}" --adam-moments "${16}"
-' bash "$root" "$checksum" "$dataset" "$model" "$steps" "$global" "$transport" "$stage_recompute" "$packed_kkt" "$profile" "$grads" "$tiled_vocab_ce" "$head_recompute_rows" "$retain_layers" "$ep_overlap" "$adam_moments" < "$archive") ||
+        --tiled-vocab-ce "${12}" --head-recompute-rows "${13}" --save-activation-layers "${14}" --ep-overlap "${15}" \
+        --adam-moments "${16}" --shared-expert-overlap "${17}"
+' bash "$root" "$checksum" "$dataset" "$model" "$steps" "$global" "$transport" "$stage_recompute" "$packed_kkt" "$profile" "$grads" "$tiled_vocab_ce" "$head_recompute_rows" "$retain_layers" "$ep_overlap" "$adam_moments" "$shared_overlap" < "$archive") ||
     die "Could not stage the source or prepare $dataset. See the error above."
 [[ $run == "$root"/runs/qwen36-megatron.*/train && $run != *$'\n'* ]] || die "Unexpected run directory."
 scripts="${run%/train}/scripts"
@@ -452,6 +460,7 @@ worker_env=(
     QWEN36_ROUTE_AUDIT_STEP="$expert_load_step" QWEN36_AUDIT_EXPERT_LOAD="$((expert_load_step > 0))"
     USE_DEEPEP_ACE="$use_ace" QWEN36_ACE_TOKEN_CAPACITY="$capacity" DEEPEP_ACE_NUM_BUFFERS="$ace_buffers"
     QWEN36_PACKED_EP_SCHEDULE="$ep_overlap" QWEN36_ADAM_MOMENTS="$adam_moments"
+    QWEN36_SHARED_EXPERT_OVERLAP="$shared_overlap"
     QWEN36_PACKED_EP_COMBINE_EVENT="$fence_ace_combine"
     QWEN36_PACKED_EP_REUSE_FENCE="$protect_ace_reuse"
     QWEN36_PROFILE_STEP="$profile_step" QWEN36_PROFILE_RANKS="$trace_ranks"
