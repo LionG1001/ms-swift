@@ -122,6 +122,7 @@ iface=${MCCL_SOCKET_IFNAME:-bond0}
 port=${MASTER_PORT:-29659}
 stage_recompute=${QWEN36_STAGE_RECOMPUTE_LAYERS:-}
 retain_layers=${QWEN36_SAVE_ACTIVATION_LAYERS:-}
+retain_gdn=${QWEN36_SAVE_GDN_LAYERS:-}
 packed_kkt=${QWEN36_FLA_PACKED_KKT:-0}
 capture_gdn=${QWEN36_CAPTURE_PACKED_GDN:-0}
 tiled_vocab_ce=${QWEN36_TILED_VOCAB_CE:-0}
@@ -195,6 +196,10 @@ if [[ -n $retain_layers ]]; then
         die "QWEN36_SAVE_ACTIVATION_LAYERS needs comma-separated decoder layer numbers."
     [[ $profile == pp1ep8 && -z $stage_recompute ]] ||
         die "Selected activation retention needs PP1/EP8 and full-uniform recompute."
+fi
+if [[ -n $retain_gdn ]]; then
+    [[ $retain_gdn =~ ^[1-9][0-9]?(,[1-9][0-9]?)*$ && -n $retain_layers ]] ||
+        die "GDN retention needs an explicit layer list and a full-uniform checkpoint recipe."
 fi
 [[ $tiled_vocab_ce =~ ^[01]$ ]] || die "QWEN36_TILED_VOCAB_CE accepts 0 or 1."
 [[ $head_recompute_rows =~ ^(0|[1-9][0-9]{0,4})$ ]] && (( head_recompute_rows < 16384 )) ||
@@ -270,6 +275,7 @@ printf 'stage_recompute=%s packed_kkt=%s capture_packed_gdn=%s\n' "${stage_recom
 printf 'main_grads_dtype=%s tiled_vocab_ce=%s\n' "$grads" "$tiled_vocab_ce"
 printf 'head_recompute_rows=%s single_param_gather=%s\n' "$head_recompute_rows" "$single_param_gather"
 if [[ -n $retain_layers ]]; then printf 'retained_decoder_layers=%s\n' "$retain_layers"; fi
+if [[ -n $retain_gdn ]]; then printf 'retained_gdn_layers=%s\n' "$retain_gdn"; fi
 if [[ -v PYTORCH_JIT ]]; then printf 'pytorch_jit=%s\n' "$PYTORCH_JIT"; fi
 for rank in "${!pods[@]}"; do
     printf 'node_rank=%s host=%s pod=%s/%s\n' "$rank" "${hosts[$rank]}" "$namespace" "${pods[$rank]}"
@@ -364,6 +370,7 @@ worker_env=(
     QWEN36_TILED_VOCAB_CE="$tiled_vocab_ce"
     QWEN36_HEAD_RECOMPUTE_ROWS="$head_recompute_rows" QWEN36_SINGLE_PARAM_GATHER="$single_param_gather"
     QWEN36_SAVE_ACTIVATION_LAYERS="$retain_layers" QWEN36_MATE_WGRAD="$mate_wgrad"
+    QWEN36_SAVE_GDN_LAYERS="$retain_gdn"
     USE_DEEPEP_ACE="$use_ace" QWEN36_ACE_TOKEN_CAPACITY="$capacity" DEEPEP_ACE_NUM_BUFFERS="$ace_buffers"
     QWEN36_PACKED_EP_SCHEDULE="$ep_overlap" QWEN36_ADAM_MOMENTS="$adam_moments"
     QWEN36_PROFILE_STEP="$profile_step" QWEN36_PROFILE_RANKS="$trace_ranks"

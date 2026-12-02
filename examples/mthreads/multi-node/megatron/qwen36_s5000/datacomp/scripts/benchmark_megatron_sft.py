@@ -220,14 +220,17 @@ def main() -> None:
                     raise ValueError("Split TileLang GDN requires TileLang GDN and micro_batch_size=8.")
                 stage_recompute = os.environ.get("QWEN36_STAGE_RECOMPUTE_LAYERS")
                 retain_layers = os.environ.get("QWEN36_SAVE_ACTIVATION_LAYERS")
+                gdn_only_layers = tuple(int(x) for x in os.environ.get("QWEN36_SAVE_GDN_LAYERS", "").split(",") if x)
                 self.retained_activation_counts = None
-                if retain_layers:
+                if retain_layers or gdn_only_layers:
                     from megatron_retain_decoder_activations import retain_decoder_activations
 
-                    layers = tuple(int(value) for value in retain_layers.split(","))
+                    layers = tuple(int(value) for value in retain_layers.split(",")) if retain_layers else ()
                     self.retained_activation_counts, self.restore_activation_checkpoints = (
-                        retain_decoder_activations(self.trainer, layers)
+                        retain_decoder_activations(self.trainer, layers, gdn_layers=gdn_only_layers)
                     )
+                    if gdn_only_layers:
+                        emit({"event": "selective_gdn_retention", "layers": gdn_only_layers})
                 physical_stages = set(range(self.args.pipeline_model_parallel_size))
                 full_gdn_stages = {
                     int(stage) for stage in os.environ.get("QWEN36_TILELANG_GDN_FULL_STAGES", "").split(",") if stage
