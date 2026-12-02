@@ -14,11 +14,20 @@
 bash prepare-inputs.sh /workspace/qwen36
 ```
 
-下载需要 Hugging Face CLI 和共享目录写权限。启动时自动把原始 JSON 转成 Swift 消息，并生成 `messages.jsonl` 与 `data-manifest.json`。Swift 在训练进程内完成编码与打包。
+下载需要 Hugging Face CLI 和共享目录写权限。脚本会创建共享运行目录，并记录模型检查通过的状态。若模型已放在其他目录，可执行 `bash prepare-inputs.sh /workspace/qwen36 /workspace/models/Qwen3.6-35B-A3B`。已有训练文件放在其他位置时，在 hostfile 增加 `# env INSQABENCH_TRAIN_FILE=/实际路径/commonsense_train.json`，使用同一份固定数据。
+
+启动时自动把原始 JSON 转成 Swift 消息，并生成 `messages.jsonl` 与 `data-manifest.json`。Swift 在训练进程内完成编码与打包。
 
 ## 用 hostfile 启动
 
-复制 `hosts.2node.example` 为 `hostfile`。填写命名空间、Deployment、共享盘、模型、框架和依赖路径。用 `kubectl -n <namespace> get pods -o wide` 核对两个 Ready Pod 的 IP 和名称，替换模板最后两行，第一行是 rendezvous 节点。换用其他网卡或端口时，可在 hostfile 增加对应设置。
+在示例目录复制模板，并确认 kubectl 指向目标集群。
+
+```bash
+cp -n hosts.2node.example hostfile
+kubectl config current-context
+```
+
+填写命名空间、Deployment、共享盘、模型、框架和依赖路径。用 `kubectl -n <namespace> get pods -o wide` 核对两个 Ready Pod 的 IP 和名称，替换模板最后两行，第一行是 rendezvous 节点。网卡或端口需要调整时，可在 hostfile 中增加 `MCCL_SOCKET_IFNAME` 或 `MASTER_PORT`。
 
 | 配方 | 启动脚本 |
 | --- | --- |
@@ -26,12 +35,25 @@ bash prepare-inputs.sh /workspace/qwen36
 | PP1/EP8，保留第 32、36、40 层全注意力激活 | `launch-retained-activations.sh` |
 | PP4/EP4，按 10/11/11/8 切分解码层 | `launch-pp4-ep4.sh` |
 
-三个入口共用同一份 hostfile，默认都是 20 步。用 `--steps N` 修改训练步数，用 `--dry-run` 查看生效配置。
+三个入口共用同一份 hostfile，默认都是 20 步。用 `--steps N` 修改训练步数。先用 `--dry-run` 检查节点、路径和生效配置，这一步只解析本地配置。正式启动时，脚本检查 Pod 归属、镜像、共享路径、网络端口和 GPU 空闲状态。
 
 ```bash
+bash launch.sh --dry-run --steps 100 hostfile
+# 按配方和步数选择训练命令
 bash launch.sh hostfile
+bash launch.sh --steps 100 hostfile
 bash launch-retained-activations.sh --steps 100 hostfile
 bash launch-pp4-ep4.sh hostfile
 ```
 
-启动后，在控制端打印的 `run_dir` 查看 `train.node*.log`、`launcher.node*.exit` 和 `summary.json`。三个入口的 checkpoint 保存均关闭。
+## 查看进度和排查
+
+在控制端保持启动会话，例如在 `tmux` 中执行较长的训练。若需要覆盖 worker 的超时预算，在 hostfile 增加 `# env BENCHMARK_TIMEOUT_SECONDS=7200`，单位为秒。100 步默认采用该超时。
+
+在可读共享盘的机器或训练 Pod 上，打开控制端打印的 `run_dir`。训练进度见 `train.node*.log`，结束后核对两个 `launcher.node*.exit` 都为 0，再看 `summary.json` 的步数和计量窗口。控制端的 `client_logs` 内还有各节点的连接与拉起日志。三个入口的 checkpoint 保存均关闭。
+
+需要定位单步算子时，可单独开启 Trace。以下示例在第 3 步采集，并在 `run_dir` 写出 `step3.rank*.json.gz`。
+
+```bash
+bash launch.sh --steps 5 --profile-step 3 hostfile
+```
