@@ -216,6 +216,9 @@ if (( capture_gdn && (steps != 1 || packed_kkt || profile_step) )) || [[ $captur
 fi
 trace=0
 if (( profile_step )); then trace=1; fi
+expert_load_step=${QWEN36_ROUTE_AUDIT_STEP:-0}
+[[ $expert_load_step =~ ^(0|[1-9][0-9]{0,5})$ ]] && (( expert_load_step <= steps )) ||
+    die "The routed expert-load audit step must be within the run."
 case $transport in
     alltoall|deepep) use_ace=0; capacity=0 ;;
     ace)
@@ -289,6 +292,7 @@ for rank in "${!pods[@]}"; do
 done
 if [[ $adam_moments == bf16 ]]; then printf 'adam_moments=bf16\n'; fi
 if (( mate_gdn_prefill )); then printf 'mate_gdn_prefill=1\n'; fi
+if (( expert_load_step )); then printf 'expert_load_step=%s\n' "$expert_load_step"; fi
 if (( ep_overlap )); then printf 'packed_ep_schedule=1 ace_buffers=%s\n' "$ace_buffers"; fi
 if (( profile_step )); then printf 'profile_ranks=%s\n' "$trace_ranks"; fi
 if (( dry_run )); then exit 0; fi
@@ -380,6 +384,7 @@ worker_env=(
     QWEN36_SAVE_ACTIVATION_LAYERS="$retain_layers" QWEN36_MATE_WGRAD="$mate_wgrad"
     QWEN36_SAVE_GDN_LAYERS="$retain_gdn"
     QWEN36_MATE_GDN_PREFILL="$mate_gdn_prefill"
+    QWEN36_ROUTE_AUDIT_STEP="$expert_load_step" QWEN36_AUDIT_EXPERT_LOAD="$((expert_load_step > 0))"
     USE_DEEPEP_ACE="$use_ace" QWEN36_ACE_TOKEN_CAPACITY="$capacity" DEEPEP_ACE_NUM_BUFFERS="$ace_buffers"
     QWEN36_PACKED_EP_SCHEDULE="$ep_overlap" QWEN36_ADAM_MOMENTS="$adam_moments"
     QWEN36_PROFILE_STEP="$profile_step" QWEN36_PROFILE_RANKS="$trace_ranks"
