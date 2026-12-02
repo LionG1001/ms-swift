@@ -68,6 +68,7 @@ bash launch-pp4-ep4.sh hostfile
 | `bash launch-retained-gdn-state-shared-expert.sh hostfile` | 组合 GDN 块状态复用和共享专家重叠。 |
 | `bash launch-mate-full-serial.sh hostfile` | 在组合配方中用 MATE 执行路由专家的前向、输入梯度和权重梯度。 |
 | `bash launch-mate-replay-combine.sh hostfile` | 在 MATE 串行配方的单层重算中跳过仅用于生成层输出的专家合并。真实前向和反传沿用 ACE。 |
+| `bash launch-mate-replay-expert-tail.sh hostfile` | 在单层重算中进一步省掉生成临时输出的专家 FC2 前向和反置换，已完成双机 20 步复测。 |
 | `bash launch-retain-gdn.sh hostfile` | 使用 BF16 动量，保留 8 个 GDN 子层的激活，已选层的专家 MLP 继续重算。 |
 | `bash launch-deepep.sh hostfile` | 使用普通 DeepEP 执行专家传输。 |
 
