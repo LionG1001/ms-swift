@@ -71,7 +71,7 @@ bash launch-pp4-ep4.sh hostfile
 | `bash launch-retain-gdn.sh hostfile` | 使用 BF16 动量，保留 8 个 GDN 子层的激活，已选层的专家 MLP 继续重算。 |
 | `bash launch-deepep.sh hostfile` | 使用普通 DeepEP 执行专家传输。 |
 
-ACE 重叠配方在长程验证中遇到 GPU 执行超时。长跑可用已通过 100 步验收的串行配方 `bash launch-mate-full-serial.sh --steps 100 hostfile`。
+ACE 重叠配方在长程验证中遇到 GPU 执行超时。跳过重算专家合并的串行配方已通过 100 步复测，可用 `bash launch-mate-replay-combine.sh --steps 100 hostfile` 复跑。
 
 Q/K、MATE、专家重排和 GDN 反向调优的入口要求训练框架目录中的 `ms-swift` 含本分支 `swift/model/models/qwen.py` 的 packed Q/K 改动。准备独立的测试框架目录并保留镜像所用的历史 MUSA 适配，再把 hostfile 中的 `QWEN36_MEGATRON_STACK` 指向这个目录。运行 `--dry-run` 可核对配方，正式启动会检查两个节点上的 Swift 源码。专家重排入口每次从原始模型权重开始。
 
