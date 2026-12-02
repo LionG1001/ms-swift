@@ -61,6 +61,7 @@ bash launch-pp4-ep4.sh hostfile
 | `bash launch-colocated-experts.sh hostfile` | 使用按共同路由关系划分的专家位置，仍保留每卡 32 个专家。 |
 | `bash launch-packed-ep-staging-overlap.sh hostfile` | 使用 Megatron 1F1B 重叠调度和 ACE 单缓冲，并同步发送缓冲区的复用。 |
 | `bash launch-balanced-experts-retain-gdn.sh hostfile` | 组合专家重排、GDN 调优、BF16 动量和 8 层 GDN 激活保留。 |
+| `bash launch-retained-gdn-te-rmsnorm.sh hostfile` | 保留 8 层 GDN 激活并融合零中心 RMSNorm。 |
 | `bash launch-retain-gdn.sh hostfile` | 使用 BF16 动量，保留 8 个 GDN 子层的激活，已选层的专家 MLP 继续重算。 |
 | `bash launch-deepep.sh hostfile` | 使用普通 DeepEP 执行专家传输。 |
 
