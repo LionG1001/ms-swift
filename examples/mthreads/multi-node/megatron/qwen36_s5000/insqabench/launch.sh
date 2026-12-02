@@ -130,6 +130,8 @@ tiled_vocab_ce=${QWEN36_TILED_VOCAB_CE:-0}
 head_recompute_rows=${QWEN36_HEAD_RECOMPUTE_ROWS:-0}
 single_param_gather=${QWEN36_SINGLE_PARAM_GATHER:-0}
 mate_wgrad=${QWEN36_MATE_WGRAD:-0}
+te_rmsnorm=${QWEN36_TE_RMSNORM:-0}
+[[ $te_rmsnorm =~ ^[01]$ ]] || die "TE RMSNorm accepts 0 or 1."
 steps=${steps:-${QWEN36_TRAIN_STEPS:-20}}
 global=${global:-${QWEN36_GLOBAL_BATCH:-64}}
 transport=${transport:-${QWEN36_EXPERT_TRANSPORT:-deepep}}
@@ -297,6 +299,7 @@ worker_sources=(
     "$script_dir/scripts/summarize_insqa.py"
 )
 if [[ $mate_wgrad == direct ]]; then worker_sources+=("$common/megatron_mate_wgrad.py"); fi
+if (( te_rmsnorm )); then worker_sources+=("$common/megatron_te_rmsnorm.py"); fi
 if (( mate_gdn_prefill )); then worker_sources+=("$script_dir/scripts/megatron_fla_mate_prefill.py"); fi
 if (( tune_gdn_backward )); then worker_sources+=("$script_dir/scripts/megatron_fla_gdn_backward.py"); fi
 if (( balance_experts )); then
@@ -329,6 +332,7 @@ if [[ $adam_moments == bf16 ]]; then printf 'adam_moments=bf16\n'; fi
 if [[ $grouped_gdn == swift_packed ]]; then printf 'swift_packed_qk=1\n'; fi
 if (( mate_gdn_prefill )); then printf 'mate_gdn_prefill=1\n'; fi
 if (( tune_gdn_backward )); then printf 'tuned_fla_gdn_backward=1\n'; fi
+if (( te_rmsnorm )); then printf 'te_zero_centered_rmsnorm=1\n'; fi
 if (( balance_experts )); then printf 'balanced_experts=1\n'; fi
 if (( balance_experts )); then printf 'expert_layout=%s\n' "$expert_layout"; fi
 if (( route_sample_step )); then printf 'expert_route_sample_step=%s\n' "$route_sample_step"; fi
@@ -428,7 +432,7 @@ worker_env=(
     QWEN36_TILED_VOCAB_CE="$tiled_vocab_ce"
     QWEN36_HEAD_RECOMPUTE_ROWS="$head_recompute_rows" QWEN36_SINGLE_PARAM_GATHER="$single_param_gather"
     QWEN36_SAVE_ACTIVATION_LAYERS="$retain_layers" QWEN36_MATE_WGRAD="$mate_wgrad"
-    QWEN36_SAVE_GDN_LAYERS="$retain_gdn"
+    QWEN36_SAVE_GDN_LAYERS="$retain_gdn" QWEN36_TE_RMSNORM="$te_rmsnorm"
     QWEN36_MATE_GDN_PREFILL="$mate_gdn_prefill"
     QWEN36_FLA_GDN_BWD_TUNE="$tune_gdn_backward"
     QWEN36_ROUTE_AUDIT_STEP="$expert_load_step" QWEN36_AUDIT_EXPERT_LOAD="$((expert_load_step > 0))"
