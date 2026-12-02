@@ -3,17 +3,15 @@ set -euo pipefail
 
 usage() {
     cat <<'EOF'
-Usage: bash launch.sh HOSTFILE
-       bash launch.sh [--dry-run] [--steps N] [--global-batch N]
-                      [--profile pp4ep4|pp4ep4-tail8|pp2ep8|pp1ep8] [--main-grads-dtype fp32|bf16]
-                      [--expert-transport deepep|alltoall|ace] [--profile-step N] HOSTFILE
+Usage: bash launch.sh [--dry-run] [--steps N] HOSTFILE
 
-Runs Qwen3.6-35B-A3B BF16 SFT on the original InsQABench commonsense split.
-Defaults: two nodes, 16K packing, PP4/EP4, MBS1, GBS64, ordinary DeepEP, 20 steps.
-Use hosts.2node.example for the hostfile format and runtime settings.
-Use --dry-run to show resolved settings without contacting the cluster.
-Optional experiments: QWEN36_STAGE_RECOMPUTE_LAYERS=10,9,9,10 or QWEN36_FLA_PACKED_KKT=1.
-Use QWEN36_TILED_VOCAB_CE=1 to try the memory-bounded BF16 vocabulary loss.
+Runs Qwen3.6-35B-A3B BF16 SFT on two 8-card S5000 nodes.
+The recommended run uses 16K packing, PP1/EP8, MBS1, GBS128, DeepEP ACE and 20 steps.
+Use launch-long.sh for the 100-step recipe with selected activation retention.
+
+Use hosts.2node.example for the two Pod IPs and names, namespace, Deployment,
+and the absolute paths for shared data, model weights, frameworks and dependencies.
+Run --dry-run to show the effective settings without contacting the cluster.
 EOF
 }
 
@@ -85,6 +83,30 @@ done < "$hostfile"
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 common="$script_dir/../datacomp/scripts"
 sft_common="$script_dir/../synthetic_sft/entry/common"
+# Explicit topology selections keep the historical defaults for experiment hostfiles.
+profile=${profile:-${QWEN36_SFT_PROFILE:-}}
+if [[ -z $profile && ${QWEN36_CAPTURE_PACKED_GDN:-0} == 1 ]]; then
+    profile=pp4ep4
+fi
+if [[ -z $profile ]]; then
+    profile=pp1ep8
+    # The recommended recipe is shared by the short and long launchers.
+    : "${QWEN36_GLOBAL_BATCH:=128}" "${QWEN36_EXPERT_TRANSPORT:=ace}" "${QWEN36_ACE_TOKEN_CAPACITY:=16384}"
+    : "${QWEN36_MAIN_GRADS_DTYPE:=bf16}" "${QWEN36_FLA_PACKED_KKT:=1}" "${QWEN36_TILED_VOCAB_CE:=1}"
+    : "${QWEN36_SINGLE_PARAM_GATHER:=1}" "${PYTORCH_JIT:=0}"
+    if [[ ${grads:-$QWEN36_MAIN_GRADS_DTYPE} == bf16 ]]; then
+        : "${QWEN36_MATE_WGRAD:=direct}"
+    fi
+    if [[ $QWEN36_TILED_VOCAB_CE == 1 ]]; then
+        : "${QWEN36_HEAD_RECOMPUTE_ROWS:=4096}"
+    fi
+    # The long launcher saves selected activations instead of using block-based recomputation.
+    if [[ -z ${QWEN36_SAVE_ACTIVATION_LAYERS:-} ]]; then
+        : "${QWEN36_STAGE_RECOMPUTE_LAYERS:=39}"
+    fi
+fi
+# Site settings are read from the hostfile. The dataset defaults to the pinned split
+# under the shared root, and the image digest is pinned to the delivery image.
 root=${QWEN36_ROOT:-/workspace/qwen36}
 root=${root%/}
 model=${QWEN36_MODEL_DIR:-"$root/models/Qwen3.6-35B-A3B"}
@@ -107,7 +129,6 @@ single_param_gather=${QWEN36_SINGLE_PARAM_GATHER:-0}
 mate_wgrad=${QWEN36_MATE_WGRAD:-0}
 steps=${steps:-${QWEN36_TRAIN_STEPS:-20}}
 global=${global:-${QWEN36_GLOBAL_BATCH:-64}}
-profile=${profile:-${QWEN36_SFT_PROFILE:-pp4ep4}}
 transport=${transport:-${QWEN36_EXPERT_TRANSPORT:-deepep}}
 grads=${grads:-${QWEN36_MAIN_GRADS_DTYPE:-fp32}}
 [[ $grads == fp32 || $grads == bf16 ]] || die "--main-grads-dtype must be fp32 or bf16."
