@@ -275,6 +275,12 @@ ep_overlap=${QWEN36_PACKED_EP_SCHEDULE:-0}
     die "MATE training-state reuse currently requires serial activation checkpoint replay."
 shared_overlap=${QWEN36_SHARED_EXPERT_OVERLAP:-0}
 [[ $shared_overlap =~ ^[01]$ ]] || die "The shared-expert overlap switch expects 0 or 1."
+replay_combine=${QWEN36_SKIP_REPLAY_COMBINE:-0}
+[[ $replay_combine =~ ^[01]$ ]] || die "The replay combine switch expects 0 or 1."
+if (( replay_combine )); then
+    [[ $mate_wgrad == full && $use_ace == 1 && $ep_overlap == 0 ]] ||
+        die "Replay combine requires the serial MATE full ACE recipe."
+fi
 if (( shared_overlap )); then
     [[ $profile == pp1ep8 && $transport == ace && $ep_overlap == 0 ]] ||
         die "Shared-expert overlap requires the serial PP1/EP8 ACE schedule."
@@ -327,6 +333,7 @@ if (( balance_experts )); then
                      "$script_dir/configs/$expert_plan")
 fi
 if (( ep_overlap )); then worker_sources+=("$script_dir/scripts/megatron_packed_ep_schedule.py"); fi
+if (( replay_combine )); then worker_sources+=("$script_dir/scripts/megatron_replay_combine.py"); fi
 if (( single_param_gather )); then worker_sources+=("$common/megatron_param_sync.py"); fi
 if [[ -n $retain_layers ]]; then worker_sources+=("$common/megatron_retain_decoder_activations.py"); fi
 if (( capture_gdn )); then worker_sources+=("$script_dir/scripts/probe_packed_kkt.py"); fi
@@ -361,6 +368,7 @@ if (( route_sample_step )); then printf 'expert_route_sample_step=%s\n' "$route_
 if (( expert_load_step )); then printf 'expert_load_step=%s\n' "$expert_load_step"; fi
 if (( ep_overlap )); then printf 'packed_ep_schedule=1 ace_buffers=%s\n' "$ace_buffers"; fi
 if (( shared_overlap )); then printf 'shared_expert_overlap=1\n'; fi
+if (( replay_combine )); then printf 'skip_replay_combine=1\n'; fi
 if [[ $mate_wgrad == full ]]; then printf 'mate_expert_full_projection=1\n'; fi
 if (( fence_ace_combine )); then printf 'ace_combine_payload_event=1\n'; fi
 if (( protect_ace_reuse )); then printf 'ace_combine_slot_reuse_fence=1\n'; fi
@@ -463,7 +471,7 @@ worker_env=(
     QWEN36_ROUTE_AUDIT_STEP="$expert_load_step" QWEN36_AUDIT_EXPERT_LOAD="$((expert_load_step > 0))"
     USE_DEEPEP_ACE="$use_ace" QWEN36_ACE_TOKEN_CAPACITY="$capacity" DEEPEP_ACE_NUM_BUFFERS="$ace_buffers"
     QWEN36_PACKED_EP_SCHEDULE="$ep_overlap" QWEN36_ADAM_MOMENTS="$adam_moments"
-    QWEN36_SHARED_EXPERT_OVERLAP="$shared_overlap"
+    QWEN36_SHARED_EXPERT_OVERLAP="$shared_overlap" QWEN36_SKIP_REPLAY_COMBINE="$replay_combine"
     QWEN36_PACKED_EP_COMBINE_EVENT="$fence_ace_combine"
     QWEN36_PACKED_EP_REUSE_FENCE="$protect_ace_reuse"
     QWEN36_PROFILE_STEP="$profile_step" QWEN36_PROFILE_RANKS="$trace_ranks"

@@ -246,6 +246,11 @@ def main() -> None:
                 retain_layers = os.environ.get("QWEN36_SAVE_ACTIVATION_LAYERS")
                 gdn_only_layers = tuple(int(x) for x in os.environ.get("QWEN36_SAVE_GDN_LAYERS", "").split(",") if x)
                 self.retained_activation_counts = None
+                self.replay_combine_counts = None
+                if os.environ.get("QWEN36_SKIP_REPLAY_COMBINE") == "1":
+                    from megatron_replay_combine import enable_replay_combine
+
+                    self.replay_combine_counts = enable_replay_combine(self.trainer, emit)
                 if retain_layers or gdn_only_layers:
                     from megatron_retain_decoder_activations import retain_decoder_activations
 
@@ -612,6 +617,10 @@ def main() -> None:
                     emit({"event": "checkpoint_routing", **self.checkpoint_routing_counts})
                 if self.retained_activation_counts is not None:
                     emit({"event": "retained_decoder_layers", "calls_by_layer": self.retained_activation_counts})
+                if self.replay_combine_counts is not None:
+                    if not self.replay_combine_counts["skipped_calls"]:
+                        raise RuntimeError("Replay combine was enabled but did not run.")
+                    emit({"event": "replay_combine", **self.replay_combine_counts})
                     self.restore_activation_checkpoints()
                 if self.mate_gdn_prefill_counts is not None:
                     if os.environ.get("QWEN36_MATE_GDN_SAVE_STATE") == "1":
