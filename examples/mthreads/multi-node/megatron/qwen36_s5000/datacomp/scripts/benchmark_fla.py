@@ -217,6 +217,40 @@ def enable_fla_grouped_gdn(
     return counts
 
 
+def diagnose_fla_packed_qk_grouping(emit):
+    """Change FLA's Q/K input only, keeping the framework's original packed forward."""
+    import torch
+    from fla.ops.gated_delta_rule.chunk import ChunkGatedDeltaRuleFunction
+
+    original = ChunkGatedDeltaRuleFunction.apply
+    counts = Counter()
+
+    def apply(cls, q, k, v, *args):
+        cu_seqlens = args[6] if len(args) > 6 else None
+        if (
+            q.device.type != "musa" or q.dtype != torch.bfloat16
+            or v.shape != (1, 16384, 32, 128) or cu_seqlens is None
+        ):
+            counts["native"] += 1
+            return original(q, k, v, *args)
+        if q.shape == k.shape == (1, 16384, 16, 128):
+            counts["already_grouped"] += 1
+            if counts["already_grouped"] == 1:
+                emit({"event": "fla_packed_qk_diagnostic", "original_qk_heads": 16})
+            return original(q, k, v, *args)
+        if q.shape != v.shape or k.shape != v.shape:
+            raise ValueError("Unexpected 16K GDN head geometry in the trained path.")
+        if not counts["grouped_from_repeat"]:
+            if not all(torch.equal(t[:, :, ::2, :], t[:, :, 1::2, :]) for t in (q, k)):
+                raise RuntimeError("The original Q/K inputs are not repeated in adjacent pairs.")
+            emit({"event": "fla_packed_qk_diagnostic", "original_qk_heads": 32})
+        counts["grouped_from_repeat"] += 1
+        return original(q[:, :, ::2, :].contiguous(), k[:, :, ::2, :].contiguous(), v, *args)
+
+    ChunkGatedDeltaRuleFunction.apply = classmethod(apply)
+    return counts
+
+
 def enable_fla_separate_kkt(*, packed=False):
     """Use the two-stage Gram/solve for fixed 4K or an opt-in THD 16K layout."""
     import torch

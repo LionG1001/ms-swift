@@ -222,6 +222,8 @@ case $transport in
     *) die "Expected alltoall, deepep or ace expert transport." ;;
 esac
 
+adam_moments=${QWEN36_ADAM_MOMENTS:-fp32}
+[[ $adam_moments == fp32 || $adam_moments == bf16 ]] || die "Expected fp32 or bf16 Adam moments."
 ep_overlap=${QWEN36_PACKED_EP_SCHEDULE:-0}
 [[ $ep_overlap =~ ^[01]$ ]] || die "The experimental EP overlap switch expects 0 or 1."
 ace_buffers=1
@@ -272,6 +274,7 @@ if [[ -v PYTORCH_JIT ]]; then printf 'pytorch_jit=%s\n' "$PYTORCH_JIT"; fi
 for rank in "${!pods[@]}"; do
     printf 'node_rank=%s host=%s pod=%s/%s\n' "$rank" "${hosts[$rank]}" "$namespace" "${pods[$rank]}"
 done
+if [[ $adam_moments == bf16 ]]; then printf 'adam_moments=bf16\n'; fi
 if (( ep_overlap )); then printf 'packed_ep_schedule=1 ace_buffers=%s\n' "$ace_buffers"; fi
 if (( profile_step )); then printf 'profile_ranks=%s\n' "$trace_ranks"; fi
 if (( dry_run )); then exit 0; fi
@@ -334,8 +337,8 @@ run=$("${kube[@]}" exec -i "${pods[0]}" -c main -- bash -ec '
         --base-argv "$staging/configs/insqa-megatron-sft.argv" --run-dir "$staging/train" \
         --profile "${10}" --main-grads-dtype "${11}" --steps "$5" --micro-batch 1 --global-batch "$6" \
         --length 16384 --packing 1 --expert-transport "$7" --stage-recompute "$8" --packed-kkt "$9" \
-        --tiled-vocab-ce "${12}" --head-recompute-rows "${13}" --save-activation-layers "${14}" --ep-overlap "${15}"
-' bash "$root" "$checksum" "$dataset" "$model" "$steps" "$global" "$transport" "$stage_recompute" "$packed_kkt" "$profile" "$grads" "$tiled_vocab_ce" "$head_recompute_rows" "$retain_layers" "$ep_overlap" < "$archive") ||
+        --tiled-vocab-ce "${12}" --head-recompute-rows "${13}" --save-activation-layers "${14}" --ep-overlap "${15}" --adam-moments "${16}"
+' bash "$root" "$checksum" "$dataset" "$model" "$steps" "$global" "$transport" "$stage_recompute" "$packed_kkt" "$profile" "$grads" "$tiled_vocab_ce" "$head_recompute_rows" "$retain_layers" "$ep_overlap" "$adam_moments" < "$archive") ||
     die "Could not stage the source or prepare $dataset. See the error above."
 [[ $run == "$root"/runs/qwen36-megatron.*/train && $run != *$'\n'* ]] || die "Unexpected run directory."
 scripts="${run%/train}/scripts"
@@ -362,7 +365,7 @@ worker_env=(
     QWEN36_HEAD_RECOMPUTE_ROWS="$head_recompute_rows" QWEN36_SINGLE_PARAM_GATHER="$single_param_gather"
     QWEN36_SAVE_ACTIVATION_LAYERS="$retain_layers" QWEN36_MATE_WGRAD="$mate_wgrad"
     USE_DEEPEP_ACE="$use_ace" QWEN36_ACE_TOKEN_CAPACITY="$capacity" DEEPEP_ACE_NUM_BUFFERS="$ace_buffers"
-    QWEN36_PACKED_EP_SCHEDULE="$ep_overlap"
+    QWEN36_PACKED_EP_SCHEDULE="$ep_overlap" QWEN36_ADAM_MOMENTS="$adam_moments"
     QWEN36_PROFILE_STEP="$profile_step" QWEN36_PROFILE_RANKS="$trace_ranks"
     QWEN36_PROFILE_PACKED_SFT="$trace" QWEN36_PROFILE_EXPERT_GEMM="$trace" QWEN36_PROFILE_PIPELINE_P2P="$trace"
     QWEN36_PROFILE_DEEPEP_ACE="$((trace * use_ace))"

@@ -34,6 +34,7 @@ def main():
     parser.add_argument("--head-recompute-rows", type=int, default=0)
     parser.add_argument("--save-activation-layers", default="")
     parser.add_argument("--ep-overlap", choices=("0", "1"), default="0")
+    parser.add_argument("--adam-moments", choices=("fp32", "bf16"), default="fp32")
     args = parser.parse_args()
     experts, decoder_layers = layouts[args.profile]
     pipeline = len(decoder_layers)
@@ -121,6 +122,11 @@ def main():
                         "--no_save_rng": "false"})
     if stage_recompute:
         options.update({"--recompute_method": "block", "--recompute_num_layers": str(min(decoder_layers))})
+    if args.adam_moments == "bf16":
+        options.update({
+            "--use_precision_aware_optimizer": "true", "--main_params_dtype": "fp32",
+            "--exp_avg_dtype": "bf16", "--exp_avg_sq_dtype": "bf16",
+        })
     if ep_overlap:
         extra = json.loads(options["--megatron_extra_kwargs"])
         extra["overlap_moe_expert_parallel_comm"] = True
@@ -154,6 +160,8 @@ def main():
         manifest["retained_decoder_layers"] = retained
     if ep_overlap:
         manifest["packed_ep_schedule"] = True
+    if args.adam_moments == "bf16":
+        manifest["adam_moments"] = "bf16"
     (run / "data-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
     print(run)
 

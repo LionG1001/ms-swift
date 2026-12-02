@@ -418,6 +418,10 @@ def main() -> None:
                         tilelang_modules=tilelang_modules,
                         tilelang_split_batch8=tilelang_split_batch8,
                     )
+                if grouped_gdn == "probe_qk":
+                    from benchmark_fla import diagnose_fla_packed_qk_grouping
+
+                    self.fla_grouped_counts = diagnose_fla_packed_qk_grouping(emit)
                 packed_kkt = os.environ.get("QWEN36_FLA_PACKED_KKT") == "1"
                 if packed_kkt or os.environ.get("QWEN36_FLA_SEPARATE_KKT") == "1":
                     from benchmark_fla import enable_fla_separate_kkt
@@ -585,6 +589,23 @@ def main() -> None:
                     emit({"event": "te_permutation_prefix", **self.te_permutation_prefix_counts})
                 if self.sparse_head_counts is not None:
                     emit({"event": "sparse_sft_head_backend", **self.sparse_head_counts})
+                if os.environ.get("QWEN36_ADAM_MOMENTS") == "bf16":
+                    optimizer = self.trainer.optimizer
+                    components = getattr(optimizer, "chained_optimizers", [optimizer])
+                    moment_bytes = {}
+                    for part in components:
+                        inner = getattr(part, "optimizer", None)
+                        for state in getattr(inner, "state", {}).values():
+                            for key in ("exp_avg", "exp_avg_sq"):
+                                tensor = state.get(key)
+                                if tensor is None:
+                                    continue
+                                if tensor.dtype != torch.bfloat16:
+                                    raise RuntimeError(f"Expected BF16 {key}, found {tensor.dtype}.")
+                                moment_bytes[key] = moment_bytes.get(key, 0) + tensor.numel() * tensor.element_size()
+                    if set(moment_bytes) != {"exp_avg", "exp_avg_sq"}:
+                        raise RuntimeError("Adam moment state did not initialize on this rank.")
+                    emit({"event": "adam_moments", "dtype": "bf16", "bytes": moment_bytes})
 
         def prepare_batch(trainer, data, vp_stage=None):
             nonlocal causal_mask
