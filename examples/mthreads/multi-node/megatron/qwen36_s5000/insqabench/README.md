@@ -56,9 +56,11 @@ bash launch-pp4-ep4.sh hostfile
 | `bash launch-swift-packed-qk.sh hostfile` | 保留 Swift 的分段卷积，向 FLA 传入未复制的 Q/K 头。 |
 | `bash launch-swift-mate-prefill.sh hostfile` | Q/K 去重并启用 MATE TileLang 的 GDN 前向，反向沿用 FLA。 |
 | `bash launch-balanced-experts.sh hostfile` | 在 MATE 配方上重排每层的逻辑专家位置，保留每卡 32 个专家。 |
+| `bash launch-balanced-experts-triton-backward.sh hostfile` | 在专家重排配方中启用 S5000 的分段 GDN 反向 tile。 |
 | `bash launch-retain-gdn.sh hostfile` | 使用 BF16 动量，保留 8 个 GDN 子层的激活，已选层的专家 MLP 继续重算。 |
+| `bash launch-deepep.sh hostfile` | 使用普通 DeepEP 执行专家传输。 |
 
-Q/K、MATE 和专家重排三个入口要求训练框架目录中的 `ms-swift` 含本分支 `swift/model/models/qwen.py` 的 packed Q/K 改动。准备独立的测试框架目录并保留镜像所用的历史 MUSA 适配，再把 hostfile 中的 `QWEN36_MEGATRON_STACK` 指向这个目录。运行 `--dry-run` 可核对配方，正式启动会检查两个节点上的 Swift 源码。专家重排入口每次从原始模型权重开始。
+Q/K、MATE、专家重排和 GDN 反向调优的入口要求训练框架目录中的 `ms-swift` 含本分支 `swift/model/models/qwen.py` 的 packed Q/K 改动。准备独立的测试框架目录并保留镜像所用的历史 MUSA 适配，再把 hostfile 中的 `QWEN36_MEGATRON_STACK` 指向这个目录。运行 `--dry-run` 可核对配方，正式启动会检查两个节点上的 Swift 源码。专家重排入口每次从原始模型权重开始。
 
 ## 查看进度和排查
 
