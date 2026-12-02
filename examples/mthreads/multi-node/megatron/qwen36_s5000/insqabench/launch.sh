@@ -124,6 +124,7 @@ stage_recompute=${QWEN36_STAGE_RECOMPUTE_LAYERS:-}
 retain_layers=${QWEN36_SAVE_ACTIVATION_LAYERS:-}
 retain_gdn=${QWEN36_SAVE_GDN_LAYERS:-}
 packed_kkt=${QWEN36_FLA_PACKED_KKT:-0}
+grouped_gdn=${QWEN36_FLA_GROUPED_GDN:-1}
 capture_gdn=${QWEN36_CAPTURE_PACKED_GDN:-0}
 tiled_vocab_ce=${QWEN36_TILED_VOCAB_CE:-0}
 head_recompute_rows=${QWEN36_HEAD_RECOMPUTE_ROWS:-0}
@@ -235,7 +236,7 @@ adam_moments=${QWEN36_ADAM_MOMENTS:-fp32}
 mate_gdn_prefill=${QWEN36_MATE_GDN_PREFILL:-0}
 [[ $mate_gdn_prefill =~ ^[01]$ ]] || die "The MATE GDN prefill switch expects 0 or 1."
 if (( mate_gdn_prefill )); then
-    [[ $profile == pp1ep8 && $packed_kkt == 1 && ${QWEN36_FLA_GROUPED_GDN:-} == swift_packed ]] ||
+    [[ $profile == pp1ep8 && $packed_kkt == 1 && $grouped_gdn == swift_packed ]] ||
         die "MATE GDN prefill requires the Swift packed Q/K recipe."
 fi
 ep_overlap=${QWEN36_PACKED_EP_SCHEDULE:-0}
@@ -291,6 +292,7 @@ for rank in "${!pods[@]}"; do
     printf 'node_rank=%s host=%s pod=%s/%s\n' "$rank" "${hosts[$rank]}" "$namespace" "${pods[$rank]}"
 done
 if [[ $adam_moments == bf16 ]]; then printf 'adam_moments=bf16\n'; fi
+if [[ $grouped_gdn == swift_packed ]]; then printf 'swift_packed_qk=1\n'; fi
 if (( mate_gdn_prefill )); then printf 'mate_gdn_prefill=1\n'; fi
 if (( expert_load_step )); then printf 'expert_load_step=%s\n' "$expert_load_step"; fi
 if (( ep_overlap )); then printf 'packed_ep_schedule=1 ace_buffers=%s\n' "$ace_buffers"; fi
@@ -322,6 +324,10 @@ for rank in "${!pods[@]}"; do
         for repo in ms-swift Megatron-LM mcore-bridge megatron-lm-musa-patch; do
             git -C "$9/$repo" rev-parse --verify HEAD >/dev/null || die "Missing framework checkout: $9/$repo"
         done
+        if [[ ${10} == swift_packed ]]; then
+            grep -Fq swift_packed "$9/ms-swift/swift/model/models/qwen.py" ||
+                die "Use a QWEN36_MEGATRON_STACK with the Swift packed Q/K patch for this launcher."
+        fi
         ip -4 -o addr show dev "$5" | grep -Fq -- " $6/" || die "Host IP $6 not found on network interface $5."
         gmi=$(mthreads-gmi)
         test "$(grep -Ec "^[[:space:]]*[0-9]+[[:space:]]+[^[:space:]]+.*\|[0-9A-Fa-f:]+\.0[[:space:]]*\|" <<< "$gmi")" = 8 ||
@@ -332,7 +338,7 @@ for rank in "${!pods[@]}"; do
             listeners=$(ss -H -ltn "( sport = :$8 )")
             test -z "$listeners" || die "Rendezvous port $8 is in use. Set MASTER_PORT in the hostfile."
         fi
-    ' bash "$root" "$model" "$dataset" "$deps" "$iface" "$host" "$rank" "$port" "$stack" ||
+    ' bash "$root" "$model" "$dataset" "$deps" "$iface" "$host" "$rank" "$port" "$stack" "$grouped_gdn" ||
         die "Preflight failed in $namespace/$pod. See the check above."
 done
 
@@ -374,7 +380,7 @@ worker_env=(
     QWEN36_SWIFT_DEPS="$deps" QWEN36_REQUIRE_FLA=1 QWEN36_TRAINING_MODE=sft
     TORCH_COMPILE_DISABLE=1 QWEN36_MUSA_STREAM_AUTOTUNE=1
     QWEN36_MUSA_SDPA=1 QWEN36_DEFER_LOSS_REPORTING=1 QWEN36_WEIGHTED_SWIGLU=1
-    QWEN36_FLA_GATED_RMSNORM=1 QWEN36_FLA_SHORT_CONV=1 QWEN36_FLA_GROUPED_GDN="${QWEN36_FLA_GROUPED_GDN:-1}"
+    QWEN36_FLA_GATED_RMSNORM=1 QWEN36_FLA_SHORT_CONV=1 QWEN36_FLA_GROUPED_GDN="$grouped_gdn"
     QWEN36_FLA_SEPARATE_KKT=1 QWEN36_TE_PERMUTATION_PREFIX=1
     QWEN36_STAGE_RECOMPUTE_LAYERS="$stage_recompute" QWEN36_FLA_PACKED_KKT="$packed_kkt"
     QWEN36_CAPTURE_PACKED_GDN="$capture_gdn"

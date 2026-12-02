@@ -46,11 +46,24 @@ bash launch-retained-activations.sh --steps 100 hostfile
 bash launch-pp4-ep4.sh hostfile
 ```
 
+## 已验证的独立优化配方
+
+以下脚本使用同一份 hostfile，默认跑 20 步。用 `--steps N` 可调整步数。
+
+| 启动命令 | 生效配置 |
+| --- | --- |
+| `bash launch-bf16-adam-moments.sh hostfile` | Adam 两份动量用 BF16，主权重保持 FP32。 |
+| `bash launch-swift-packed-qk.sh hostfile` | 保留 Swift 的分段卷积，向 FLA 传入未复制的 Q/K 头。 |
+| `bash launch-swift-mate-prefill.sh hostfile` | Q/K 去重并启用 MATE TileLang 的 GDN 前向，反向沿用 FLA。 |
+| `bash launch-retain-gdn.sh hostfile` | 使用 BF16 动量，保留 8 个 GDN 子层的激活，已选层的专家 MLP 继续重算。 |
+
+两个 Swift 优化入口要求训练框架目录中的 `ms-swift` 含本分支 `swift/model/models/qwen.py` 的 packed Q/K 改动。准备独立的测试框架目录并保留镜像所用的历史 MUSA 适配，再把 hostfile 中的 `QWEN36_MEGATRON_STACK` 指向这个目录。运行 `--dry-run` 可核对配方，正式启动会检查两个节点上的 Swift 源码。
+
 ## 查看进度和排查
 
 在控制端保持启动会话，例如在 `tmux` 中执行较长的训练。若需要覆盖 worker 的超时预算，在 hostfile 增加 `# env BENCHMARK_TIMEOUT_SECONDS=7200`，单位为秒。100 步默认采用该超时。
 
-在可读共享盘的机器或训练 Pod 上，打开控制端打印的 `run_dir`。训练进度见 `train.node*.log`，结束后核对两个 `launcher.node*.exit` 都为 0，再看 `summary.json` 的步数和计量窗口。控制端的 `client_logs` 内还有各节点的连接与拉起日志。三个入口的 checkpoint 保存均关闭。
+在可读共享盘的机器或训练 Pod 上，打开控制端打印的 `run_dir`。训练进度见 `train.node*.log`，结束后核对两个 `launcher.node*.exit` 都为 0，再看 `summary.json` 的步数和计量窗口。控制端的 `client_logs` 内还有各节点的连接与拉起日志。这些入口的 checkpoint 保存均关闭。
 
 需要定位单步算子时，可单独开启 Trace。以下示例在第 3 步采集，并在 `run_dir` 写出 `step3.rank*.json.gz`。
 
