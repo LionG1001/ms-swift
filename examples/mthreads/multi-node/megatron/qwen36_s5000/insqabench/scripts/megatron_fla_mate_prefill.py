@@ -28,13 +28,21 @@ def _apply_decay_similarity(UNGATED, PREFIX, CU, CHUNKS, GATED, H: tl.constexpr,
     tl.store(GATED + matrix, value * ratio, valid_row)
 
 
-def enable_packed_mate_gdn_prefill():
+def enable_packed_mate_gdn_prefill(*, save_training_state=False):
     import fla.ops.gated_delta_rule.chunk as gdn
     from mate.gdn_kernels.tilelang.gdn_kkt_solve import kkt_solve
     from mate.gdn_kernels.tilelang.gdn_prefill import fused_chunk_gdn_prefill
 
     original = gdn.chunk_gated_delta_rule_fwd
     counts = Counter()
+    restore_state = None
+    if save_training_state:
+        from megatron_fla_mate_state import enable_mate_training_state
+
+        prefill, restore_state = enable_mate_training_state(gdn, fused_chunk_gdn_prefill, counts)
+    else:
+        def prefill(*, chunk_indices, **kwargs):
+            return fused_chunk_gdn_prefill(**kwargs)
 
     @wraps(original)
     def forward(
@@ -64,9 +72,9 @@ def enable_packed_mate_gdn_prefill():
 
         beta_fp32 = beta.float()
         ungated = kkt_solve(k=k, b=beta_fp32, cu_seqlens=cu_seqlens)
-        output, _, final_state = fused_chunk_gdn_prefill(
+        output, _, final_state = prefill(
             q=q, k=k, v=v, a=ungated, g=g, b=beta_fp32, scale=scale,
-            output_final_state=False, cu_seqlens=cu_seqlens,
+            output_final_state=False, cu_seqlens=cu_seqlens, chunk_indices=chunk_indices,
         )
         prefix = gdn.chunk_local_cumsum(
             g, chunk_size=chunk_size, scale=gdn.RCP_LN2, cu_seqlens=cu_seqlens, chunk_indices=chunk_indices,
@@ -82,5 +90,7 @@ def enable_packed_mate_gdn_prefill():
 
     def restore():
         gdn.chunk_gated_delta_rule_fwd = original
+        if restore_state is not None:
+            restore_state()
 
     return counts, restore

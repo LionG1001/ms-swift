@@ -244,6 +244,9 @@ if (( mate_gdn_prefill )); then
     [[ $profile == pp1ep8 && $packed_kkt == 1 && $grouped_gdn == swift_packed ]] ||
         die "MATE GDN prefill requires the Swift packed Q/K recipe."
 fi
+mate_gdn_state=${QWEN36_MATE_GDN_SAVE_STATE:-0}
+[[ $mate_gdn_state =~ ^[01]$ ]] && (( ! mate_gdn_state || mate_gdn_prefill )) ||
+    die "MATE training-state reuse requires MATE GDN prefill."
 tune_gdn_backward=${QWEN36_FLA_GDN_BWD_TUNE:-0}
 [[ $tune_gdn_backward =~ ^[01]$ ]] || die "The FLA GDN backward switch expects 0 or 1."
 if (( tune_gdn_backward )); then
@@ -266,6 +269,8 @@ route_sample_step=${QWEN36_ROUTE_SAMPLE_STEP:-0}
 if (( route_sample_step && ! balance_experts )); then die "Route sampling requires the balanced expert recipe."; fi
 ep_overlap=${QWEN36_PACKED_EP_SCHEDULE:-0}
 [[ $ep_overlap =~ ^[01]$ ]] || die "The experimental EP overlap switch expects 0 or 1."
+(( ! mate_gdn_state || ! ep_overlap )) ||
+    die "MATE training-state reuse currently requires serial activation checkpoint replay."
 fence_ace_combine=${QWEN36_PACKED_EP_COMBINE_EVENT:-0}
 [[ $fence_ace_combine =~ ^[01]$ ]] && (( ! fence_ace_combine || ep_overlap )) ||
     die "ACE combine event diagnostics require the packed EP schedule."
@@ -305,6 +310,9 @@ if [[ $mate_wgrad == direct ]]; then worker_sources+=("$common/megatron_mate_wgr
 if (( te_rmsnorm )); then worker_sources+=("$common/megatron_te_rmsnorm.py"); fi
 if (( fla_rmsnorm )); then worker_sources+=("$common/megatron_fla_rmsnorm.py"); fi
 if (( mate_gdn_prefill )); then worker_sources+=("$script_dir/scripts/megatron_fla_mate_prefill.py"); fi
+if (( mate_gdn_state )); then
+    worker_sources+=("$script_dir/scripts/megatron_fla_mate_state.py" "$script_dir/scripts/mate_train_state_source.py")
+fi
 if (( tune_gdn_backward )); then worker_sources+=("$script_dir/scripts/megatron_fla_gdn_backward.py"); fi
 if (( balance_experts )); then
     worker_sources+=("$script_dir/scripts/megatron_expert_placement.py"
@@ -335,6 +343,7 @@ done
 if [[ $adam_moments == bf16 ]]; then printf 'adam_moments=bf16\n'; fi
 if [[ $grouped_gdn == swift_packed ]]; then printf 'swift_packed_qk=1\n'; fi
 if (( mate_gdn_prefill )); then printf 'mate_gdn_prefill=1\n'; fi
+if (( mate_gdn_state )); then printf 'mate_gdn_state_reuse=1\n'; fi
 if (( tune_gdn_backward )); then printf 'tuned_fla_gdn_backward=1\n'; fi
 if (( te_rmsnorm )); then printf 'te_zero_centered_rmsnorm=1\n'; fi
 if (( fla_rmsnorm )); then printf 'fla_zero_centered_rmsnorm=1\n'; fi
@@ -438,7 +447,7 @@ worker_env=(
     QWEN36_HEAD_RECOMPUTE_ROWS="$head_recompute_rows" QWEN36_SINGLE_PARAM_GATHER="$single_param_gather"
     QWEN36_SAVE_ACTIVATION_LAYERS="$retain_layers" QWEN36_MATE_WGRAD="$mate_wgrad"
     QWEN36_SAVE_GDN_LAYERS="$retain_gdn" QWEN36_TE_RMSNORM="$te_rmsnorm" QWEN36_FLA_RMSNORM="$fla_rmsnorm"
-    QWEN36_MATE_GDN_PREFILL="$mate_gdn_prefill"
+    QWEN36_MATE_GDN_PREFILL="$mate_gdn_prefill" QWEN36_MATE_GDN_SAVE_STATE="$mate_gdn_state"
     QWEN36_FLA_GDN_BWD_TUNE="$tune_gdn_backward"
     QWEN36_ROUTE_AUDIT_STEP="$expert_load_step" QWEN36_AUDIT_EXPERT_LOAD="$((expert_load_step > 0))"
     USE_DEEPEP_ACE="$use_ace" QWEN36_ACE_TOKEN_CAPACITY="$capacity" DEEPEP_ACE_NUM_BUFFERS="$ace_buffers"

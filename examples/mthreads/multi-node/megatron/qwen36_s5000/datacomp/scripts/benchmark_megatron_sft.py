@@ -446,7 +446,9 @@ def main() -> None:
                 if os.environ.get("QWEN36_MATE_GDN_PREFILL") == "1":
                     from megatron_fla_mate_prefill import enable_packed_mate_gdn_prefill
 
-                    self.mate_gdn_prefill_counts, self.restore_mate_gdn_prefill = enable_packed_mate_gdn_prefill()
+                    self.mate_gdn_prefill_counts, self.restore_mate_gdn_prefill = enable_packed_mate_gdn_prefill(
+                        save_training_state=os.environ.get("QWEN36_MATE_GDN_SAVE_STATE") == "1",
+                    )
                 self.gdn_backward_counts = None
                 if os.environ.get("QWEN36_FLA_GDN_BWD_TUNE") == "1":
                     from megatron_fla_gdn_backward import enable_packed_gdn_backward_tuning
@@ -595,6 +597,10 @@ def main() -> None:
                     emit({"event": "retained_decoder_layers", "calls_by_layer": self.retained_activation_counts})
                     self.restore_activation_checkpoints()
                 if self.mate_gdn_prefill_counts is not None:
+                    if os.environ.get("QWEN36_MATE_GDN_SAVE_STATE") == "1":
+                        counts = self.mate_gdn_prefill_counts
+                        if not counts["mate_state_saved"] or counts["mate_state_saved"] != counts["mate_state_reused"]:
+                            raise RuntimeError("MATE's checkpoint state was missing or not fully reused.")
                     emit({"event": "mate_gdn_prefill", **self.mate_gdn_prefill_counts})
                     self.restore_mate_gdn_prefill()
                 if self.gdn_backward_counts is not None:
