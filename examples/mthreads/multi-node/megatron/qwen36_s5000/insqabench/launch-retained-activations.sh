@@ -3,8 +3,8 @@ set -euo pipefail
 
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 if [[ ${1:-} == --help || ${1:-} == -h ]]; then
-    printf '%s\n' 'Usage: bash launch-long.sh [--dry-run] HOSTFILE' \
-        'Runs the 100-step recipe with selected attention activations retained.'
+    printf '%s\n' 'Usage: bash launch-retained-activations.sh [--dry-run] [--steps N] HOSTFILE' \
+        'Runs PP1/EP8 with selected attention activations retained.'
     exit 0
 fi
 
@@ -13,5 +13,4 @@ fi
 QWEN36_STAGE_RECOMPUTE_LAYERS= \
 QWEN36_SAVE_ACTIVATION_LAYERS=32,36,40 \
 QWEN36_HEAD_RECOMPUTE_ROWS=2048 \
-BENCHMARK_TIMEOUT_SECONDS=${BENCHMARK_TIMEOUT_SECONDS:-7200} \
-    exec bash "$script_dir/launch.sh" --steps 100 "$@"
+    exec bash "$script_dir/launch.sh" "$@"

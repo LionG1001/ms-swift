@@ -7,7 +7,7 @@ Usage: bash launch.sh [--dry-run] [--steps N] HOSTFILE
 
 Runs Qwen3.6-35B-A3B BF16 SFT on two 8-card S5000 nodes.
 The recommended run uses 16K packing, PP1/EP8, MBS1, GBS128, DeepEP ACE and 20 steps.
-Use launch-long.sh for the 100-step recipe with selected activation retention.
+Use --steps N to change run length. The strategy-specific launchers accept the same option.
 
 Use hosts.2node.example for the two Pod IPs and names, namespace, Deployment,
 and the absolute paths for shared data, model weights, frameworks and dependencies.
@@ -118,7 +118,6 @@ deployment=${QWEN36_K8S_DEPLOYMENT:-qwen36-train}
 digest=${QWEN36_IMAGE_DIGEST:-sha256:b91601ac87255e93bd97f2f7593c91fa65fcf8a7cd360cbe70028a2cb3694a45}
 iface=${MCCL_SOCKET_IFNAME:-bond0}
 port=${MASTER_PORT:-29659}
-timeout=${BENCHMARK_TIMEOUT_SECONDS:-3600}
 stage_recompute=${QWEN36_STAGE_RECOMPUTE_LAYERS:-}
 retain_layers=${QWEN36_SAVE_ACTIVATION_LAYERS:-}
 packed_kkt=${QWEN36_FLA_PACKED_KKT:-0}
@@ -152,7 +151,9 @@ done
     die "--global-batch must be a positive multiple of $dp for $profile."
 [[ $port =~ ^[1-9][0-9]{0,4}$ ]] && (( port <= 65535 )) ||
     die "MASTER_PORT must be between 1 and 65535."
-[[ $timeout =~ ^[1-9][0-9]{0,7}$ ]] && (( timeout >= 60 )) ||
+# Allow 72 seconds per step for longer runs, with a one-hour minimum.
+timeout=${BENCHMARK_TIMEOUT_SECONDS:-$(( steps > 50 ? steps * 72 : 3600 ))}
+[[ $timeout =~ ^[1-9][0-9]{0,9}$ ]] && (( timeout >= 60 )) ||
     die "BENCHMARK_TIMEOUT_SECONDS must be at least 60."
 [[ $profile_step =~ ^(0|[1-9][0-9]{0,7})$ ]] && (( profile_step <= steps )) ||
     die "The profile step must be between zero and the total number of steps."
