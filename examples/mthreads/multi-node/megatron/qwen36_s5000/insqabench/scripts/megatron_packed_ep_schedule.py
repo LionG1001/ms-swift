@@ -108,7 +108,61 @@ def _keep_ace_owned_storage(emit):
     ScheduleNode._forward = forward
 
 
-def enable_packed_ep_schedule(emit):
+def _record_ace_payload_ready(emit, *, protect_reuse=False):
+    from deep_ep import Buffer
+    from megatron.core.transformer.moe import fused_a2a
+
+    original = Buffer.combine
+    recorded = False
+    slots = {}
+    consumed = {}
+    recorded_reuse = False
+
+    if protect_reuse:
+        get_buffer = Buffer.get_ace_combine_buffer
+
+        @wraps(get_buffer)
+        def get_views(buffer, num_out_tokens, hidden, num_topk, with_topk, buffer_index=0):
+            nonlocal recorded_reuse
+            slot = (buffer, buffer_index)
+            if event := consumed.get(slot):
+                event.current_stream_wait()
+                if not recorded_reuse:
+                    emit({"event": "packed_ep_combine_slot_reuse"})
+                    recorded_reuse = True
+            views = get_buffer(buffer, num_out_tokens, hidden, num_topk, with_topk, buffer_index)
+            slots[(buffer, views[0].data_ptr())] = slot
+            return views
+
+        Buffer.get_ace_combine_buffer = get_views
+
+    @wraps(original)
+    def combine(buffer, *args, **kwargs):
+        nonlocal recorded
+        if buffer.use_ace and kwargs.get("async_finish"):
+            previous_event = kwargs.get("previous_event")
+            if previous_event is not None:
+                previous_event.current_stream_wait()
+            # Capture after the MUSA adapter has copied payloads into registered ACE storage.
+            kwargs["previous_event"] = fused_a2a.EventOverlap(fused_a2a.EventHandle())
+            if not recorded:
+                emit({"event": "packed_ep_combine_payload_ready"})
+                recorded = True
+        result = original(buffer, *args, **kwargs)
+        if protect_reuse and buffer.use_ace:
+            payload = args[0] if args else kwargs["x"]
+            slot = slots.get((buffer, payload.data_ptr()))
+            if slot is not None:
+                done = result[-1]
+                if done.event is None:
+                    done = fused_a2a.EventOverlap(fused_a2a.EventHandle())
+                consumed[slot] = done
+        return result
+
+    Buffer.combine = combine
+
+
+def enable_packed_ep_schedule(emit, *, fence_combine_payload=False, protect_combine_reuse=False):
     from mcore_bridge.model.mm_gpt_model import MultimodalGPTModel
     from mcore_bridge.model.mm_gpts.qwen3_5 import Qwen3_5MoeGatedDeltaNet
     from swift.megatron.trainers.trainer import MegatronTrainer
@@ -117,6 +171,8 @@ def enable_packed_ep_schedule(emit):
     if hasattr(MultimodalGPTModel, "build_schedule_plan") or "return_schedule_plan" in signature(original).parameters:
         raise RuntimeError("Unexpected Megatron bridge schedule API.")
     _keep_ace_owned_storage(emit)
+    if fence_combine_payload:
+        _record_ace_payload_ready(emit, protect_reuse=protect_combine_reuse)
     recorded = False
 
     @wraps(original)

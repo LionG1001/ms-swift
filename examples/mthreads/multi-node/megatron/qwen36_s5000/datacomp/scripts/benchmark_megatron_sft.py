@@ -100,7 +100,10 @@ def main() -> None:
         if os.environ.get("QWEN36_PACKED_EP_SCHEDULE") == "1":
             from megatron_packed_ep_schedule import enable_packed_ep_schedule
 
-            enable_packed_ep_schedule(emit)
+            enable_packed_ep_schedule(
+                emit, fence_combine_payload=os.environ.get("QWEN36_PACKED_EP_COMBINE_EVENT") == "1",
+                protect_combine_reuse=os.environ.get("QWEN36_PACKED_EP_REUSE_FENCE") == "1",
+            )
         ace_capacity = int(os.environ.get("QWEN36_ACE_TOKEN_CAPACITY", "0"))
         if ace_capacity:
             if os.environ.get("USE_DEEPEP_ACE") != "1":

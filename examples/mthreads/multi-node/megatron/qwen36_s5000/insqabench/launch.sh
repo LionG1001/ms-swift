@@ -246,6 +246,12 @@ if (( tune_gdn_backward )); then
 fi
 balance_experts=${QWEN36_INSQA_BALANCE_EXPERTS:-0}
 [[ $balance_experts =~ ^[01]$ ]] || die "The balanced expert switch expects 0 or 1."
+expert_layout=${QWEN36_INSQA_EXPERT_LAYOUT:-balanced}
+case $expert_layout in
+    balanced) expert_plan=insqa-ep8-expert-placement.json ;;
+    colocated) expert_plan=insqa-ep8-colocation.json ;;
+    *) die "Expected balanced or colocated expert layout." ;;
+esac
 if (( balance_experts )); then
     [[ $profile == pp1ep8 && $use_ace == 1 ]] || die "Balanced experts require PP1/EP8 ACE."
 fi
@@ -255,11 +261,20 @@ route_sample_step=${QWEN36_ROUTE_SAMPLE_STEP:-0}
 if (( route_sample_step && ! balance_experts )); then die "Route sampling requires the balanced expert recipe."; fi
 ep_overlap=${QWEN36_PACKED_EP_SCHEDULE:-0}
 [[ $ep_overlap =~ ^[01]$ ]] || die "The experimental EP overlap switch expects 0 or 1."
+fence_ace_combine=${QWEN36_PACKED_EP_COMBINE_EVENT:-0}
+[[ $fence_ace_combine =~ ^[01]$ ]] && (( ! fence_ace_combine || ep_overlap )) ||
+    die "ACE combine event diagnostics require the packed EP schedule."
+protect_ace_reuse=${QWEN36_PACKED_EP_REUSE_FENCE:-0}
+[[ $protect_ace_reuse =~ ^[01]$ ]] && (( ! protect_ace_reuse || fence_ace_combine )) ||
+    die "ACE staging reuse diagnostics require the combine event diagnostic."
+single_ace_slot=${QWEN36_PACKED_EP_SINGLE_BUFFER:-0}
+[[ $single_ace_slot =~ ^[01]$ ]] && (( ! single_ace_slot || protect_ace_reuse )) ||
+    die "The single ACE buffer experiment requires the reuse fence."
 ace_buffers=1
 if (( ep_overlap )); then
     [[ $profile == pp1ep8 && $use_ace == 1 && $grads == bf16 && $stage_recompute == 39 && -z $retain_layers ]] ||
         die "Packed EP overlap requires the default PP1/EP8 BF16 ACE recipe."
-    ace_buffers=2
+    ace_buffers=$((2 - single_ace_slot))
 fi
 
 # Keep the bundle list here so a dry run can catch an incomplete checkout.
@@ -286,7 +301,7 @@ if (( mate_gdn_prefill )); then worker_sources+=("$script_dir/scripts/megatron_f
 if (( tune_gdn_backward )); then worker_sources+=("$script_dir/scripts/megatron_fla_gdn_backward.py"); fi
 if (( balance_experts )); then
     worker_sources+=("$script_dir/scripts/megatron_expert_placement.py"
-                     "$script_dir/configs/insqa-ep8-expert-placement.json")
+                     "$script_dir/configs/$expert_plan")
 fi
 if (( ep_overlap )); then worker_sources+=("$script_dir/scripts/megatron_packed_ep_schedule.py"); fi
 if (( single_param_gather )); then worker_sources+=("$common/megatron_param_sync.py"); fi
@@ -315,9 +330,12 @@ if [[ $grouped_gdn == swift_packed ]]; then printf 'swift_packed_qk=1\n'; fi
 if (( mate_gdn_prefill )); then printf 'mate_gdn_prefill=1\n'; fi
 if (( tune_gdn_backward )); then printf 'tuned_fla_gdn_backward=1\n'; fi
 if (( balance_experts )); then printf 'balanced_experts=1\n'; fi
+if (( balance_experts )); then printf 'expert_layout=%s\n' "$expert_layout"; fi
 if (( route_sample_step )); then printf 'expert_route_sample_step=%s\n' "$route_sample_step"; fi
 if (( expert_load_step )); then printf 'expert_load_step=%s\n' "$expert_load_step"; fi
 if (( ep_overlap )); then printf 'packed_ep_schedule=1 ace_buffers=%s\n' "$ace_buffers"; fi
+if (( fence_ace_combine )); then printf 'ace_combine_payload_event=1\n'; fi
+if (( protect_ace_reuse )); then printf 'ace_combine_slot_reuse_fence=1\n'; fi
 if (( profile_step )); then printf 'profile_ranks=%s\n' "$trace_ranks"; fi
 if (( dry_run )); then exit 0; fi
 
@@ -416,13 +434,15 @@ worker_env=(
     QWEN36_ROUTE_AUDIT_STEP="$expert_load_step" QWEN36_AUDIT_EXPERT_LOAD="$((expert_load_step > 0))"
     USE_DEEPEP_ACE="$use_ace" QWEN36_ACE_TOKEN_CAPACITY="$capacity" DEEPEP_ACE_NUM_BUFFERS="$ace_buffers"
     QWEN36_PACKED_EP_SCHEDULE="$ep_overlap" QWEN36_ADAM_MOMENTS="$adam_moments"
+    QWEN36_PACKED_EP_COMBINE_EVENT="$fence_ace_combine"
+    QWEN36_PACKED_EP_REUSE_FENCE="$protect_ace_reuse"
     QWEN36_PROFILE_STEP="$profile_step" QWEN36_PROFILE_RANKS="$trace_ranks"
     QWEN36_PROFILE_PACKED_SFT="$trace" QWEN36_PROFILE_EXPERT_GEMM="$trace" QWEN36_PROFILE_PIPELINE_P2P="$trace"
     QWEN36_PROFILE_DEEPEP_ACE="$((trace * use_ace))"
 )
 if [[ -v PYTORCH_JIT ]]; then worker_env+=(PYTORCH_JIT="$PYTORCH_JIT"); fi
 if (( balance_experts )); then
-    worker_env+=(QWEN36_EXPERT_PLACEMENT="$scripts/insqa-ep8-expert-placement.json" QWEN36_SAVE_CHECKPOINTS=0)
+    worker_env+=(QWEN36_EXPERT_PLACEMENT="$scripts/$expert_plan" QWEN36_SAVE_CHECKPOINTS=0)
 fi
 if (( route_sample_step )); then
     worker_env+=(QWEN36_ROUTE_SAMPLE_STEP="$route_sample_step" QWEN36_ROUTE_SAMPLE_RANKS=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15)
