@@ -88,5 +88,6 @@ NNODE=2 NODE_RANK=1 TRIAL=run_$(date +%m%d_%H%M) bash source/launch_pp.sh
 
 - **数值变更**：MoE router/combine 走 bf16（`--moe_router_dtype none`）、Adam 动量 bf16；loss 轨迹与 11/27 基线一致（0.437 → 0.011），**未做长跑收敛对比**。
 - **通信传输是自研 TCP 流水线**：MCCL 的 RoCE 在多进程下会崩、Socket 从 MUSA pinned 内存发送只有 11 MB/s；TCP 走 pageable 中转，每跳约 50 ms，不在关键路径上。传输层偶发停滞，重起即可。
+- **离 25% 的实测归因（12/04）**：两段计算量已平衡（各约 1.05–1.10 s/微批），剩余差距是稳态 8–10% 的流水线依赖等待 + 尾部 10% 的慢周期（每次 1.0–2.7 s 的纯停顿，合计 5–7 s/步）。数据侧并行度已排除（worker 2→8 反而慢 4%）；虚拟流水线的 hop 细化被我们 TCP 补丁的返回类型挡住（见 `docs/优化实验记录.md` 12/04 一节）。
 - **2 机 22% 以上需要 kernel 层改动**：bf16 ReduceScatter 47 GB/s（fp32 版 147）、专家 GEMM 逐专家发射 191 次/层、每层 `tokens_per_expert` D2H 同步；清单与预算见 `docs/MFU优化交付报告.md` §9。
 - 4 机（PP4）实测只有 12.8%：3 个段边界的 TCP 传输串行在关键路径上（每跳 128 ms），RoCE 不可用、33.6 的 400 GbE 与其余三台无三层路由。

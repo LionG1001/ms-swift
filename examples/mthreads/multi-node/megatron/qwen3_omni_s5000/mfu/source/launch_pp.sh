@@ -70,6 +70,81 @@ train="$dir/project/scripts/run_train_megatron.sh"
         sed -i 's/^timeout --signal=INT --kill-after=30s 2400s docker run --rm \\$/timeout --signal=INT --kill-after=30s 2400s docker run --rm --security-opt seccomp=unconfined \\/' "$dir/start_sft_node.sh"
         grep -q "seccomp=unconfined" "$dir/start_sft_node.sh" || { echo "SECCOMP sed did not apply" >&2; exit 2; }
     fi
+    # DL_WORKERS / DL_PREFETCH: dataloader parallelism. swift's megatron path encodes the
+    # audio template on every epoch, and the 192-row fixture is cycled 2.67x per 512-sequence
+    # step, so every micro-batch re-decodes the WAV and re-extracts mel features (~0.7 s of CPU
+    # work per 8-sample batch). With the default 2 workers that work lands on the critical path:
+    # trace r81 measured ~12.7 s of GPU idle per step on BOTH stages, all of it inside
+    # DataLoader.__next__ / feature extraction.
+    if [[ -n "${DL_WORKERS:-}" || -n "${DL_PREFETCH:-}" ]]; then
+        python3 - "$dir/project/scripts/run_train_megatron.sh" "${DL_WORKERS:-}" "${DL_PREFETCH:-}" <<'PY'
+import re
+import sys
+
+path, workers, prefetch = sys.argv[1], sys.argv[2], sys.argv[3]
+text = open(path).read()
+if workers:
+    text, n = re.subn(r"^\s*--dataloader_num_workers .*$", lambda m: "  --dataloader_num_workers " + workers + " \\", text, count=1, flags=re.M)
+    assert n == 1, "dataloader_num_workers line not found"
+if prefetch:
+    text, n = re.subn(
+        r"^\s*--dataloader_num_workers .*$",
+        lambda m: m.group(0) + "\n --dataloader_prefetch_factor " + prefetch + " \\",
+        text,
+        count=1,
+        flags=re.M,
+    )
+    assert n == 1, "dataloader_num_workers line not found for prefetch"
+open(path, "w").write(text)
+PY
+        grep -q -- "--dataloader_num_workers ${DL_WORKERS:-2}" "$dir/project/scripts/run_train_megatron.sh" || { echo "DL_WORKERS sed did not apply" >&2; exit 2; }
+        if [[ -n "${DL_PREFETCH:-}" ]]; then grep -q -- "--dataloader_prefetch_factor ${DL_PREFETCH}" "$dir/project/scripts/run_train_megatron.sh" || { echo "DL_PREFETCH sed did not apply" >&2; exit 2; }; fi
+    fi
+    # VP_LAYOUT: explicit interleaved pipeline layout (megatron --pipeline_model_parallel_layout).
+    # Keeps the layers-per-rank of the current LAYOUT but splits each rank into two virtual
+    # chunks, so the cross-node dependency hops are shorter (8/10 vs 18 layers on stage 0 and
+    # 12/18 vs 30 on stage 1). Used to test whether the ~170 ms/micro-batch pipeline wait that
+    # trace r81 measured shrinks with finer-grained scheduling. Removes the first/last layer
+    # overrides, which conflict with an explicit layout.
+    if [[ -n "${VP_LAYOUT:-}" ]]; then
+        python3 - "$dir/project/scripts/run_train_megatron.sh" "$VP_LAYOUT" <<'PY'
+import re
+import sys
+
+path, layout = sys.argv[1], sys.argv[2]
+lines = open(path).read().split("\n")
+out = [ln for ln in lines if not re.match(r"^\s*--decoder_(first|last)_pipeline_num_layers ", ln)]
+idx = next(i for i, ln in enumerate(out) if re.match(r'^\s*--pipeline_model_parallel_size ', ln))
+out.insert(idx + 1, f'  --pipeline_model_parallel_layout "{layout}" \\')
+open(path, "w").write("\n".join(out))
+PY
+        grep -q -- "--pipeline_model_parallel_layout" "$dir/project/scripts/run_train_megatron.sh" || { echo "VP_LAYOUT insert did not apply" >&2; exit 2; }
+    fi
+    # OVERLAP_P2P=1: let Megatron issue the inter-stage send/recv ahead of the compute
+    # (--overlap_p2p_comm, requires --batch_p2p_comm false; Megatron only allows it with
+    # virtual pipeline stages, so use it together with VP_LAYOUT). Targets the ~170 ms/micro-batch
+    # pipeline wait measured in trace r81.
+    if [[ "${OVERLAP_P2P:-0}" == 1 ]]; then
+        python3 - "$dir/project/scripts/run_train_megatron.sh" <<'PY'
+import re
+import sys
+
+path = sys.argv[1]
+text = open(path).read()
+if "--overlap_p2p_comm" not in text:
+    text, n = re.subn(
+        r"^(\s*--overlap_grad_reduce \S+ \\)$",
+        r"\1\n  --overlap_p2p_comm true \\\n  --batch_p2p_comm false \\",
+        text,
+        count=1,
+        flags=re.M,
+    )
+    assert n == 1, "overlap_grad_reduce line not found"
+    open(path, "w").write(text)
+PY
+        grep -q -- "--overlap_p2p_comm true" "$dir/project/scripts/run_train_megatron.sh" || { echo "OVERLAP_P2P insert did not apply" >&2; exit 2; }
+        grep -q -- "--batch_p2p_comm false" "$dir/project/scripts/run_train_megatron.sh" || { echo "batch_p2p_comm insert did not apply" >&2; exit 2; }
+    fi
     cp "$src"/container_sft_pp.sh "$dir/container_sft.sh"   # start_sft_node.sh execs container_sft.sh by name
     cp "$src"/qwen_opt_permute_reuse.py "$dir/project/scripts/qwen_permute_reuse.py"
     cp "$src"/qwen_gloo_p2p.py "$src"/qwen_tcp_p2p.py "$src"/qwen_windowed_moe.py "$src"/qwen_no_core_attn_recompute.py "$src"/qwen_cpu_pin.py "$src"/qwen_compile.py "$dir/project/scripts/"

@@ -153,14 +153,37 @@ A2A 分发器（崩/停滞，且 top-8/EP4 下字节量是 AllGather 的 2 倍�
 
 - **单机**：每卡常驻 62.4 GiB（参数 14.5 + 梯度 14.5 + fp32 master 14.5 + Adam m/v 14.5 GB 的专家部分 + 稠密 9 GB），留给激活 ~8 GiB 而不重算要 29 GiB → 必须全重算，占步时 29%；MoE token 通信 16%、发射地板 12%、kernel 效率 → 15.7% 是单机当前实测最好。
 
-## 9. 剩余空间（kernel 层，带实测预算）
+## 9. 剩余空间（带实测归因）
 
-每层每 micro-batch 末段 44 ms（不重算）：token AG/RS ~12 ms（bf16 ReduceScatter kernel 47 GB/s，fp32 版 147 GB/s → 追平可 −6 ms）、专家 GEMM 逐专家发射 191 次 8.5 ms（grouped 单次发射 −3 ms）、FlashAttention 7.5 ms（bwd 48% 峰值 → −2.5 ms）、发射地板 ~10 ms（每层 `tokens_per_expert` D2H 同步，设备侧 m_splits 可去掉）。全部做到 44 → ~28 ms；做到一半即过 22%。首段另有音频塔 ~3000–4000 个 µs 级 kernel（HF 实现，参数显式训练，反向不可省）。
+### 9.1 12/04 凌晨的实测归因（r80–r85，双机 16 卡）
+
+同段对照 r80 = 84.44 s/步（20.6%；两台机比 12/03 凌晨慢约 2.8%，只看同段配对）。r81 取了两段各 rank 0 的 trace：
+
+| 指标 | 首段 | 末段 |
+| --- | ---: | ---: |
+| GPU 空转 / 步跨度 | 18.8 s / 86.0 s（22%） | 16.0 s / 86.0 s（19%） |
+| 其中流水线等待（`DtoH → HtoD` 间隙） | **9.1 s**（46 次，均 199 ms） | **9.0 s**（53 次，均 170 ms） |
+| 每微批周期（中位） | 656 ms（fwd 槽）+ 420–530 ms（bwd 槽） | **1121 ms** |
+| 周期内空转（中位 / 均值） | 9.8% / 21.6% | 8.2% / 17.5% |
+| 最慢 10% 的周期吃掉的时间 | 19%（含 7.3 s 空转） | 15%（含 5.3 s 空转） |
+
+两段的**计算量已经平衡**（首段忙 1.05 s/微批、末段 1.10 s/微批），所以剩余差距不是切层不均衡，而是：**稳态 8–10% 的流水线依赖等待 + 尾部 10% 的慢周期**（每次 1.0–2.7 s 的纯停顿、两台机同时出现，合计 5–7 s/步）。
+
+已排除：数据侧并行度（worker 2→8 反而慢 4%，r85）、音视频解码（8 条样本特征提取 0.63 s，但 worker 能喂上）、传输带宽（bond0 与 400 GbE 无差别）。要拿 25%（需 69.5 s/步）就得消掉这部分等待与尾部停顿。
+
+### 9.2 kernel 层的预算（每层每 micro-batch 末段 44 ms）
+
+token AG/RS ~12 ms（bf16 ReduceScatter kernel 47 GB/s，fp32 版 147 GB/s → 追平可 −6 ms）、专家 GEMM 逐专家发射 191 次 8.5 ms（grouped 单次发射 −3 ms）、FlashAttention 7.5 ms（bwd 48% 峰值 → −2.5 ms）、发射地板 ~10 ms（每层 `tokens_per_expert` 回传 CPU：TE 的 `m_splits` 是 `List[int]`，结构性要一次 D2H，需改 TE 才能去掉）。全部做到 44 → ~28 ms；做到一半即过 22%。首段另有音频塔 ~3000–4000 个 µs 级 kernel（HF 实现，参数显式训练，反向不可省）。
+
+### 9.3 已实测否决的两条新路（12/04）
+
+- **更深的 dataloader 并行**（`DL_WORKERS=8 DL_PREFETCH=4`，r85）：87.85 s，比对照慢 4%。
+- **显式虚拟流水线**（`VP_LAYOUT='Et*8|t*12|t*10|t*18L'`，每卡层数不变、hop 更细，r86）：启动即失败——我们的 TCP p2p 补丁返回 list，而 Megatron `_communicate` 在 `batch_p2p_comm` 为真时要求 list、否则 dict；interleaved 路径踩在这个契约上。修 `qwen_gloo_p2p._p2p_ops` 的返回类型后可重测（同时可开 `--overlap_p2p_comm`）。
 
 ## 10. 证据索引
 
-- `docs/优化实验记录.md`：r1–r76 逐条（配置、步时、结论、探针路径）
-- `docs/优化清单.md`：采纳 7 项 / 否决 18 项一页表
+- `docs/优化实验记录.md`：r1–r87 逐条（配置、步时、结论、探针路径）；12/04 凌晨一节是上面 9.1 的原始记录
+- `docs/优化清单.md`：采纳 7 项 / 否决 20 项一页表
 - `docs/MUSA训练优化报告.md`：分析与 12/03 归因修正
-- `evidence/`：r26/r27（m=64 对照）、r32/r33（m=32 对照）、r49（seccomp m=32）、r61（seccomp m=64）全现场 + 配对 JSON；NFS `collect/pp/` 另有 97 个试验归档
-- trace 工具：`trace_idle_gaps.py`（空转归因）、`trace_cycle.py`（周期结构）、`pp_stage_wait.py`（两段互等）、`trace_cpu_op_owner.py`（kernel → CPU 算子）
+- `evidence/`：r26/r27（m=64 对照）、r32/r33（m=32 对照）、r49（seccomp m=32）、r61（seccomp m=64）全现场 + 配对 JSON；NFS `collect/pp/` 另有 97 个试验归档，12/04 的 r80–r87 在 `trials/`
+- trace 工具：`trace_idle_gaps.py`（空转归因）、`trace_idle_attribution.py`（空转里的 CPU 算子）、`trace_gap_ops.py`（大间隙的外层 CPU 算子与参数）、`trace_cycle.py`（周期结构）、`trace_cycle_dist.py`（周期/空转分布）、`pp_stage_wait.py`（两段互等）、`trace_cpu_op_owner.py`（kernel → CPU 算子）
