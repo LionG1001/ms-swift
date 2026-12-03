@@ -94,6 +94,23 @@ m_splits: Union[List[int], torch.Tensor]  # 传 tensor 时，走 kernel 内的 d
 
 旁证：数据侧并行度（r85：worker 2→8 反而慢 4%）、传输带宽（bond0 vs 400 GbE 无差别）、Python 开销（<1 ms/层）都已排除，剩下的就是这次同步与流水线等待。
 
+## 2.5 TE 侧的确切改动点（给 TE/Megatron 维护者）
+
+调用链与必须改的位置（Megatron Core 0.19.1 + TE 2.13.0，本镜像路径）：
+
+| 层 | 文件:行 | 现在的做法 | 需要的改动 |
+| --- | --- | --- | --- |
+| Megatron 封装 | `megatron/core/extensions/transformer_engine.py:~2428` `GroupedLinear.forward(x, m_splits)` | 直接把 `m_splits` 转给 TE | 允许 `m_splits` 为设备张量（不做任何主机转换） |
+| TE 前向 | `transformer_engine/pytorch/module/grouped_linear.py:102` | `num_gemms = len(m_splits)` | 用 `m_splits.numel()`（设备张量的 shape 是静态的，不触发同步） |
+| TE 前向切分 | 同上 `:162` | `torch.split(inp_view, m_splits)` | 改成按设备端 `cumsum` 得到的 offsets 传进 kernel（或用一次 kernel 完成逐专家切分） |
+| TE 反向切分 | 同上 `:343 / :369` | `torch.split(grad_output_view, ctx.m_splits)` | 同上（保存设备张量到 `ctx`） |
+| TE 反向 wgrad | 同上 `:402 / :419` | per-expert GEMM 循环累加到 `main_grad` | 需要"分组 wgrad"kernel：输入按设备 offsets 分组、累加到每个专家的 `[K,N]`；`torch._grouped_mm` 目前只支持"分组 M 维"，不支持分组 wgrad，这是唯一需要新 kernel 的地方 |
+| 分发器 | `megatron/core/transformer/moe/token_dispatcher.py:317` | `self.local_map.sum(dim=0).long().cpu()` | 改成设备端 `sum(dtype=int32)`，不再 `.cpu()` |
+| permute | `megatron/core/transformer/moe/moe_utils.py:414`（fused 分支）/ `:455`（argsort 分支） | `num_out_tokens` 为主机整数 | 传静态上界（见 2.4）或改成设备端 |
+
+**关键约束**：`m_splits` 现在必须是主机侧，因为 TE 的 `len()` 与 `torch.split()` 都要读值；`torch.split` 接受 CPU 张量但仍在主机侧。所以最低限度要改的是 **TE 的 `_GroupedLinear` 前向/反向**（`grouped_linear.py`），Megatron 侧只需允许传设备张量。
+
+**wgrad 是新 kernel 的唯一硬需求**：`torch._grouped_mm` 的分组在 M 维（每个专家的 token 段），而权重梯度是"每个专家各自的 `[K,N]` 累加"，属于另一类分组 GEMM。可行的替代：分组 wgrad 用 `torch.bmm` 对每个专家的 `[cap_i, K]ᵀ @ [cap_i, N]` 求，但需要等长分段（要 padding，浪费计算）。这一块建议由 kernel 团队实现，或由 MThreads 提供"带设备 offsets 的分组 wgrad"。
 ## 4. 验证方法（我们这边可以直接做）
 
 1. 合入后跑交付配置：`PP2×EP4×DP2，18/30 两段不重算，m=64（512 条/步），TCP 流水线，seccomp=unconfined`。
