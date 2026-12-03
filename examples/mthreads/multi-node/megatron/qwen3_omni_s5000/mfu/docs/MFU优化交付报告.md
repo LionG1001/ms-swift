@@ -178,7 +178,7 @@ token AG/RS ~12 ms（bf16 ReduceScatter kernel 47 GB/s，fp32 版 147 GB/s → �
 ### 9.3 已实测否决的两条新路（12/04）
 
 - **更深的 dataloader 并行**（`DL_WORKERS=8 DL_PREFETCH=4`，r85）：87.85 s，比对照慢 4%。
-- **显式虚拟流水线**（`VP_LAYOUT='Et*8|t*12|t*10|t*18L'`，每卡层数不变、hop 更细，r86）：启动即失败——我们的 TCP p2p 补丁返回 list，而 Megatron `_communicate` 在 `batch_p2p_comm` 为真时要求 list、否则 dict；interleaved 路径踩在这个契约上。修 `qwen_gloo_p2p._p2p_ops` 的返回类型后可重测（同时可开 `--overlap_p2p_comm`）。
+- **显式虚拟流水线**（`VP_LAYOUT='Et*8|t*12|t*10|t*18L'`，每卡层数不变、hop 更细）：r86 因 p2p 返回类型契约失败（Megatron `_communicate` 在 `batch_p2p_comm=false` 时要 dict、且每个方向是单个可 `wait()` 句柄），补丁已修（`QWEN_P2P_DICT=1` + `_HandleSet`）；r89 跑进模型后 **OOM**（已分配 76.93 GiB）——interleaved 每卡两个虚拟块在飞，激活约为 18/30 的 4/3，80 GB 放不下。结论：需要更小每卡层数（破坏平衡）或更大显存，当前不可行；补丁保留，换卡后可直接用。
 
 ## 10. 证据索引
 

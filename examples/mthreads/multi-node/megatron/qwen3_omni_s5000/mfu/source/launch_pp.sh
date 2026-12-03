@@ -144,6 +144,10 @@ if "--overlap_p2p_comm" not in text:
 PY
         grep -q -- "--overlap_p2p_comm true" "$dir/project/scripts/run_train_megatron.sh" || { echo "OVERLAP_P2P insert did not apply" >&2; exit 2; }
         grep -q -- "--batch_p2p_comm false" "$dir/project/scripts/run_train_megatron.sh" || { echo "batch_p2p_comm insert did not apply" >&2; exit 2; }
+        if ! grep -q "QWEN_P2P_DICT=1" "$dir/project/scripts/run_train_megatron.sh"; then
+            sed -i "s/^export PYTHONUNBUFFERED=1$/export PYTHONUNBUFFERED=1\nexport QWEN_P2P_DICT=1/" "$dir/project/scripts/run_train_megatron.sh"
+        fi
+        grep -q "QWEN_P2P_DICT=1" "$dir/project/scripts/run_train_megatron.sh" || { echo "QWEN_P2P_DICT export did not apply" >&2; exit 2; }
     fi
     cp "$src"/container_sft_pp.sh "$dir/container_sft.sh"   # start_sft_node.sh execs container_sft.sh by name
     cp "$src"/qwen_opt_permute_reuse.py "$dir/project/scripts/qwen_permute_reuse.py"

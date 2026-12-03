@@ -122,18 +122,42 @@ def _staged_irecv(tensor, src):
 
 
 def _p2p_ops(*, tensor_send_prev, tensor_recv_prev, tensor_send_next, tensor_recv_next, group, prev_pipeline_rank, next_pipeline_rank):
-    # Megatron 0.19 accumulates `reqs = []` and extends it with the return value
-    # (batch_isend_irecv semantics), so return a list even though nothing is batched.
-    reqs = []
+    # Megatron 0.19's _communicate builds `reqs = []` when batch_p2p_comm is set and
+    # `reqs = {}` otherwise, then requires the return value to have the same shape
+    # (list -> extend, dict -> update). QWEN_P2P_DICT=1 selects the dict shape, which is
+    # what --batch_p2p_comm false (and hence the interleaved schedule / --overlap_p2p_comm)
+    # needs: {'prev': [...], 'next': [...]}.
+    prev_reqs, next_reqs = [], []
     if tensor_send_prev is not None:
-        reqs.append(_staged_isend(tensor_send_prev, prev_pipeline_rank))
+        prev_reqs.append(_staged_isend(tensor_send_prev, prev_pipeline_rank))
     if tensor_recv_prev is not None:
-        reqs.append(_staged_irecv(tensor_recv_prev, prev_pipeline_rank))
+        prev_reqs.append(_staged_irecv(tensor_recv_prev, prev_pipeline_rank))
     if tensor_send_next is not None:
-        reqs.append(_staged_isend(tensor_send_next, next_pipeline_rank))
+        next_reqs.append(_staged_isend(tensor_send_next, next_pipeline_rank))
     if tensor_recv_next is not None:
-        reqs.append(_staged_irecv(tensor_recv_next, next_pipeline_rank))
-    return reqs
+        next_reqs.append(_staged_irecv(tensor_recv_next, next_pipeline_rank))
+    if os.environ.get("QWEN_P2P_DICT", "0") == "1":
+        # Megatron iterates reqs.values() and calls .wait() on each value, so each direction
+        # must be a single handle (it may cover a send and a recv).
+        return {"prev": _HandleSet(prev_reqs), "next": _HandleSet(next_reqs)}
+    return prev_reqs + next_reqs
+
+
+class _HandleSet:
+    """One waitable handle covering the send/recv requests of one pipeline direction."""
+
+    def __init__(self, reqs):
+        self.reqs = [r for r in reqs if r is not None]
+
+    def wait(self):
+        for req in self.reqs:
+            req.wait()
+
+    def is_completed(self):
+        return all(req.is_completed() if hasattr(req, "is_completed") else True for req in self.reqs)
+
+    def __len__(self):
+        return len(self.reqs)
 
 
 def _ranks_of(group):
