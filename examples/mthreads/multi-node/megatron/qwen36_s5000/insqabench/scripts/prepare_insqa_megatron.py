@@ -33,6 +33,9 @@ def main():
     parser.add_argument("--tiled-vocab-ce", choices=("0", "1"), default="0")
     parser.add_argument("--head-recompute-rows", type=int, default=0)
     parser.add_argument("--save-activation-layers", default="")
+    parser.add_argument("--ep-overlap", choices=("0", "1"), default="0")
+    parser.add_argument("--shared-expert-overlap", choices=("0", "1"), default="0")
+    parser.add_argument("--adam-moments", choices=("fp32", "bf16"), default="fp32")
     args = parser.parse_args()
     experts, decoder_layers = layouts[args.profile]
     pipeline = len(decoder_layers)
@@ -57,6 +60,15 @@ def main():
     if (not 0 <= args.head_recompute_rows < args.length
             or (args.head_recompute_rows and args.tiled_vocab_ce != "1")):
         parser.error("head recompute needs tiled cross-entropy and a row count below the sequence length")
+    ep_overlap = args.ep_overlap == "1"
+    shared_overlap = args.shared_expert_overlap == "1"
+    if shared_overlap and (ep_overlap or args.profile != "pp1ep8" or args.expert_transport != "ace"):
+        parser.error("Shared-expert overlap requires the serial PP1/EP8 ACE schedule.")
+    if ep_overlap and (args.profile != "pp1ep8" or args.expert_transport != "ace"
+                       or args.main_grads_dtype != "bf16" or args.packing != "1"
+                       or args.length != 16384 or args.micro_batch != 1
+                       or stage_recompute != [39] or args.save_activation_layers):
+        parser.error("Packed EP overlap requires the default PP1/EP8 BF16 16K ACE recipe.")
     model_config = (args.model / "config.json").read_bytes()
     retained = []
     if args.save_activation_layers:
@@ -101,6 +113,7 @@ def main():
         "--dataset": str(messages), "--output_dir": str(run / "output"),
         "--max_length": str(args.length), "--global_batch_size": str(args.global_batch),
         "--micro_batch_size": str(args.micro_batch), "--train_iters": str(args.steps),
+        "--lr_decay_iters": str(args.steps),
         "--pipeline_model_parallel_size": str(pipeline),
         "--expert_model_parallel_size": str(experts),
         "--pipeline_model_parallel_layout": layout,
@@ -114,6 +127,15 @@ def main():
                         "--no_save_rng": "false"})
     if stage_recompute:
         options.update({"--recompute_method": "block", "--recompute_num_layers": str(min(decoder_layers))})
+    if args.adam_moments == "bf16":
+        options.update({
+            "--use_precision_aware_optimizer": "true", "--main_params_dtype": "fp32",
+            "--exp_avg_dtype": "bf16", "--exp_avg_sq_dtype": "bf16",
+        })
+    if ep_overlap or shared_overlap:
+        extra = json.loads(options["--megatron_extra_kwargs"])
+        extra["overlap_moe_expert_parallel_comm" if ep_overlap else "moe_shared_expert_overlap"] = True
+        options["--megatron_extra_kwargs"] = json.dumps(extra)
     if args.packing == "1":
         options.update({
             "--packing": "true", "--padding_free": "true", "--packing_length": str(args.length),
@@ -141,6 +163,12 @@ def main():
         manifest["head_recompute_rows"] = args.head_recompute_rows
     if retained:
         manifest["retained_decoder_layers"] = retained
+    if ep_overlap:
+        manifest["packed_ep_schedule"] = True
+    if shared_overlap:
+        manifest["shared_expert_overlap"] = True
+    if args.adam_moments == "bf16":
+        manifest["adam_moments"] = "bf16"
     (run / "data-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
     print(run)
 

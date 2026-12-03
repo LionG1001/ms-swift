@@ -2,14 +2,18 @@
 
 import os
 from collections import Counter
+from functools import partial
 
 
-def checkpointed_projection(project_and_loss, hidden, targets, rows_per_chunk):
+def checkpointed_projection(project_and_loss, hidden, targets, rows_per_chunk, *, retain_ce_stats=False):
     import torch
     from torch.utils.checkpoint import checkpoint
 
     losses = [
-        checkpoint(project_and_loss, features, labels, use_reentrant=False, preserve_rng_state=False)
+        checkpoint(
+            partial(project_and_loss, replay_stats=[]) if retain_ce_stats else project_and_loss,
+            features, labels, use_reentrant=False, preserve_rng_state=False,
+        )
         for features, labels in zip(hidden.split(rows_per_chunk), targets.split(rows_per_chunk), strict=True)
     ]
     return torch.cat(losses)
@@ -17,7 +21,7 @@ def checkpointed_projection(project_and_loss, hidden, targets, rows_per_chunk):
 
 def supervised_positions_loss(
     *, hidden_states, output_layer, output_weight, labels, runtime_gather_output,
-    compute_language_model_loss, counts=None, tiled_loss=None, rows_per_chunk=0,
+    compute_language_model_loss, counts=None, tiled_loss=None, rows_per_chunk=0, retain_ce_stats=False,
 ):
     import torch
 
@@ -45,10 +49,17 @@ def supervised_positions_loss(
         return logits
 
     if rows_per_chunk and hidden.shape[0] > rows_per_chunk:
-        def project_and_loss(features, targets):
-            return tiled_loss(project(features).squeeze(1), targets)
+        def project_and_loss(features, targets, *, replay_stats=None):
+            logits = project(features).squeeze(1)
+            if replay_stats is None:
+                return tiled_loss(logits, targets)
+            if counts is not None:
+                counts["ce_stats_reused" if replay_stats else "ce_stats_saved"] += 1
+            return tiled_loss(logits, targets, replay_stats=replay_stats)
 
-        loss = checkpointed_projection(project_and_loss, hidden, targets.flatten(), rows_per_chunk)
+        loss = checkpointed_projection(
+            project_and_loss, hidden, targets.flatten(), rows_per_chunk, retain_ce_stats=retain_ce_stats,
+        )
         if counts is not None:
             counts["tiled_ce"] += 1
             counts["checkpointed_projection"] += 1
@@ -72,6 +83,7 @@ def enable_sparse_sft_head(trainer):
         raise ValueError("The supervised-only head requires causal LM labels.")
     tiled_loss = None
     rows_per_chunk = int(os.environ.get("QWEN36_HEAD_RECOMPUTE_ROWS", "0"))
+    retain_ce_stats = os.environ.get("QWEN36_HEAD_RETAIN_CE_STATS") == "1"
     if os.environ.get("QWEN36_TILED_VOCAB_CE") == "1":
         from megatron_tiled_vocab_cross_entropy import tiled_vocab_cross_entropy
 
@@ -114,7 +126,7 @@ def enable_sparse_sft_head(trainer):
                 hidden_states=hidden, output_layer=gpt.output_layer, output_weight=output_weight,
                 labels=labels, runtime_gather_output=kwargs.get("runtime_gather_output"),
                 compute_language_model_loss=gpt.compute_language_model_loss, counts=counts,
-                tiled_loss=tiled_loss, rows_per_chunk=rows_per_chunk,
+                tiled_loss=tiled_loss, rows_per_chunk=rows_per_chunk, retain_ce_stats=retain_ce_stats,
             )
 
         gpt._postprocess = postprocess

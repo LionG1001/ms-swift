@@ -13,6 +13,11 @@ from pathlib import Path
 
 
 def main() -> None:
+    affinity = None
+    if mapping := os.environ.get("QWEN36_GPU_NUMA_MAP"):
+        from megatron_rank_numa import bind_rank
+
+        affinity = bind_rank(mapping)
     launcher_rank = int(os.environ["RANK"])
     rank_order = os.environ.get("QWEN36_RANK_ORDER")
     if rank_order:
@@ -97,6 +102,15 @@ def main() -> None:
             log.write(json.dumps(row, allow_nan=False) + "\n")
 
         emit({"event": "training_mode", "mode": training_mode})
+        if affinity is not None:
+            emit({"event": "gpu_local_cpu_affinity", **affinity})
+        if os.environ.get("QWEN36_PACKED_EP_SCHEDULE") == "1":
+            from megatron_packed_ep_schedule import enable_packed_ep_schedule
+
+            enable_packed_ep_schedule(
+                emit, fence_combine_payload=os.environ.get("QWEN36_PACKED_EP_COMBINE_EVENT") == "1",
+                protect_combine_reuse=os.environ.get("QWEN36_PACKED_EP_REUSE_FENCE") == "1",
+            )
         ace_capacity = int(os.environ.get("QWEN36_ACE_TOKEN_CAPACITY", "0"))
         if ace_capacity:
             if os.environ.get("USE_DEEPEP_ACE") != "1":
@@ -104,6 +118,13 @@ def main() -> None:
             from megatron_ace_capacity import set_ace_token_capacity
 
             emit({"event": "ace_uniform_capacity", **set_ace_token_capacity(ace_capacity)})
+        fla_rmsnorm_counts = None
+        if os.environ.get("QWEN36_FLA_RMSNORM") == "1":
+            from megatron_fla_rmsnorm import enable_fla_rmsnorm
+
+            if os.environ.get("QWEN36_TE_RMSNORM") == "1":
+                raise ValueError("Select one fused RMSNorm backend.")
+            fla_rmsnorm_counts = enable_fla_rmsnorm()
         te_rmsnorm_counts = None
         if os.environ.get("QWEN36_TE_RMSNORM") == "1":
             from megatron_te_rmsnorm import enable_te_rmsnorm
@@ -162,7 +183,7 @@ def main() -> None:
         mate_wgrad_mode = os.environ.get("QWEN36_MATE_WGRAD")
         mate_layout_counts = None
         restore_mate_layout = None
-        if mate_wgrad_mode == "direct":
+        if mate_wgrad_mode in ("direct", "full"):
             from megatron_mate_wgrad import enable_mate_wgrad_layout
 
             mate_layout_counts, restore_mate_layout = enable_mate_wgrad_layout()
@@ -190,6 +211,20 @@ def main() -> None:
                 nonlocal datacomp_mlp_rows
                 if self.args.context_parallel_size != 1:
                     raise ValueError("This token recorder requires CP1.")
+                if os.environ.get("QWEN36_SHARED_EXPERT_OVERLAP") == "1":
+                    from megatron.core.transformer.moe.moe_layer import MoELayer
+
+                    routed = [
+                        module for model in self.trainer.unwrapped_models for module in model.modules()
+                        if isinstance(module, MoELayer)
+                    ]
+                    if len(routed) != 40 or any(
+                        module.shared_experts is None or not module.config.moe_shared_expert_overlap
+                        or module.token_dispatcher.shared_experts is not module.shared_experts
+                        for module in routed
+                    ):
+                        raise RuntimeError("Shared experts were not attached to the Flex dispatcher.")
+                    emit({"event": "shared_expert_overlap", "layers": len(routed)})
                 self.te_wgrad_overlap_layers = ()
                 if os.environ.get("QWEN36_TE_WGRAD_OVERLAP_AUDIT") == "1":
                     from megatron.core.transformer.moe.moe_layer import MoELayer
@@ -216,14 +251,25 @@ def main() -> None:
                     raise ValueError("Split TileLang GDN requires TileLang GDN and micro_batch_size=8.")
                 stage_recompute = os.environ.get("QWEN36_STAGE_RECOMPUTE_LAYERS")
                 retain_layers = os.environ.get("QWEN36_SAVE_ACTIVATION_LAYERS")
+                gdn_only_layers = tuple(int(x) for x in os.environ.get("QWEN36_SAVE_GDN_LAYERS", "").split(",") if x)
                 self.retained_activation_counts = None
-                if retain_layers:
+                self.replay_combine_counts = None
+                replay_fc2_skip = None
+                if os.environ.get("QWEN36_SKIP_REPLAY_COMBINE") == "1":
+                    from megatron_replay_combine import enable_replay_combine
+
+                    self.replay_combine_counts, replay_fc2_skip = enable_replay_combine(
+                        self.trainer, emit, skip_routed_tail=os.environ.get("QWEN36_SKIP_REPLAY_MOE_TAIL") == "1",
+                    )
+                if retain_layers or gdn_only_layers:
                     from megatron_retain_decoder_activations import retain_decoder_activations
 
-                    layers = tuple(int(value) for value in retain_layers.split(","))
+                    layers = tuple(int(value) for value in retain_layers.split(",")) if retain_layers else ()
                     self.retained_activation_counts, self.restore_activation_checkpoints = (
-                        retain_decoder_activations(self.trainer, layers)
+                        retain_decoder_activations(self.trainer, layers, gdn_layers=gdn_only_layers)
                     )
+                    if gdn_only_layers:
+                        emit({"event": "selective_gdn_retention", "layers": gdn_only_layers})
                 physical_stages = set(range(self.args.pipeline_model_parallel_size))
                 full_gdn_stages = {
                     int(stage) for stage in os.environ.get("QWEN36_TILELANG_GDN_FULL_STAGES", "").split(",") if stage
@@ -390,11 +436,17 @@ def main() -> None:
                     self.sdpa_counts = enable_musa_sdpa(
                         self.trainer, tilelang=attention_mode == "tilelang", grouped_kv=grouped_kv,
                         attention_prefix=datacomp_mlp_rows.attention_prefix if trim_masked_attention else None,
+                        packed_backend=os.environ.get("QWEN36_PACKED_ATTENTION_BACKEND", "sdpa"),
                     )
-                if mate_wgrad_mode in ("1", "direct"):
+                if mate_wgrad_mode in ("1", "direct", "full"):
                     from megatron_mate_wgrad import enable_mate_wgrad
 
-                    self.mate_wgrad_counts = enable_mate_wgrad(direct_only=mate_wgrad_mode == "direct")
+                    self.mate_wgrad_counts = enable_mate_wgrad(
+                        direct_only=mate_wgrad_mode in ("direct", "full"),
+                        include_forward_and_dgrad=mate_wgrad_mode == "full",
+                        replay_fc2_skip=replay_fc2_skip,
+                        cache_splits=os.environ.get("QWEN36_MATE_CACHE_EXPERT_COUNTS") == "1",
+                    )
                 if os.environ.get("QWEN36_WEIGHTED_SWIGLU") == "1":
                     from megatron_weighted_swiglu import enable_weighted_swiglu
 
@@ -404,18 +456,44 @@ def main() -> None:
 
                     self.fla_conv_counts = enable_fla_short_convolution()
                 grouped_gdn = os.environ.get("QWEN36_FLA_GROUPED_GDN")
-                if grouped_gdn in ("1", "fused_decay"):
+                if grouped_gdn in ("1", "fused_decay", "packed", "packed_fused_decay"):
                     from benchmark_fla import enable_fla_grouped_gdn
 
                     self.fla_grouped_counts = enable_fla_grouped_gdn(
-                        fuse_decay=grouped_gdn == "fused_decay", emit=emit, tilelang_modules=tilelang_modules,
+                        fuse_decay=grouped_gdn.endswith("fused_decay"),
+                        packed=grouped_gdn.startswith("packed"),
+                        emit=emit,
+                        tilelang_modules=tilelang_modules,
                         tilelang_split_batch8=tilelang_split_batch8,
+                    )
+                if grouped_gdn in ("probe_qk", "swift_packed"):
+                    from benchmark_fla import diagnose_fla_packed_qk_grouping
+
+                    self.fla_grouped_counts = diagnose_fla_packed_qk_grouping(
+                        emit, require_swift_grouping=grouped_gdn == "swift_packed",
                     )
                 packed_kkt = os.environ.get("QWEN36_FLA_PACKED_KKT") == "1"
                 if packed_kkt or os.environ.get("QWEN36_FLA_SEPARATE_KKT") == "1":
                     from benchmark_fla import enable_fla_separate_kkt
 
                     self.fla_kkt_counts = enable_fla_separate_kkt(packed=packed_kkt)
+                self.mate_gdn_prefill_counts = None
+                if os.environ.get("QWEN36_MATE_GDN_PREFILL") == "1":
+                    from megatron_fla_mate_prefill import enable_packed_mate_gdn_prefill
+
+                    self.mate_gdn_prefill_counts, self.restore_mate_gdn_prefill = enable_packed_mate_gdn_prefill(
+                        save_training_state=os.environ.get("QWEN36_MATE_GDN_SAVE_STATE") == "1",
+                    )
+                self.conv_adjoint_counts = None
+                if os.environ.get("QWEN36_FLA_CONV_ADJOINT") == "1":
+                    from megatron_fla_conv_adjoint import enable_packed_conv_adjoint
+
+                    self.conv_adjoint_counts, self.restore_conv_adjoint = enable_packed_conv_adjoint()
+                self.gdn_backward_counts = None
+                if os.environ.get("QWEN36_FLA_GDN_BWD_TUNE") == "1":
+                    from megatron_fla_gdn_backward import enable_packed_gdn_backward_tuning
+
+                    self.gdn_backward_counts, self.restore_gdn_backward = enable_packed_gdn_backward_tuning()
                 if rank == 0 and os.environ.get("QWEN36_CAPTURE_PACKED_GDN") == "1":
                     from probe_packed_kkt import capture_first_gdn
 
@@ -529,6 +607,8 @@ def main() -> None:
                     if not self.masked_caption_ce_counts["calls"]:
                         raise RuntimeError("Masked caption cross entropy did not run.")
                     emit({"event": "masked_caption_cross_entropy", **self.masked_caption_ce_counts})
+                if fla_rmsnorm_counts is not None:
+                    emit({"event": "fla_rmsnorm_backend", **fla_rmsnorm_counts})
                 if te_rmsnorm_counts is not None:
                     emit({"event": "te_rmsnorm_backend", **te_rmsnorm_counts})
                 if deferred_p2p_sends is not None:
@@ -555,10 +635,36 @@ def main() -> None:
                     emit({"event": "checkpoint_routing", **self.checkpoint_routing_counts})
                 if self.retained_activation_counts is not None:
                     emit({"event": "retained_decoder_layers", "calls_by_layer": self.retained_activation_counts})
+                if self.replay_combine_counts is not None:
+                    if not self.replay_combine_counts["skipped_calls"]:
+                        raise RuntimeError("Replay combine was enabled but did not run.")
+                    if os.environ.get("QWEN36_SKIP_REPLAY_MOE_TAIL") == "1":
+                        counts = self.replay_combine_counts
+                        if not counts["skipped_fc2_forward"] == counts["skipped_unpermute_forward"] == counts["skipped_calls"]:
+                            raise RuntimeError("The routed expert tail was skipped only in some checkpoints.")
+                    emit({"event": "replay_combine", **self.replay_combine_counts})
                     self.restore_activation_checkpoints()
+                if self.mate_gdn_prefill_counts is not None:
+                    if os.environ.get("QWEN36_MATE_GDN_SAVE_STATE") == "1":
+                        counts = self.mate_gdn_prefill_counts
+                        if not counts["mate_state_saved"] or counts["mate_state_saved"] != counts["mate_state_reused"]:
+                            raise RuntimeError("MATE's checkpoint state was missing or not fully reused.")
+                    emit({"event": "mate_gdn_prefill", **self.mate_gdn_prefill_counts})
+                    self.restore_mate_gdn_prefill()
+                if self.conv_adjoint_counts is not None:
+                    emit({"event": "fla_packed_conv_adjoint", **self.conv_adjoint_counts})
+                    self.restore_conv_adjoint()
+                if self.gdn_backward_counts is not None:
+                    emit({"event": "fla_gdn_backward_tuning", **self.gdn_backward_counts})
+                    self.restore_gdn_backward()
                 if self.sdpa_counts is not None:
                     emit({"event": "attention_backend", **self.sdpa_counts})
                 if self.mate_wgrad_counts is not None:
+                    if mate_wgrad_mode == "full" and not all(
+                        self.mate_wgrad_counts[f"mate_{projection}_{phase}_direct"] > 0
+                        for projection in ("fc1", "fc2") for phase in ("forward", "dgrad")
+                    ):
+                        raise RuntimeError("MATE forward or input-gradient projections did not run.")
                     emit({"event": "mate_wgrad_backend", **self.mate_wgrad_counts})
                 if mate_layout_counts is not None:
                     emit({"event": "mate_wgrad_layout", **mate_layout_counts})
@@ -578,6 +684,23 @@ def main() -> None:
                     emit({"event": "te_permutation_prefix", **self.te_permutation_prefix_counts})
                 if self.sparse_head_counts is not None:
                     emit({"event": "sparse_sft_head_backend", **self.sparse_head_counts})
+                if os.environ.get("QWEN36_ADAM_MOMENTS") == "bf16":
+                    optimizer = self.trainer.optimizer
+                    components = getattr(optimizer, "chained_optimizers", [optimizer])
+                    moment_bytes = {}
+                    for part in components:
+                        inner = getattr(part, "optimizer", None)
+                        for state in getattr(inner, "state", {}).values():
+                            for key in ("exp_avg", "exp_avg_sq"):
+                                tensor = state.get(key)
+                                if tensor is None:
+                                    continue
+                                if tensor.dtype != torch.bfloat16:
+                                    raise RuntimeError(f"Expected BF16 {key}, found {tensor.dtype}.")
+                                moment_bytes[key] = moment_bytes.get(key, 0) + tensor.numel() * tensor.element_size()
+                    if set(moment_bytes) != {"exp_avg", "exp_avg_sq"}:
+                        raise RuntimeError("Adam moment state did not initialize on this rank.")
+                    emit({"event": "adam_moments", "dtype": "bf16", "bytes": moment_bytes})
 
         def prepare_batch(trainer, data, vp_stage=None):
             nonlocal causal_mask
