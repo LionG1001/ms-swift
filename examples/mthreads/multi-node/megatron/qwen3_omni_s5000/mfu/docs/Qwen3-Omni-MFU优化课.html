@@ -1,0 +1,612 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>从 13% 到 21%：Qwen3-Omni 在 MUSA S5000 上的 MFU 优化课</title>
+<style>
+:root{--bg:#0f1419;--fg:#e6edf3;--muted:#8b949e;--card:#161b22;--line:#262d36;--acc:#4ec9b0;--acc2:#f7b955;--acc3:#7aa2f7;--bad:#f07178;--ok:#8be28b}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;background:var(--bg);color:var(--fg);font-family:system-ui,-apple-system,"PingFang SC","Microsoft YaHei","Noto Sans CJK SC","Segoe UI",sans-serif;font-size:clamp(14px,1.05vw,20px);line-height:1.45}
+#deck{position:relative;width:100vw;height:100vh;overflow:hidden}
+.slide{position:absolute;inset:0;display:none;flex-direction:column;padding:4.2vh 5.5vw 6vh;opacity:0}
+.slide.active{display:flex;opacity:1;animation:in .25s ease}
+@keyframes in{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
+.tag{font-size:.78em;letter-spacing:.14em;color:var(--acc);text-transform:uppercase;font-weight:700;margin-bottom:.35em}
+h1{font-size:2.6em;line-height:1.15;margin:.1em 0 .35em;font-weight:800}
+h2{font-size:1.75em;line-height:1.2;margin:.1em 0 .5em;font-weight:750}
+h3{font-size:1.15em;margin:.9em 0 .35em;color:var(--acc2);font-weight:700}
+p{margin:.35em 0}
+.lead{font-size:1.15em;color:var(--muted);max-width:60em}
+.grid{display:grid;gap:.8em}
+.g2{grid-template-columns:1fr 1fr}.g3{grid-template-columns:1fr 1fr 1fr}.g4{grid-template-columns:repeat(4,1fr)}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:.9em 1.1em}
+.card h3:first-child{margin-top:0}
+.k{color:var(--acc);font-weight:700}.a{color:var(--acc2);font-weight:700}.b{color:var(--acc3);font-weight:700}.r{color:var(--bad);font-weight:700}.g{color:var(--ok);font-weight:700}.m{color:var(--muted)}
+.small{font-size:.82em}.tiny{font-size:.72em}
+table{border-collapse:collapse;width:100%;font-size:.88em}
+th,td{padding:.35em .6em;border-bottom:1px solid var(--line);text-align:left;vertical-align:top}
+th{color:var(--muted);font-weight:600;font-size:.85em}
+td.n,th.n{text-align:right;font-variant-numeric:tabular-nums}
+.hl{background:rgba(78,201,176,.12);border-radius:4px;padding:0 .25em}
+.warn{background:rgba(247,185,85,.1);border-left:3px solid var(--acc2);padding:.5em .8em;border-radius:6px}
+.bad{background:rgba(240,113,120,.1);border-left:3px solid var(--bad);padding:.5em .8em;border-radius:6px}
+.ok{background:rgba(139,226,139,.1);border-left:3px solid var(--ok);padding:.5em .8em;border-radius:6px}
+pre{background:#0b0f14;border:1px solid var(--line);border-radius:8px;padding:.7em .9em;font-size:.78em;line-height:1.4;overflow:auto;font-family:ui-monospace,Consolas,"Cascadia Mono",monospace}
+code{font-family:ui-monospace,Consolas,monospace;font-size:.92em;color:#c9d7e3}
+.formula{font-size:1.5em;text-align:center;padding:.6em;background:#0b0f14;border:1px solid var(--line);border-radius:10px;font-family:ui-monospace,Consolas,monospace}
+.bar{display:grid;grid-template-columns:9em 1fr 4.5em;align-items:center;gap:.6em;margin:.25em 0;font-size:.9em}
+.bar .lbl{color:var(--muted);text-align:right}
+.bar .trk{background:#0b0f14;border-radius:6px;height:1.1em;position:relative;overflow:hidden}
+.bar .fil{height:100%;background:linear-gradient(90deg,#2a7f70,var(--acc));border-radius:6px}
+.bar .fil.a{background:linear-gradient(90deg,#9a6a1f,var(--acc2))}
+.bar .fil.b{background:linear-gradient(90deg,#3b5aa8,var(--acc3))}
+.bar .fil.r{background:linear-gradient(90deg,#8a3a40,var(--bad))}
+.bar .val{text-align:right;font-variant-numeric:tabular-nums}
+.stack{display:flex;height:1.6em;border-radius:8px;overflow:hidden;border:1px solid var(--line);font-size:.78em}
+.stack>div{display:flex;align-items:center;justify-content:center;white-space:nowrap;overflow:hidden;color:#0b0f14;font-weight:700}
+.legend{display:flex;flex-wrap:wrap;gap:.4em 1.1em;font-size:.8em;margin-top:.5em}
+.legend span{display:inline-flex;align-items:center;gap:.4em}.legend i{width:.9em;height:.9em;border-radius:3px;display:inline-block}
+.flow{display:flex;align-items:stretch;gap:.5em;flex-wrap:wrap}
+.flow .st{flex:1 1 10em;background:var(--card);border:1px solid var(--line);border-radius:10px;padding:.6em .8em;text-align:center;position:relative;min-width:9em}
+.flow .st b{display:block;color:var(--acc)}
+.flow .st small{color:var(--muted)}
+.flow .ar{align-self:center;color:var(--muted);font-size:1.2em}
+ul,ol{margin:.3em 0;padding-left:1.3em}li{margin:.22em 0}
+.title-slide{justify-content:center;background:radial-gradient(1200px 600px at 20% 10%,rgba(78,201,176,.14),transparent 60%),radial-gradient(900px 500px at 90% 90%,rgba(247,185,85,.10),transparent 60%)}
+.title-slide .sub{font-size:1.25em;color:var(--muted);margin-top:.6em}
+.stats{display:flex;gap:1em;margin-top:1.4em}
+.stat{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:.8em 1.2em;min-width:11em}
+.stat .v{font-size:2.1em;font-weight:800;color:var(--acc)}
+.stat .l{color:var(--muted);font-size:.85em}
+#bar{position:fixed;left:0;bottom:0;height:3px;background:var(--acc);width:0;transition:width .2s;z-index:5}
+#num{position:fixed;right:5.5vw;bottom:2vh;color:var(--muted);font-size:.8em;z-index:5;font-variant-numeric:tabular-nums}
+#hint{position:fixed;left:5.5vw;bottom:2vh;color:var(--muted);font-size:.75em;z-index:5;opacity:.8}
+.section-slide{justify-content:center;background:linear-gradient(135deg,#0f1419 0%,#121d22 100%)}
+.section-slide .num{font-size:5em;font-weight:900;color:rgba(78,201,176,.25);line-height:1}
+.section-slide h1{font-size:3em}
+.two-col{display:grid;grid-template-columns:1.1fr .9fr;gap:1.4em;align-items:start}
+.pill{display:inline-block;background:rgba(122,162,247,.15);color:var(--acc3);border-radius:999px;padding:.1em .7em;font-size:.8em;font-weight:600;margin:.15em .15em .15em 0}
+.pill.g{background:rgba(139,226,139,.15);color:var(--ok)}
+.pill.r{background:rgba(240,113,120,.15);color:var(--bad)}
+.pill.a{background:rgba(247,185,85,.15);color:var(--acc2)}
+@media print{@page{size:landscape;margin:0}html,body{width:100%;height:auto;overflow:visible}#bar,#num,#hint{display:none}.slide{display:flex!important;position:relative;inset:auto;width:100vw;height:100vh;page-break-after:always;opacity:1!important;animation:none}}
+</style>
+</head>
+<body>
+<div id="deck">
+
+<!-- 1 -->
+<section class="slide title-slide active">
+  <div class="tag">内部培训 · 性能优化 · 从 0 到 1</div>
+  <h1>从 13% 到 21%<br><span class="m" style="font-size:.55em;font-weight:600">Qwen3-Omni-30B-A3B 全参 SFT 在 MUSA S5000 上的 MFU 优化课</span></h1>
+  <div class="sub">一份教案，也是一次分享：每一步当时怎么想、怎么处理、怎么实现。<br>97 个试验全部留档，每个数字都有出处。</div>
+  <div class="stats">
+    <div class="stat"><div class="v">13.0%</div><div class="l">起点 · 单机基线</div></div>
+    <div class="stat"><div class="v">15.7%</div><div class="l">单机最佳 · 8 卡</div></div>
+    <div class="stat"><div class="v">21.2%</div><div class="l">双机最佳 · 16 卡</div></div>
+    <div class="stat"><div class="v">97</div><div class="l">留档试验</div></div>
+  </div>
+</section>
+
+<!-- 2 -->
+<section class="slide">
+  <div class="tag">成绩单</div>
+  <h2>先把结果摆在桌上</h2>
+  <div class="two-col">
+    <table>
+      <tr><th>阶段</th><th>配置</th><th class="n">步时</th><th class="n">MFU</th></tr>
+      <tr><td>起点</td><td>单机 8 卡，11/27 基线脚本</td><td class="n">4.20 s / 8 条</td><td class="n">13.0%</td></tr>
+      <tr><td>11/27 最快候选</td><td>融合 permute + 参数 overlap</td><td class="n">3.63 s</td><td class="n">15.0%</td></tr>
+      <tr><td>单机最佳</td><td>+ 拷贝引擎同步（ACE）</td><td class="n">3.46 s</td><td class="n k">15.7%</td></tr>
+      <tr><td>双机首版</td><td>PP2×EP4，22/26 窗口化重算</td><td class="n">25.3 s / 128 条</td><td class="n">17.3%</td></tr>
+      <tr><td>双机</td><td>两段不重算 18/30，m=32</td><td class="n">43.6 s / 256 条</td><td class="n">19.9%</td></tr>
+      <tr><td>双机</td><td>m=64</td><td class="n">85.6 s / 512 条</td><td class="n">20.4%</td></tr>
+      <tr><td class="k">双机最佳</td><td class="k">+ seccomp=unconfined</td><td class="n k">82.1 s</td><td class="n k">21.2%</td></tr>
+    </table>
+    <div class="card">
+      <h3>一路的阶梯</h3>
+      <div class="bar"><div class="lbl">11/27 基线</div><div class="trk"><div class="fil r" style="width:61%"></div></div><div class="val">13.0</div></div>
+      <div class="bar"><div class="lbl">候选</div><div class="trk"><div class="fil" style="width:71%"></div></div><div class="val">15.0</div></div>
+      <div class="bar"><div class="lbl">+ ACE（单机顶）</div><div class="trk"><div class="fil" style="width:74%"></div></div><div class="val">15.7</div></div>
+      <div class="bar"><div class="lbl">双机 22/26 窗口化</div><div class="trk"><div class="fil a" style="width:81%"></div></div><div class="val">17.3</div></div>
+      <div class="bar"><div class="lbl">修末段重算 bug</div><div class="trk"><div class="fil a" style="width:85%"></div></div><div class="val">18.1</div></div>
+      <div class="bar"><div class="lbl">18/30 不重算 m=32</div><div class="trk"><div class="fil a" style="width:94%"></div></div><div class="val">19.9</div></div>
+      <div class="bar"><div class="lbl">m=64</div><div class="trk"><div class="fil a" style="width:96%"></div></div><div class="val">20.4</div></div>
+      <div class="bar"><div class="lbl">+ seccomp</div><div class="trk"><div class="fil b" style="width:100%"></div></div><div class="val k">21.2</div></div>
+      <p class="small m" style="margin-top:.6em">20% 目标（与京东拍板）双机已超过；22% 差 0.8 个点，在 kernel 层。</p>
+    </div>
+  </div>
+</section>
+
+<!-- 3 -->
+<section class="slide">
+  <div class="tag">课程地图</div>
+  <h2>六部分 · 23 课</h2>
+  <div class="grid g3">
+    <div class="card"><h3>一 · 基础（1–3）</h3><p class="small">MFU 与口径<br>硬件与软件栈<br>DP / EP / PP / ZeRO / 重算 / 1F1B</p></div>
+    <div class="card"><h3>二 · 方法（4–6）</h3><p class="small">先复现再优化<br>trace 归因工具链<br>假设 → 探针 → A/B → 判定</p></div>
+    <div class="card"><h3>三 · 单机（7–11）</h3><p class="small">13.0 → 15.7%<br>显存墙、通信不能重叠、拷贝引擎<br>否决清单与上限账</p></div>
+    <div class="card"><h3>四 · 多机（12–19）</h3><p class="small">15.7 → 21.2%<br>流水线、TCP 传输、显存账、切层<br>被纠正的"上限"、seccomp、正确性</p></div>
+    <div class="card"><h3>五 · 交付（20–21）</h3><p class="small">从脚本到镜像<br>京东规范、pip 对比<br>文档与证据体系</p></div>
+    <div class="card"><h3>六 · 展望（22–23）</h3><p class="small">剩余 0.8 个点在哪<br>kernel 清单与预算<br>带走的 12 条</p></div>
+  </div>
+  <p class="lead" style="margin-top:1em">每课结构：<span class="k">学习目标</span> → <span class="a">看到了什么</span> → <span class="b">怎么想</span> → 实现 → 结果 → 新手坑 → 练习。</p>
+</section>
+
+<!-- 4 -->
+<section class="slide section-slide">
+  <div class="num">01</div><h1>基础课</h1><p class="lead">MFU 是什么、我们踩在什么上面、并行策略各自省什么花什么。</p>
+</section>
+
+<!-- 5 -->
+<section class="slide">
+  <div class="tag">第 1 课 · MFU 与口径</div>
+  <h2>先定口径，再谈数字</h2>
+  <div class="formula">MFU = 每条序列 FLOPs × 序列数 ÷ (稳态步时 × 卡数 × 单卡峰值)</div>
+  <div class="grid g4" style="margin-top:1em">
+    <div class="card"><div class="k">250.64 TFLOP</div><p class="small m">每条序列（8192 token，按激活参数算，与 11/27 一致）</p></div>
+    <div class="card"><div class="k">460 TFLOP/s</div><p class="small m">S5000 bf16 单卡峰值</p></div>
+    <div class="card"><div class="k">第 6–10 步</div><p class="small m">稳态均值；前 5 步含编译、冷读、预热</p></div>
+    <div class="card"><div class="k">最慢 rank</div><p class="small m">8 个 rank 取最慢者再平均（木桶）</p></div>
+  </div>
+  <div class="two-col" style="margin-top:1em">
+    <div class="card"><h3>为什么口径决定可比性</h3><ul class="small"><li>理论峰值 vs 实测峰值差 20%</li><li>warmup 算进去数字就难看</li><li>我们的纪律：<span class="a">同口径、同主机、同时段配对</span></li></ul></div>
+    <div class="card"><h3>噪声有多大</h3><p class="small">同时段 A/A：<span class="g">±0.5%</span><br>跨时段（上午 vs 凌晨）：<span class="a">±2%</span></p><p class="small m">"昨晚 21.2%、今天 20.5%"不是退化，是时段。</p></div>
+  </div>
+</section>
+
+<!-- 6 -->
+<section class="slide">
+  <div class="tag">第 2 课 · 硬件与软件栈</div>
+  <h2>你踩在这上面的东西</h2>
+  <div class="two-col">
+    <div class="card small" style="font-family:ui-monospace,Consolas,monospace;line-height:1.7">
+      训练脚本<br>&nbsp;&nbsp;└ ms-swift 4.5.3（Megatron 后端）<br>&nbsp;&nbsp;&nbsp;&nbsp;└ Megatron Core 0.19.1 + mcore-bridge 1.6.3<br>&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;└ TransformerEngine 2.13.0（GroupedLinear / permute）<br>&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;└ PyTorch 2.9.0.post1 + torch_musa<br>&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;└ MCCL 2.11.4 + MUSA SDK 4.3.10<br>&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;└ 驱动 3.3.8 → S5000 × 8（80 GiB）<br>宿主：Ubuntu 22.04 · 内核 5.15 · docker 24.0.9 · runc 1.1.12 · training-suite:v2.2.2
+    </div>
+    <div>
+      <table class="small">
+        <tr><th>事实</th><th>数字</th><th>影响</th></tr>
+        <tr><td>显存</td><td>80 GiB/卡</td><td>放不下不重算的激活 → 整场战役的起点</td></tr>
+        <tr><td>节点内互联</td><td>PCIe P2P ~24 GB/s</td><td>AG 接近上限，不是瓶颈</td></tr>
+        <tr><td>节点间</td><td>bond0 2.5–3.1 GB/s（8 流）；400GbE 4.7；RoCE 不可用</td><td>跨节点只能走 TCP</td></tr>
+        <tr><td>CPU</td><td>2×EPYC 9T34，256 核</td><td>seccomp/SSB 的温床（第 18 课）</td></tr>
+      </table>
+      <div class="warn small" style="margin-top:.8em"><b>新手坑：</b>同型号 GPU ≠ 同环境。两台机 nofile 软限制一台 1024 一台 1048576；内核版本决定 seccomp 行为。<b>换机器先核对内核、驱动、docker、runc、镜像 id。</b></div>
+    </div>
+  </div>
+</section>
+
+<!-- 7 -->
+<section class="slide">
+  <div class="tag">第 3 课 · 并行策略速成</div>
+  <h2>每种并行在省什么、花什么</h2>
+  <table>
+    <tr><th>策略</th><th>做什么</th><th>代价</th><th>本项目</th></tr>
+    <tr><td class="b">DP</td><td>每卡一份模型，梯度 All-Reduce</td><td>显存 ×1</td><td>DP 维度被用来切 EP</td></tr>
+    <tr><td class="b">EP</td><td>专家分到不同卡，token 按路由发过去</td><td>每层 dispatch AG + combine RS</td><td>EP4：每卡 32 个专家</td></tr>
+    <tr><td class="b">PP</td><td>按层切到不同节点，micro-batch 流过去</td><td>气泡 (p−1)/m；节点间传激活</td><td>PP=2：18 层 / 30 层</td></tr>
+    <tr><td class="b">ZeRO-3</td><td>参数/梯度/优化器状态分片，用时 AG</td><td>每步参数 AG + 梯度 RS</td><td>expert-DP=2：9 GB AG + 9 GB RS</td></tr>
+    <tr><td class="b">重算</td><td>反向时重算前向，不存激活</td><td>多一遍前向（本项目 <span class="r">+29%</span>）</td><td>单机必须开；双机目标是去掉</td></tr>
+    <tr><td class="b">1F1B</td><td>流水线一前一后交错</td><td>首段要持有 p 个 micro-batch 的激活</td><td>首段显存是双机的核心矛盾</td></tr>
+  </table>
+  <div class="ok" style="margin-top:.9em">关键直觉：<b>MoE 的通信量由 top-k 和 EP 决定</b>。EP4、top-8 时每层每卡 All-Gather 128 MiB 再 ReduceScatter 回去——它占每层 44 ms 里的 9–12 ms，而且在这套栈上<span class="r">藏不进计算</span>。</div>
+</section>
+
+<!-- 8 -->
+<section class="slide section-slide">
+  <div class="num">02</div><h1>方法课</h1><p class="lead">先复现、会看 trace、把优化变成一个可推翻的循环。</p>
+</section>
+
+<!-- 9 -->
+<section class="slide">
+  <div class="tag">第 4 课 · 先复现，再优化</div>
+  <h2>在沙子上盖不出楼</h2>
+  <div class="two-col">
+    <table>
+      <tr><th>试验</th><th>主机</th><th class="n">步时</th><th class="n">MFU</th><th class="n">峰值 GiB</th></tr>
+      <tr><td>基线 a1 / a2</td><td>32016 / 32017</td><td class="n">4.199 / 4.201</td><td class="n">12.98 / 12.97</td><td class="n">70.05</td></tr>
+      <tr><td>候选 c2 / c1</td><td>32016 / 32017</td><td class="n">3.637 / 3.629</td><td class="n">14.98 / 15.01</td><td class="n">70.22</td></tr>
+      <tr><td colspan="2">与 11/27 偏差</td><td class="n k">≤ 0.3%</td><td class="n k">一致</td><td class="n k">一致</td></tr>
+    </table>
+    <div class="card">
+      <h3>复现的同时建立三样东西</h3>
+      <ol class="small"><li><span class="k">配对比较工具</span> compare_trials.py：断言同主机、算步时差、过数值门（loss rtol 0.2%、grad_norm 0.5%）</li><li><span class="k">留档规范</span> 每试验一个目录：脚本、日志、metrics、source.sha256、trial.env</li><li><span class="k">隔离启动器</span> 每试验独立容器；同名拒绝启动；setsid nohup 防 SSH 断连误杀</li></ol>
+      <p class="small m">踩坑：pkill -f 两次误杀（匹配到自己的命令行 / torchrun 启动器），模式写成 sft_mai[n]。</p>
+    </div>
+  </div>
+</section>
+
+<!-- 10 -->
+<section class="slide">
+  <div class="tag">第 5 课 · 时间去了哪</div>
+  <h2>trace 归因：每层 44 ms 花在哪（双机末段）</h2>
+  <div class="two-col">
+    <div class="card">
+      <div class="bar"><div class="lbl">专家 GEMM</div><div class="trk"><div class="fil" style="width:81%"></div></div><div class="val">8.5 ms</div></div>
+      <div class="bar"><div class="lbl">token AG/RS</div><div class="trk"><div class="fil a" style="width:100%"></div></div><div class="val">9–12 ms</div></div>
+      <div class="bar"><div class="lbl">发射地板</div><div class="trk"><div class="fil b" style="width:95%"></div></div><div class="val">~10 ms</div></div>
+      <div class="bar"><div class="lbl">小 kernel</div><div class="trk"><div class="fil" style="width:86%"></div></div><div class="val">~9 ms</div></div>
+      <div class="bar"><div class="lbl">FlashAttention</div><div class="trk"><div class="fil a" style="width:71%"></div></div><div class="val">7.5 ms</div></div>
+      <p class="small m" style="margin-top:.6em">GEMM：逐专家 191 次发射/层；RS：bf16 kernel 47 GB/s（fp32 147）；发射：每层 tokens_per_expert 回传 CPU 的 D2H 同步 + ~280 次发射。</p>
+    </div>
+    <div class="card">
+      <h3>工具链</h3>
+      <table class="small">
+        <tr><td>trace_pp_summary</td><td>GPU 忙碌率、top kernel</td></tr>
+        <tr><td>trace_kernel_hist</td><td>前向 / 反向 / optimizer 切片</td></tr>
+        <tr><td>trace_cpu_op_owner</td><td>kernel → correlation → 发起它的 CPU 算子</td></tr>
+        <tr><td>trace_idle_gaps</td><td>空转按间隙大小分桶并归因</td></tr>
+        <tr><td>trace_cycle / pp_stage_wait</td><td>流水线周期结构、两段互等</td></tr>
+        <tr><td>trace_coll_dist</td><td>集合通信分布（中位 vs 尾部）</td></tr>
+      </table>
+      <h3>三个教训</h3>
+      <ul class="small"><li><b>均值会骗人</b>：通信均值 18 ms，中位 9 ms，差的是填充尾部</li><li><b>归因要到 CPU 算子</b>，不然不知道那 44 次 copy_ 是谁发的</li><li><b>GPU 忙碌率第一</b>：双机两段只有 ~70% → 问题从"kernel 慢"改写成"GPU 在等谁"</li></ul>
+    </div>
+  </div>
+</section>
+
+<!-- 11 -->
+<section class="slide">
+  <div class="tag">第 6 课 · 基本循环</div>
+  <h2>假设 → 探针 → A/B → 判定</h2>
+  <div class="flow">
+    <div class="st"><b>现象</b><small>trace / 日志里的数字</small></div><div class="ar">→</div>
+    <div class="st"><b>假设</b><small>能解释、能预估、能被推翻</small></div><div class="ar">→</div>
+    <div class="st"><b>探针</b><small>几十行脚本 · 2–4 卡 · 几分钟</small></div><div class="ar">→</div>
+    <div class="st"><b>实现</b><small>最小侵入 · 单元验证逐位一致</small></div><div class="ar">→</div>
+    <div class="st"><b>A/B</b><small>同主机 · 同时段 · 10 步 · 配对</small></div><div class="ar">→</div>
+    <div class="st"><b>判定</b><small>采纳 / 中性 / 否决（写根因）</small></div>
+  </div>
+  <div class="grid g2" style="margin-top:1em">
+    <div class="card"><h3>例 1 · 分桶预取（否决，探针值钱）</h3><ul class="small"><li>现象：参数 All-Gather 0.265 s 全暴露</li><li>假设：Megatron 把 bucket_size 设成 None，拆桶就能藏进计算</li><li>A/B：160M 桶 <span class="r">−0.63%</span>，40M 桶 <span class="r">−3.19%</span> → 否决</li><li>探针：AG 6.7 ms + GEMM 45 ms 串行 52.5；<span class="r">放独立侧流 52.4 仍串行</span></li><li>根因：persistent GEMM 占满 SM，MCCL shader kernel 插不进去</li><li>出路：走<span class="k">拷贝引擎</span>，47.9 ms，62% 被隐藏 → 第 9 课</li></ul></div>
+    <div class="card"><h3>例 2 · 手动 GC（中性）</h3><ul class="small"><li>现象：~130 ms 落在 273 个 0.3–2 ms 间隙</li><li>假设：Python GC 步中停顿</li><li>A/B 四台：<span class="g">+0.90 / +1.05</span> / <span class="r">−0.63 / −0.20</span>% → 净零</li></ul>
+      <h3>判定的语言</h3><ul class="small"><li>采纳：两台以上同向且超过噪声</li><li>否决：<b>必须写根因</b>，否则三个月后有人再试一遍</li><li>"上限"慎用，只能说"当前实测最好"</li></ul></div>
+  </div>
+</section>
+
+<!-- 12 -->
+<section class="slide section-slide">
+  <div class="num">03</div><h1>单机战役</h1><p class="lead">13.0% → 15.7%：显存墙、通信不能重叠、拷贝引擎。</p>
+</section>
+
+<!-- 13 -->
+<section class="slide">
+  <div class="tag">第 7 课 · 基线分解与显存墙</div>
+  <h2>一步 4.2 s 花在哪，为什么必须全重算</h2>
+  <div class="two-col">
+    <div class="card">
+      <h3>按时间切片（step 4）</h3>
+      <div class="stack"><div style="flex:107;background:#4ec9b0">前向 1.07 s</div><div style="flex:100;background:#f7b955">重算 ~1.0 s</div><div style="flex:100;background:#f07178">真正反向 ~1.0 s</div><div style="flex:40;background:#7aa2f7">opt 0.4</div></div>
+      <div class="legend"><span><i style="background:#4ec9b0"></i>前向</span><span><i style="background:#f7b955"></i>重算（29%）</span><span><i style="background:#f07178"></i>反向</span><span><i style="background:#7aa2f7"></i>optimizer</span></div>
+      <p class="small" style="margin-top:.8em">全重算 <span class="a">~1.0 s = 步时 29%</span>，远大于按通信估的 0.5 s——它把 AG/RS、permute、专家 GEMM、attention 全部重跑一遍。</p>
+      <h3>剩下的结构成本</h3>
+      <table class="small"><tr><td>EP4 token AG/RS</td><td class="n">0.55 s</td><td>无预取距离，藏不掉</td></tr><tr><td>kernel 启动地板</td><td class="n">~0.4 s</td><td>两万多 kernel</td></tr><tr><td>GEMM 效率</td><td class="n">43%</td><td>kernel 层</td></tr><tr><td class="k">expert-DP 参数 AG + 梯度 RS</td><td class="n k">0.53 s</td><td class="k">这一块有戏 →</td></tr></table>
+    </div>
+    <div class="card">
+      <h3>显存账（与日志 memory 62.24 GiB 严丝合缝）</h3>
+      <div class="bar"><div class="lbl">专家参数 bf16</div><div class="trk"><div class="fil" style="width:70%"></div></div><div class="val">14.5 GB</div></div>
+      <div class="bar"><div class="lbl">专家梯度 bf16</div><div class="trk"><div class="fil" style="width:70%"></div></div><div class="val">14.5</div></div>
+      <div class="bar"><div class="lbl">master fp32</div><div class="trk"><div class="fil" style="width:70%"></div></div><div class="val">14.5</div></div>
+      <div class="bar"><div class="lbl">Adam m/v bf16</div><div class="trk"><div class="fil" style="width:70%"></div></div><div class="val">14.5</div></div>
+      <div class="bar"><div class="lbl">稠密 + 音频塔</div><div class="trk"><div class="fil b" style="width:43%"></div></div><div class="val">~9</div></div>
+      <div class="bar"><div class="lbl">常驻合计</div><div class="trk"><div class="fil a" style="width:100%"></div></div><div class="val a">62.4 GiB</div></div>
+      <div class="bar"><div class="lbl">激活可用</div><div class="trk"><div class="fil r" style="width:12.5%"></div></div><div class="val r">7.9</div></div>
+      <div class="bar"><div class="lbl">不重算需要</div><div class="trk"><div class="fil r" style="width:46%"></div></div><div class="val r">~29</div></div>
+      <p class="small m" style="margin-top:.6em">bf16 master 省 7.7 GB 但更新被 ULP 吞掉；CPU offload 1.25 s/步；EP8 省 14.5 GB 但 token 通信翻倍。<b>80 GB + AdamW 下 29% 重算是硬墙。</b></p>
+    </div>
+  </div>
+</section>
+
+<!-- 14 -->
+<section class="slide">
+  <div class="tag">第 8 课 · 通信为什么藏不进计算</div>
+  <h2>两个引擎，两种答案</h2>
+  <div class="grid g2">
+    <div class="card"><h3>探针 probe_mccl_overlap（两卡）</h3>
+      <table class="small"><tr><th>时序</th><th class="n">耗时</th></tr><tr><td>async 派发 → 计算 → wait</td><td class="n">52.5 ms</td></tr><tr><td>计算先入队 → 派发</td><td class="n">52.7 ms</td></tr><tr><td>AG 放独立侧流</td><td class="n r">52.4 ms（仍串行）</td></tr></table>
+      <p class="small">AG 6.7 ms + persistent GEMM 45 ms。GEMM kernel 名带 <code>persis</code>，占满全部 SM 到结束，MCCL 的 shader kernel 插不进去。<span class="r">任何框架级 overlap 开关都不可能隐藏通信。</span></p></div>
+    <div class="card"><h3>探针 probe_ace_overlap：拷贝引擎</h3>
+      <div class="formula" style="font-size:1.1em">串行 52.1 ms → ACE <span class="k">47.9 ms</span>（62% 隐藏）</div>
+      <p class="small" style="margin-top:.6em">"计算先入队再派发"不重叠 → 必须保持 Megatron 的<span class="a">预取式派发</span>（等本桶时派发下一桶）。</p>
+      <h3>一般化的教训</h3><ul class="small"><li>并发能力要<span class="b">按引擎</span>问</li><li>32 MiB AG 1.31 ms ≈ 102 GB/s 已近 PCIe 上限——<b>传输不是瓶颈，暴露才是</b></li><li>小集合通信成本在排队不在调用（合并 map+probs：1.610 → 1.708 ms，更慢）</li></ul></div>
+  </div>
+</section>
+
+<!-- 15 -->
+<section class="slide">
+  <div class="tag">第 9 课 · 拷贝引擎同步（ACE）</div>
+  <h2>从一个可行探针到四台机一致 +4.8%</h2>
+  <div class="two-col">
+    <div class="card">
+      <h3>实现（qwen_ace_sync.py）</h3>
+      <div class="flow"><div class="st"><b>1</b><small>本地分片拷进对称窗口</small></div><div class="ar">→</div><div class="st"><b>2</b><small>mcclAllToAllv 在 ACE 流交换</small></div><div class="ar">→</div><div class="st"><b>3</b><small>从窗口拷回 param_data</small></div></div>
+      <p class="small m" style="margin-top:.5em">wait() 只让当前流等事件，Megatron"等本桶、派发下一桶"语义不变。只对 2-rank expert-DP 组替换 start_param_sync / start_grad_sync。</p>
+      <h3>踩坑（全部保留现场）</h3>
+      <table class="small"><tr><td>窗口按首个桶组定尺</td><td>113 MB 遇 160M 崩 → 按需增长</td></tr><tr><td>每桶 empty_like 到末尾才相加</td><td>显存顶到 81 GB → 单块暂存、交换完立刻加</td></tr><tr><td>AllToAllv 的 counts</td><td>单位是元素不是字节；sdispls 要 nranks² 全表</td></tr><tr><td>v1 320 MB 拷入 + 320 MB 拷出</td><td>D2D 占 SM → v2 只发对端、只拷回对端一半</td></tr></table>
+    </div>
+    <div class="card">
+      <h3>结果</h3>
+      <table class="small"><tr><th>试验</th><th class="n">步时</th><th class="n">MFU</th><th class="n">对照</th></tr>
+        <tr><td>aceparam v1</td><td class="n">3.570</td><td class="n">15.26</td><td class="n">+1.9%</td></tr>
+        <tr><td>aceparamgrad v1 ×2</td><td class="n">3.491 / 3.501</td><td class="n">15.6</td><td class="n">+3.9%</td></tr>
+        <tr class="k"><td>aceparamgrad2 v2 ×3</td><td class="n">3.469 / 3.465 / 3.461</td><td class="n">15.7</td><td class="n">+4.7~5.3%</td></tr></table>
+      <p class="small">trace：expert-DP 参数 AG 0.265 → <span class="g">0.005 s</span>，梯度 RS 0.270 → <span class="g">0.022 s</span>；暴露通信 1.17 → 0.58 s。</p>
+      <h3>顺手否决的</h3>
+      <div><span class="pill r">MCCL LL128 "快 8 倍"是假的：数据全错</span><span class="pill r">Tree 失败</span><span class="pill r">grad copy_ 噪声内</span><span class="pill r">GC 净零</span><span class="pill r">TE fused permute 收益小、要修 ABI</span></div>
+      <div class="bad small" style="margin-top:.8em"><b>血的教训</b>：停滞取栈用 SIGUSR1 把 torchrun 一起打死、与 gmi 采样线程撞段错误。这套栈只能记录停滞，不能 faulthandler 取栈。</div>
+    </div>
+  </div>
+</section>
+
+<!-- 16 -->
+<section class="slide">
+  <div class="tag">第 10 课 · 单机的上限账</div>
+  <h2>知道什么时候该停</h2>
+  <div class="grid g3">
+    <div class="card"><h3 class="g">采纳了</h3><ul class="small"><li>融合 permute 复用（11/27，+1.5%）</li><li>ACE 同步（+4.8%）</li><li>bf16 Adam 动量、bf16 combine（11/27 夜）</li></ul></div>
+    <div class="card"><h3 class="r">否决了</h3><ul class="small"><li>分桶预取、MCCL 协议、GC、dispatch 合并、grad copy、TE fused permute</li></ul></div>
+    <div class="card"><h3 class="a">上限账</h3><p class="small">还能争：ACE 派发批量化 0.03–0.05 s、去 dispatch 同步 0.1 s<br>拿不到：token 通信 0.55 s、重算 dispatch 0.27 s、启动地板、GEMM 效率<br><b>同配置上限 ≈ 3.2–3.3 s ≈ 17%</b></p></div>
+  </div>
+  <div class="formula" style="margin-top:1em;font-size:1.1em">墙是显存 → 把模型切到两台机 → <span class="k">第四部分</span></div>
+</section>
+
+<!-- 17 -->
+<section class="slide section-slide">
+  <div class="num">04</div><h1>多机战役</h1><p class="lead">15.7% → 21.2%：流水线、TCP 传输、显存账与切层、被纠正的"上限"、seccomp、正确性。</p>
+</section>
+
+<!-- 18 -->
+<section class="slide">
+  <div class="tag">第 12 课 · 路线选择</div>
+  <h2>动手前把可行路线列出来，逐条用数字否决</h2>
+  <table>
+    <tr><th>路线</th><th>做法</th><th class="n">每步跨节点流量</th><th>判定</th></tr>
+    <tr><td>2 机 EP8 + 跨节点 expert-DP</td><td>专家切到两机，参数/梯度跨机同步</td><td class="n r">~35 GB 梯度</td><td class="r">否决：流量太大</td></tr>
+    <tr><td>ACE 走跨节点</td><td>拷贝引擎 + 对称窗口过 RoCE</td><td class="n">—</td><td class="r">不可用：mcclCommWindowRegister rc=1</td></tr>
+    <tr class="k"><td>流水线并行 PP</td><td>按层切到不同节点，节点间只传激活</td><td class="n k">32 MiB / micro-batch / 卡</td><td class="k">采用：expert-DP 留节点内，重算可去掉</td></tr>
+  </table>
+  <div class="ok" style="margin-top:.9em">关键直觉：<b>让跨节点只传"最薄"的东西</b>。激活 32 MiB ≪ 梯度 GB 级；用多 micro-batch 摊薄气泡（m=32：3.1%，m=64：1.6%）。</div>
+</section>
+
+<!-- 19 -->
+<section class="slide">
+  <div class="tag">第 13 课 · 跨节点通信的三个坑</div>
+  <h2>从"59 s/步"追到"pinned 内存读速 6 MiB/s"</h2>
+  <div class="grid g3">
+    <div class="card"><h3 class="r">坑 1 · Socket 版 59 s/步</h3><p class="small">32 MiB 点对点往返中位 <span class="r">1.8–3.9 s</span>（≈11 MB/s），标量正常。追查顺序：MCCL 日志 → 探针复现 → 换传输 → 换内存类型。</p></div>
+    <div class="card"><h3 class="r">坑 2 · RoCE 多进程必崩</h3><p class="small">8 rank/节点 <code>stack smashing detected</code>，换 HCA、关 GDR 都一样；2 节点×1 rank 正常（RTT 2.3 ms）。<b>MCCL 2.11.4 IB 初始化在多 rank 共享 HCA 时越界</b>。探针 1 分钟复现 → 判了 4 机死刑。</p></div>
+    <div class="card"><h3 class="k">坑 3 · 根因：pinned 内存</h3><p class="small">裸 TCP bond0 2.6 GB/s、400GbE 4 GB/s——网络没问题。探针：<span class="a">CPU 读 MUSA pinned 内存 6–124 MiB/s，pageable 1775 MiB/s</span>。gloo、MCCL Socket、我的第一版 TCP 全栽在这。<br><b>修：pageable 中转 → 32 MiB ≈ 25 ms，m=2 步时 9.4 → 3.29 s。</b></p></div>
+  </div>
+  <p class="lead" style="margin-top:1em">三个坑都是用<span class="k">隔离探针</span>钉死的：几十行脚本、2–4 张卡、几分钟、一次只变一个变量。没有探针只能猜"网络慢还是 MCCL 慢"。</p>
+</section>
+
+<!-- 20 -->
+<section class="slide">
+  <div class="tag">第 14 课 · TCP 流水线</div>
+  <h2>替代 MCCL p2p 的用户态传输</h2>
+  <div class="two-col">
+    <div class="card">
+      <h3>演进</h3>
+      <table class="small"><tr><td class="b">v1</td><td>pageable 中转：tensor → host → sendall</td><td class="n">9.4 → 3.29 s（m=2）</td></tr><tr><td class="b">v2</td><td>长度帧头 + 预读 4 槽环 + 后台发送 + 控制面 socket</td><td class="n">首段收等 190 → 3 ms</td></tr><tr><td class="b">v3</td><td>异步暂存：发送线程 D2H、读线程直落 GPU 环</td><td class="n">m=64 −1~3%</td></tr><tr><td class="b">加固</td><td>每 peer 独立监听口；超时换端口重建；accept 永不退出；抬 RLIMIT_NOFILE</td><td class="n">—</td></tr></table>
+      <h3>与 Megatron 接入的三个细节</h3>
+      <ol class="small"><li>swift 把 _batched_p2p_ops 换成 group=None 的包装 → 补丁在 swift 之后装回</li><li>返回 list；回写放 no_grad</li><li>链上标量 all_reduce/broadcast 走控制 socket 链式归约</li></ol>
+    </div>
+    <div class="card">
+      <h3>建连竞态：没找到根因，但工程化解决了</h3>
+      <p class="small">r40–r42 三次在 TCP 网格建连超时（6↔14 这类 1–2 对），node 0 侧 accept 没返回、对端 connect 已成功；独立探针同路径 3/3 通过——只在训练上下文（MCCL 数百条 Socket 之后）出现。三层加固后不再影响实验。</p>
+      <div class="warn small">工程上可接受的结局：<b>先让问题不致命，再留线索</b>。</div>
+      <h3>v3 的代价：一个 NaN（第 19 课）</h3>
+      <p class="small">发送源张量被复用、接收环槽提前释放——m=8 的 trace 运行撞出来，修复版（GPU clone + 事件）10 步无 NaN。</p>
+    </div>
+  </div>
+</section>
+
+<!-- 21 -->
+<section class="slide">
+  <div class="tag">第 15 课 · 显存账、切层与重算窗口化</div>
+  <h2>用一张账解释每一次 OOM</h2>
+  <div class="two-col">
+    <div class="card">
+      <h3>先修正账本：估小了 4 倍</h3>
+      <p class="small">每层每 micro-batch 激活：<span class="a">EP8 1.5 GiB，EP4 0.87 GiB</span>（首段实测 1.1）。1F1B 在飞数：<b>首段 = p，末段 = 1</b>。</p>
+      <table class="small"><tr><th>配置</th><th>结果</th></tr><tr><td>PP2 EP8 24/24 选择性重算</td><td class="r">OOM 74.6 GiB（2 × 24 × 1.5）</td></tr><tr><td>PP2 EP4 20/28 不重算</td><td class="r">OOM 75.3（2 × 20 × 1.1）</td></tr><tr><td>PP2 EP4 全量 moe 重算</td><td>26.3 s / 16.6%</td></tr><tr class="k"><td>22/26 + 窗口化重算 N=1</td><td class="k">25.3 s / 17.3%，峰值 58 GiB</td></tr></table>
+      <h3>窗口化（Pipedream 规则）</h3><p class="small">只需在"在飞最久"的 micro-batch 上省显存：k % (pp − 段序) &lt; N 的重算，末段永不重算。<span class="r">自己埋的 bug</span>：补丁只在 window&gt;1 翻转，末段一直全量重算 → 修复后 20/28：18.1%。</p>
+    </div>
+    <div class="card">
+      <h3>两段都不重算：18/30</h3>
+      <p class="small">每层不重算 fwd+bwd <span class="k">44 ms</span>。首段 18 层 + 音频塔 + embedding：2 在飞 × 18 × 1.1 ≈ 44 GiB 激活 + 25 常驻 = <b>68.7 GiB 峰值</b>，刚好放下。</p>
+      <table class="small"><tr><th>试验</th><th class="n">步时</th><th class="n">MFU</th></tr><tr><td>r22/r23 18/30 m=32</td><td class="n">43.6 / 44.0 s</td><td class="n k">19.9 / 19.8%</td></tr><tr><td>r26/r27 m=64（400GbE / bond0）</td><td class="n">85.6 / 86.0 s</td><td class="n k">20.4 / 20.3%</td></tr></table>
+      <h3>为什么是 18 层</h3>
+      <ul class="small"><li>20 层 → 75 GiB OOM</li><li>16 层能放下，但末段 32 层 = 1.41 s/micro-batch 比首段更慢 → 整体更慢</li><li>后来实测 19/29 OOM、21/27 窗口化 47 s（重算真实代价 22 ms/层）、16/32 MCCL RS 失败：<b>18/30 是硬顶</b></li></ul>
+    </div>
+  </div>
+</section>
+
+<!-- 22 -->
+<section class="slide">
+  <div class="tag">第 16 课 · 4 机为什么放弃</div>
+  <h2>机器多不等于更快</h2>
+  <div class="grid g2">
+    <div class="card"><h3>实测</h3><p>PP4×EP4×DP2 窗口化 m=64：<span class="r">68.0 s/步，12.8%</span></p><p>每段每 micro-batch 1.02 s，而计算只有 0.53 s</p><h3>多出来的是什么</h3><p class="small"><b>3 个段边界的 TCP 传输</b>：8 rank × 32 MiB 挤 bond0 2 GB/s ≈ 128 ms/跳，<span class="r">串行在关键路径上</span>（不在气泡里）。</p></div>
+    <div class="card"><h3>本来能解的</h3><ul class="small"><li>RoCE：2.3 ms/跳，含跨网段 —— 但 MCCL IB 多进程崩</li><li>33.6 的 400GbE（172.31.x）与其余三台（172.21.x）无三层路由 —— 只能 bond0</li><li>激活压缩（fp8 流水线张量）—— 数值变更需拍板</li></ul><div class="warn small" style="margin-top:.6em"><b>先算"边界代价 × 段数"再决定用几台。</b>用户随后只保留两台机。</div></div>
+  </div>
+</section>
+
+<!-- 23 -->
+<section class="slide">
+  <div class="tag">第 17 课 · 追 22%</div>
+  <h2>被纠正的"上限"，和试死的路</h2>
+  <div class="two-col">
+    <div class="card">
+      <h3>一次外部批评（Claude）</h3>
+      <p class="small">我们写下"双机上限 20.4%，框架层已无杠杆"。批评指出：18/30 没证明最优（首段 1/3 时间在等）；ACE 没被正确否决；A2A 字节量结论前后矛盾；kernel 时间账相加超过总长。</p>
+      <p class="small"><b>每一条都重新量了一遍</b> → 大部分结论站住了，<span class="a">但漏了一个明显的系统级杠杆，值 0.8 个点</span>（第 24 页）。</p>
+      <div class="warn small"><b>只能说"当前实测最好"，不能说"上限"</b>——除非对每条路径都有实测否决。</div>
+    </div>
+    <div class="card">
+      <h3>试死清单（都有同主机 A/B）</h3>
+      <table class="small"><tr><td>21/27 窗口化配平</td><td class="r">47.0 s，慢 7%：重算 22 ms/层</td></tr><tr><td>19/29 不重算 / 首段留 core-attn 重算</td><td class="r">OOM；core-attn 重算不省显存</td></tr><tr><td>优化器 CPU 卸载</td><td class="r">走 pinned 内存，卡死</td></tr><tr><td>A2A 分发器</td><td class="r">崩 / 停滞；字节是 AG 的 2 倍</td></tr><tr><td>全段分桶 + 预取</td><td class="r">中性偏负（shader 不能重叠）</td></tr><tr><td>ACE 接入双机</td><td class="r">7 次启动修 6 个 bug，第 7 次停滞，停</td></tr><tr><td>torch.compile 末段 / 音频塔 / CUDA Graph</td><td class="r">Dynamo 断言 / 无收益 / 崩</td></tr><tr><td>m=128 / 400GbE / 绑核</td><td class="r">慢 2% / 持平 / 无效</td></tr></table>
+    </div>
+  </div>
+</section>
+
+<!-- 24 -->
+<section class="slide">
+  <div class="tag">第 17 课续 · 一个真正的发现</div>
+  <h2>Megatron 在非首段流水线上关闭了参数分桶</h2>
+  <pre># megatron/core/distributed/distributed_data_parallel.py:105
+if disable_bucketing or pp_rank > 0:
+    self.bucket_size = None      # 注释："这些 stage 的数据并行通信不在关键路径上"</pre>
+  <div class="grid g2" style="margin-top:.8em">
+    <div class="card"><p class="small">我们末段 30 层、是瓶颈段，假设不成立：<span class="r">之前所有 PP 试验里每段专家参数都是一整块（7.3 / 9 GB）暴露地 AG + RS，各 ~0.75 / 0.9 s/步</span>——trace 里 "mccl other 4 次 × 226 ms" 的来源。它也是 ACE 在双机里要开 18 GB 窗口而失败的真因。</p><p class="small">修法：DDP __init__ 期间给 pp_group 套一个 rank() 返回 0 的代理。</p></div>
+    <div class="card"><p class="small">实测 r46：<span class="r">44.0 vs 43.2 s，中性偏负</span>——shader 通信整块还是分桶都不能与计算重叠。<b>发现是真的，收益是零。这样的结果也要写下来。</b></p>
+      <h3>ACE 在双机里修的 6 个 bug</h3><p class="tiny">① 通信器按组对象 id 缓存 → 28 组 36 GB OOM → 按 rank 集合 ② uid 广播依赖同一组对象 → TCPStore ③ bucket_size 是字节不是元素 ④ TCP 建连竞态 ⑤ 重试里放了非集合 barrier ⑥ 撞上这条不分桶</p></div>
+  </div>
+</section>
+
+<!-- 25 -->
+<section class="slide">
+  <div class="tag">第 18 课 · 意外收获</div>
+  <h2>Docker 的 seccomp 让 CPU 慢了 3–4%</h2>
+  <div class="two-col">
+    <div class="card">
+      <h3>机制（宿主机上核实）</h3>
+      <pre>内核 5.15 · runc 1.1.12 · docker 24.0.9
+宿主机            Speculation_Store_Bypass: thread vulnerable
+默认 seccomp 容器  thread force mitigated    ← 被强制打开
+unconfined 容器    thread vulnerable</pre>
+      <p class="small">装了 seccomp 过滤器但 runc 没设 SPEC_ALLOW，内核 &lt; 5.16 不自动放开。SSB 缓解拖慢访存密集的 CPU 代码：Python 调度、kernel 发射、memcpy。<span class="a">70 多个试验都带着它跑。</span></p>
+    </div>
+    <div class="card">
+      <h3>数字（同主机 A/B）</h3>
+      <table class="small"><tr><th>试验</th><th class="n">步时</th><th class="n">MFU</th></tr><tr><td>r32/r33 m=32 默认</td><td class="n">43.23 / 43.70</td><td class="n">19.9%</td></tr><tr class="k"><td>r49 + unconfined</td><td class="n">42.06</td><td class="n">20.7%</td></tr><tr><td>r26/r27 m=64 默认</td><td class="n">85.6 / 86.0</td><td class="n">20.4%</td></tr><tr class="k"><td>r61 + unconfined</td><td class="n">82.11</td><td class="n">21.2%</td></tr></table>
+      <p class="small"><b>系统级效应，不是模型专属</b>：对 CPU 侧有份量的任何训练适用。其它集群先在容器里 <code>grep -E "Seccomp|Speculation_Store_Bypass" /proc/self/status</code>，看到 thread force mitigated 才有收益；内核 ≥ 5.16 / runc ≥ 1.2 默认不开。</p>
+      <p class="small m">博客里纯 CPU 负载快 37%，我们 3–4%：关键路径主要在 GPU。</p>
+    </div>
+  </div>
+</section>
+
+<!-- 26 -->
+<section class="slide">
+  <div class="tag">第 19 课 · 正确性纪律</div>
+  <h2>"没炸"不等于"对"</h2>
+  <div class="grid g3">
+    <div class="card"><h3 class="r">NaN 事件</h3><p class="small">异步 TCP（v3）在 m=8 trace 运行里撞出 NaN 梯度（rank 6/14，一对 TCP 对端）。两处竞态：发送线程拷贝时源张量被复用；接收侧 D2D 刚入队就释放环槽。<br><b>修：</b>发送前 GPU clone、事件守槽、默认改回同步；修复版 10 步无 NaN。<br>之前 12 次没炸只是时序没撞上。</p></div>
+    <div class="card"><h3 class="a">数值门 vs 数值变更</h3><p class="small">数值门（loss rtol 0.2%、grad rtol 0.5%）<b>只记录不否决</b>——基线 A/A 自己都超门。但 loss 轨迹必须对齐：0.437 → 0.011 与 11/27 一致。<br><b>数值变更单列</b>：bf16 router/combine、bf16 Adam 动量——写进交付文档"已知边界"。</p></div>
+    <div class="card"><h3 class="b">稳定性</h3><p class="small">10 步级：97 个试验；间歇停滞约 40 次双机运行出现 2 次（r47、r62），重起即可。<br><b>长跑未测试</b>，如实写明，建议 watchdog。</p></div>
+  </div>
+</section>
+
+<!-- 27 -->
+<section class="slide section-slide">
+  <div class="num">05</div><h1>交付课</h1><p class="lead">把现场变成可复现的产物：镜像、文档、证据；没验证的写"未测试"。</p>
+</section>
+
+<!-- 28 -->
+<section class="slide">
+  <div class="tag">第 20 课 · 从脚本到镜像</div>
+  <h2>一个 docker run 就能跑</h2>
+  <div class="two-col">
+    <div class="card">
+      <h3>设计</h3>
+      <pre>镜像 /opt/qwen-omni-mfu/{launch.sh, run_node.sh, source/, base/, deps/, docs/}
+宿主机 run_node.sh：
+  docker run --runtime=mthreads --network=host --shm-size=16g --ulimit memlock=-1
+    --security-opt seccomp=unconfined --entrypoint bash
+    -e &lt;knobs&gt; -v WORK:/repro IMAGE /opt/qwen-omni-mfu/launch.sh
+launch.sh：校验挂载 → 填交付配置默认值 → exec 启动器（IN_CONTAINER=1）</pre>
+      <h3>五次失败的 imgtest</h3>
+      <table class="small"><tr><td>cp 多文件只改了第一个前缀</td><td class="r">cannot stat</td></tr><tr><td>入口文件 stage 时改名</td><td class="r">No such file</td></tr><tr><td>漏 --entrypoint bash</td><td class="r">跑成基底 pip</td></tr><tr><td>entrypoint 与参数重复</td><td class="r">cannot execute</td></tr><tr><td><b>打包漏 deps（qwen_omni_utils）</b></td><td class="r">No matching distribution</td></tr></table>
+      <p class="small g">imgtest6：10 步退出 0，43.6 s（m=32）。</p>
+    </div>
+    <div class="card">
+      <h3>京东规范镜像</h3>
+      <ul class="small"><li>基底换 <code>registry.mthreads.com/mcconline/training-suite:v2.2.2</code>（四季青 <code>harbor.mthreads.com:4433/his-test/training-suite:v2.2.2</code>）——先用 registry API 核对 manifest digest，确认与实验镜像一致</li><li>京东 2026-11-10 Dockerfile 配方照用，<span class="r">删掉 torch4keras 那行</span>（会 pip install torch）</li><li>构建机 10.121.120.6（有外网，从 GPU 机 sshpass 跳）；4 分钟</li><li>验证：pip 对比基底<span class="g">零删除零变更，+50 全是 jupyter 系</span>；规范项全过</li><li>命名按京东规范，已 tag 未推送（需京东账号）</li></ul>
+      <div class="warn small"><b>如实写"未测试"</b>：京东配方层改了 LD_LIBRARY_PATH、删了 0 字节 libmusa 占位，驱动库能否解析需在 GPU 节点实跑确认；当天没完成回灌验证，文档写明并给出推送前验证命令。</div>
+    </div>
+  </div>
+</section>
+
+<!-- 29 -->
+<section class="slide">
+  <div class="tag">第 21 课 · 文档与证据体系</div>
+  <h2>一个性能战役应该留下什么</h2>
+  <table class="small">
+    <tr><th>文档</th><th>作用</th><th>读者</th></tr>
+    <tr><td>优化实验记录.md</td><td>逐条：假设、改动、试验表、判定、根因、证据路径</td><td>三个月后的自己</td></tr>
+    <tr><td>优化清单.md</td><td>一页表：采纳 / 否决，各带收益</td><td>想快速了解的人</td></tr>
+    <tr><td>MUSA训练优化报告.md</td><td>分析、归因、剩余空间</td><td>评审、kernel 团队</td></tr>
+    <tr><td>MFU优化交付报告.md</td><td>结论、配置、用法、实现、边界、证据索引</td><td>交付对象</td></tr>
+    <tr><td>GUIDE / IMAGE / 临时训练镜像说明</td><td>怎么用</td><td>使用者、京东</td></tr>
+    <tr><td>每个试验目录</td><td>完整现场 + source.sha256 + trial.env</td><td>审计</td></tr>
+  </table>
+  <div class="grid g2" style="margin-top:.8em">
+    <div class="card"><h3>措辞纪律</h3><p class="small">只说"当前实测最好"，不说"上限"——除非对每条路径都有实测否决。三态标注：<span class="g">【实测】</span><span class="a">【推断】</span><span class="b">【开放】</span>。</p></div>
+    <div class="card"><h3>交付包</h3><p class="small">docs/（8 份 md）+ jd_image_build/（Dockerfile、验证脚本、启动脚本、全部补丁、基底脚本）+ evidence/（配对 JSON、探针日志、trace 脚本）。镜像本体不打包：留在构建机，登录后 push。</p></div>
+  </div>
+</section>
+
+<!-- 30 -->
+<section class="slide section-slide">
+  <div class="num">06</div><h1>展望</h1><p class="lead">剩余 0.8 个点在哪，带走什么。</p>
+</section>
+
+<!-- 31 -->
+<section class="slide">
+  <div class="tag">第 22 课 · 剩余空间</div>
+  <h2>每层 44 ms 的 kernel 清单（带预算）</h2>
+  <div class="two-col">
+    <table>
+      <tr><th>项</th><th class="n">实测</th><th>问题</th><th class="n">预算</th></tr>
+      <tr><td>token AG/RS</td><td class="n">~12 ms</td><td>bf16 RS 47 GB/s（fp32 147）</td><td class="n k">−6 ms</td></tr>
+      <tr><td>专家 GEMM 逐专家发射</td><td class="n">8.5</td><td>191 次/层，效率 ~50%</td><td class="n">−3</td></tr>
+      <tr><td>FlashAttention</td><td class="n">7.5</td><td>bwd 48% 峰值</td><td class="n">−2.5</td></tr>
+      <tr><td>发射地板</td><td class="n">~10</td><td>每层 D2H 同步 + 280 次发射</td><td class="n">−5</td></tr>
+      <tr><td>小 kernel</td><td class="n">~9</td><td>µs 级 norm/permute/copy</td><td class="n">−2</td></tr>
+    </table>
+    <div class="card">
+      <div class="formula" style="font-size:1.05em">44 ms → ~28 ms · 做到一半即过 22%</div>
+      <p class="small" style="margin-top:.7em">首段另有音频塔 ~3000–4000 个 µs 级 kernel（HF 实现、参数显式训练、反向不可省）。</p>
+      <p class="small"><span class="b">【开放】</span>两段 GPU 忙只有 ~70%；首段 ~0.3 s/micro-batch 的内部空转未完全归因。</p>
+      <p class="small"><span class="a">【推断】</span>首段 18 层是 80 GB 硬顶：加层的所有途径（窗口化重算、core-attn 重算、CPU 卸载）都实测失败。</p>
+    </div>
+  </div>
+</section>
+
+<!-- 32 -->
+<section class="slide">
+  <div class="tag">第 23 课 · 带走的 12 条</div>
+  <h2>如果只记住一页</h2>
+  <div class="grid g2" style="font-size:.92em">
+    <ol><li><b>先复现再优化</b>，同时建立配对工具、留档规范、隔离启动器</li><li><b>口径先行</b>：峰值、稳态、batch、卡数写死在工具里</li><li><b>先量后改</b>：trace 归因到 CPU 算子，先看分布再看均值</li><li><b>假设要能被推翻</b>：每个假设配一个几分钟的探针</li><li><b>否决也要写根因</b>，否则有人会再试一遍</li><li><b>通信能不能重叠要按引擎问</b>：shader vs 拷贝引擎</li></ol>
+    <ol start="7"><li><b>显存账要和日志严丝合缝</b>（估小 4 倍的教训）</li><li><b>换机器先核对内核/驱动/docker/runc/镜像 id</b>——两个系统级发现都来自这里</li><li><b>"没炸"不等于"对"</b>：性能补丁也要过正确性门</li><li><b>"上限"要慎说</b>；外部批评有时值 0.8 个点</li><li><b>机器多不等于快</b>：先算边界代价 × 段数</li><li><b>交付是把现场变成可复现的产物</b>；没验证的写"未测试"</li></ol>
+  </div>
+</section>
+
+<!-- 33 -->
+<section class="slide title-slide">
+  <div class="tag">资源</div>
+  <h1 style="font-size:2em">接着学</h1>
+  <div class="grid g2" style="margin-top:.5em">
+    <div class="card"><h3>文档包</h3><p class="small"><code>Qwen3-Omni-30B-A3B_docs_20261203.zip</code><br>docs/：本教案、交付报告、优化清单、逐条实验记录、分析报告、GUIDE、IMAGE、临时训练镜像说明<br>jd_image_build/：Dockerfile、验证脚本、启动脚本、全部补丁<br>evidence/：配对 JSON、探针日志、trace 脚本</p></div>
+    <div class="card"><h3>从哪开始练</h3><ol class="small"><li>用附录 B 的命令在 2 台机上跑一次 m=32，算出 MFU</li><li>取一次 trace，用 trace_idle_gaps.py 回答"GPU 在等谁"</li><li>写一个探针复现"pinned 内存读速"</li><li>在容器里核对 Seccomp / SSB 状态</li><li>读教案第 6、8、13 课，各写一张"假设卡片"</li></ol></div>
+  </div>
+  <p class="lead" style="margin-top:1.2em">数字出处在 <code>优化实验记录.md</code> 与 <code>实验记录/</code>（97 个试验全现场）。当前最好：双机 21.2%（m=64）、单机 15.7%。</p>
+</section>
+
+</div>
+<div id="bar"></div><div id="num"></div><div id="hint">← → 翻页 · Home/End 首末 · 点击右/左半屏</div>
+<script>
+(function(){
+  var slides=[].slice.call(document.querySelectorAll('.slide')),i=0;
+  function show(n){i=Math.max(0,Math.min(slides.length-1,n));slides.forEach(function(s,k){s.classList.toggle('active',k===i)});document.getElementById('bar').style.width=((i+1)/slides.length*100)+'%';document.getElementById('num').textContent=(i+1)+' / '+slides.length;location.hash=(i+1);}
+  document.addEventListener('keydown',function(e){var k=e.key;if(k==='ArrowRight'||k===' '||k==='PageDown'||k==='Enter'){show(i+1);e.preventDefault()}else if(k==='ArrowLeft'||k==='PageUp'||k==='Backspace'){show(i-1);e.preventDefault()}else if(k==='Home'){show(0)}else if(k==='End'){show(slides.length-1)}});
+  document.addEventListener('click',function(e){if(e.clientX>window.innerWidth/2)show(i+1);else show(i-1)});
+  var h=parseInt(location.hash.replace('#',''),10);show(isNaN(h)?0:h-1);
+  // ?check=1 : self-check for content overflowing the slide box (used by the author, invisible otherwise)
+  if(/[?&]check=1/.test(location.search)){var rep=[];slides.forEach(function(s,k){var was=s.classList.contains('active');s.classList.add('active');var over=s.scrollHeight-s.clientHeight;var wide=s.scrollWidth-s.clientWidth;if(over>2||wide>2)rep.push((k+1)+':h+'+over+',w+'+wide);if(!was)s.classList.remove('active')});var d=document.createElement('div');d.id='overflow-report';d.textContent='slides='+slides.length+' overflow=['+rep.join(' ')+']';document.body.appendChild(d)}
+})();
+</script>
+</body>
+</html>

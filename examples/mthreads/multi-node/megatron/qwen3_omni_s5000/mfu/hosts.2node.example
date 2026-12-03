@@ -1,0 +1,15 @@
+# 复制成 hosts.env 后按实际环境填写，然后 source hosts.env
+# 两台机的同一共享盘根目录（容器里挂到 /repro）
+export QWEN_ROOT=/workspace/qwen3omni
+export QWEN_MODEL_DIR=$QWEN_ROOT/models/Qwen3-Omni-30B-A3B-Instruct
+export QWEN_DATA_DIR=$QWEN_ROOT/fixtures/qwen
+# 镜像（推送后各节点先 docker pull；自建镜像写自己的 tag）
+export IMAGE=registry.mthreads.com/mcconline/training-suite:v2.2.2
+# rendezvous：NODE_RANK=0 的那台
+export MASTER_ADDR=192.0.2.10
+export MASTER_PORT=29870
+# 网卡（默认 bond0；跨节点走 400G 时填那个口）
+export TCP_IFNAME=bond0
+export MCCL_IFNAME=bond0
+# 方式 B（宿主机直跑，不用镜像）：指向本目录的 source/ base/ deps\n# export QWEN_SRC=/source\n# export QWEN_BASE=/base\n# export QWEN_DEPS=/deps\n\n# 宿主机直跑（方式 B）用的基底镜像 id 校验，可不设
+# export QWEN_IMAGE_ID=

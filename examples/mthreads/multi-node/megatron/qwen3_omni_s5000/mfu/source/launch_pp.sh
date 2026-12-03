@@ -1,0 +1,179 @@
+#!/usr/bin/env bash
+# Stage and launch one N-node pipeline-parallel Qwen SFT trial on this host (run on EVERY node).
+#   TRIAL=... VARIANT=... NNODE=4 NODE_RANK=r MASTER_ADDR=<node0 ip> MB_PER_RANK=m RECOMP=... \
+#   LAYOUT=... ROUTER_DTYPE=... EP=... PORT=... bash launch_pp.sh
+# Node 0 stages the trial directory on the shared NFS; the other nodes wait for source.sha256.
+#
+# Layout: one pipeline stage per node (PP=NNODE), EP carved from the 8 DP ranks of a stage
+# (EP=8 -> expert-DP 1, EP=4 -> expert-DP 2), allgather dispatcher, fused permute reuse,
+# bf16 Adam moments, pipeline Send/Recv over plain TCP (qwen_tcp_p2p), 8192-token fixture.
+#
+# Variants:
+#   RECOMP=none       no activation recompute (except swift's default core_attn selective)
+#   RECOMP=selective  --recompute_granularity selective (core_attn only)
+#   RECOMP=moe        selective + --recompute_modules core_attn moe (MoE block recomputed
+#                     in backward for every micro-batch unless MOE_WINDOW limits it)
+#   RECOMP=full       --recompute_granularity full (base script)
+#   MOE_WINDOW=N      with RECOMP=moe: recompute MoE only for micro-batches k % (pp - rank) < N
+#                     (Pipedream window rule); stages with one in-flight micro-batch never recompute
+#   LAYOUT=even | uneven (PP4: 10/13/13/12) | uneven2 (PP2: 22/26)
+#   ROUTER_DTYPE=bf16 -> --moe_router_dtype none (combine in bf16; numerics change)
+#   SKIP_RANK1=1      skip the 1-rank expert optimizer group All-Gather/ReduceScatter self-copies
+#   GLOO_P2P=1        install the inter-node transport patches (TCP p2p + chain collectives)
+#   SFT_RDMA=0/1      RoCE env for MCCL (1 crashes at 8 ranks/node on this MCCL; kept for probes)
+#   QWEN_GLOO_DEBUG=1 log every staged p2p / small collective
+#   PROFILE=1, STEPS, PORT as before.
+set -euo pipefail
+root="${QWEN_ROOT:-/mnt/his_test/shanzhiyu/qwen_omni_repro_20261201}"
+image="${QWEN_IMAGE:-registry.mthreads.com/mcconline/training-suite:v2.2.2}"   # 四季青: harbor.mthreads.com:4433/his-test/training-suite:v2.2.2
+# IN_CONTAINER=1 (the packaged image, see /opt/qwen-omni-mfu/launch.sh and run_node.sh): the patches are
+# read from QWEN_SRC, the stage base from QWEN_BASE, and the staged container entry is exec'ed directly
+# instead of `docker run` (no docker inside the container).
+src="${QWEN_SRC:-$root/source}"
+previous="${QWEN_BASE:-trials/base}"
+: "${TRIAL:?}" "${VARIANT:?}" "${NODE_RANK:?}" "${MASTER_ADDR:?}" "${MB_PER_RANK:?}" "${RECOMP:?}"
+NNODE="${NNODE:-2}"; PORT="${PORT:-29670}"; STEPS="${STEPS:-10}"; PROFILE="${PROFILE:-0}"
+SKIP_RANK1="${SKIP_RANK1:-1}"; SFT_RDMA="${SFT_RDMA:-0}"; GLOO_P2P="${GLOO_P2P:-1}"
+ROUTER_DTYPE="${ROUTER_DTYPE:-fp32}"; LAYOUT="${LAYOUT:-even}"; EP="${EP:-$NNODE}"; MOE_WINDOW="${MOE_WINDOW:-0}"
+QWEN_GLOO_DEBUG="${QWEN_GLOO_DEBUG:-0}"; QWEN_MEMPROFILE="${QWEN_MEMPROFILE:-0}"; TCP_IFNAME="${TCP_IFNAME:-}"; ACE="${ACE:-0}"
+[[ "$TRIAL" =~ ^[a-zA-Z0-9_-]+$ && "$NODE_RANK" =~ ^[0-9]+$ && "$NODE_RANK" -lt "$NNODE" ]]
+
+if [[ "$NODE_RANK" == 0 ]]; then
+    cd "$root"
+    if [[ "${IN_CONTAINER:-0}" != 1 ]]; then
+        if [[ -n "${QWEN_IMAGE_ID:-}" ]]; then test "$(docker image inspect --format '{{.Id}}' "$image")" = "$QWEN_IMAGE_ID"; fi   # optional pin
+    fi
+    dir=trials/$TRIAL
+    test ! -e "$dir"
+    mkdir "$dir" "$dir/project"
+    cp -a "$previous/scripts" "$dir/project/"
+    cp "$src"/start_sft_node.sh "$dir/"
+    # The launcher's docker run passes a fixed -e allowlist: add the knobs this campaign needs,
+    # allow node ranks 0..3 (stock accepts 0/1) and raise the container cap.
+    sed -i 's/^    -e EXP_AVG_SQ_DTYPE="${EXP_AVG_SQ_DTYPE:-fp32}" \\$/    -e EXP_AVG_SQ_DTYPE="${EXP_AVG_SQ_DTYPE:-fp32}" \\\n    -e PP="${PP:-1}" -e MB_PER_RANK="${MB_PER_RANK:-1}" -e NNODES="${NNODES:-2}" \\\n    -e MCCL_DEBUG="${MCCL_DEBUG:-}" -e MCCL_DEBUG_SUBSYS="${MCCL_DEBUG_SUBSYS:-INIT,NET}" \\\n    -e QWEN_GLOO_DEBUG="${QWEN_GLOO_DEBUG:-0}" -e QWEN_SKIP_RANK1_SYNC="${QWEN_SKIP_RANK1_SYNC:-0}" \\\n    -e S5000_EP="${S5000_EP:-8}" -e QWEN_MEMPROFILE="${QWEN_MEMPROFILE:-0}" \\\n    -e QWEN_MOE_RECOMPUTE_WINDOW="${QWEN_MOE_RECOMPUTE_WINDOW:-0}" -e QWEN_MICROBATCHES_PER_STEP="${MB_PER_RANK:-0}" \\\n    -e QWEN_TCP_IFNAME="${QWEN_TCP_IFNAME:-}" -e QWEN_NO_COREATTN_RECOMP="${QWEN_NO_COREATTN_RECOMP:-0}" -e QWEN_NO_COREATTN_STAGE="${QWEN_NO_COREATTN_STAGE:-}" -e QWEN_CPU_PIN="${QWEN_CPU_PIN:-0}" -e QWEN_BUCKET_ALL_STAGES="${QWEN_BUCKET_ALL_STAGES:-0}" -e QWEN_TCP_ASYNC="${QWEN_TCP_ASYNC:-0}" -e QWEN_TORCH_COMPILE="${QWEN_TORCH_COMPILE:-0}" -e QWEN_COMPILE_STAGE="${QWEN_COMPILE_STAGE:-1}" -e QWEN_COMPILE_MODE="${QWEN_COMPILE_MODE:-default}" -e QWEN_COMPILE_REPORT="${QWEN_COMPILE_REPORT:-64}" -e QWEN_COMPILE_AUDIO="${QWEN_COMPILE_AUDIO:-0}" \\/' "$dir/start_sft_node.sh"
+    sed -i 's/"\$node_rank" =~ ^\[01\]\$ /"$node_rank" =~ ^[0-3]\$ /' "$dir/start_sft_node.sh"
+    sed -i 's/    timeout --signal=INT --kill-after=30s 920s docker run/    timeout --signal=INT --kill-after=30s 2400s docker run/' "$dir/start_sft_node.sh"
+train="$dir/project/scripts/run_train_megatron.sh"
+    # VIT_CKPT=0: no gradient checkpointing in the audio tower. The tower's ~4000 tiny
+    # kernels per micro-batch (launch-bound, ~0.3 s of GPU idle on stage 0) double with
+    # checkpointing (forward + recompute in backward); the uncheckpointed activations cost
+    # a few GiB on the memory-capped first stage.
+    if [[ "${VIT_CKPT:-1}" == 0 ]]; then
+        sed -i 's/^  --vit_gradient_checkpointing true \\$/  --vit_gradient_checkpointing false \\/' "$train"
+        grep -q "vit_gradient_checkpointing false" "$train" || { echo "VIT_CKPT sed did not apply" >&2; exit 2; }
+    fi
+    # SECComp=unconfined: drop Docker's default seccomp BPF filter, which runs on every
+    # system call of every thread (each rank has ~300 threads and issues >20k ioctl
+    # kernel launches per step). The daemon has seccomp on and the containers were
+    # running with the default profile (SecurityOpt=[]), per the user's 12/02 lead.
+    if [[ "${SECCOMP:-default}" == unconfined ]]; then
+        sed -i 's/^timeout --signal=INT --kill-after=30s 2400s docker run --rm \\$/timeout --signal=INT --kill-after=30s 2400s docker run --rm --security-opt seccomp=unconfined \\/' "$dir/start_sft_node.sh"
+        grep -q "seccomp=unconfined" "$dir/start_sft_node.sh" || { echo "SECCOMP sed did not apply" >&2; exit 2; }
+    fi
+    cp "$src"/container_sft_pp.sh "$dir/container_sft.sh"   # start_sft_node.sh execs container_sft.sh by name
+    cp "$src"/qwen_opt_permute_reuse.py "$dir/project/scripts/qwen_permute_reuse.py"
+    cp "$src"/qwen_gloo_p2p.py "$src"/qwen_tcp_p2p.py "$src"/qwen_windowed_moe.py "$src"/qwen_no_core_attn_recompute.py "$src"/qwen_cpu_pin.py "$src"/qwen_compile.py "$dir/project/scripts/"
+    if [[ "$SKIP_RANK1" == 1 ]]; then cp "$src"/qwen_skip_rank1.py "$dir/project/scripts/qwen_skip_rank1.py"; fi
+    if [[ "$QWEN_MEMPROFILE" == 1 ]]; then cp "$src"/qwen_memprofile.py "$dir/project/scripts/"; fi
+    sed -i '/patch_megatron_logits.install()/a\    from qwen_permute_reuse import install\n    install(fused=True)' "$dir/project/scripts/sft_main.py"
+    sed -i 's/^    install(fused=True)$/    install(fused=True)\n    from qwen_gloo_p2p import install as install_gloo_p2p\n    from qwen_tcp_p2p import install as install_tcp_p2p\n    from qwen_windowed_moe import install as install_windowed_moe\n    from qwen_compile import install as install_compile\n    install_compile()\n    from qwen_no_core_attn_recompute import install as install_no_core_attn_recompute\n    from qwen_cpu_pin import install as install_cpu_pin\n    install_cpu_pin()\n    install_tcp_p2p()\n    install_gloo_p2p()\n    install_windowed_moe()\n    install_no_core_attn_recompute()\n    try:\n        from qwen_skip_rank1 import install as install_skip_rank1\n    except ImportError:\n        install_skip_rank1 = None\n    if install_skip_rank1 is not None:\n        install_skip_rank1()\n    if __import__("os").environ.get("QWEN_MEMPROFILE") == "1":\n        from qwen_memprofile import install as install_memprofile\n        install_memprofile()/' "$dir/project/scripts/sft_main.py"
+    train="$dir/project/scripts/run_train_megatron.sh"
+    # OFFLOAD=1: optimizer states on CPU (Megatron --optimizer_cpu_offload, optional
+    # --optimizer_offload-fraction OFFLOAD_FRACTION). Frees ~0.6 GB per expert layer per
+    # rank on the GPU (fp32 master + moments) so stage 0 can hold more layers without
+    # recompute; costs a CPU optimizer step at the end of each step.
+    if [[ "${OFFLOAD:-0}" == 1 ]]; then
+        sed -i 's/^  --overlap_grad_reduce false \\$/  --overlap_grad_reduce false \\\n  --optimizer_cpu_offload true \\\n  --optimizer_offload_fraction '"${OFFLOAD_FRACTION:-1.0}"' \\/' "$train"
+        grep -q "optimizer_cpu_offload" "$train" || { echo "OFFLOAD sed did not apply" >&2; exit 2; }
+    fi
+    sed -i 's/^  --pipeline_model_parallel_size 1 \\$/  --pipeline_model_parallel_size "$PP" \\/' "$train"
+    sed -i 's/^export S5000_PP=1$/export S5000_PP="${PP:-1}"/' "$train"
+    sed -i 's/^  EXP_AVG_DTYPE="${EXP_AVG_DTYPE:-fp32}"$/  EXP_AVG_DTYPE="${EXP_AVG_DTYPE:-bf16}"/; s/^  EXP_AVG_SQ_DTYPE="${EXP_AVG_SQ_DTYPE:-fp32}"$/  EXP_AVG_SQ_DTYPE="${EXP_AVG_SQ_DTYPE:-bf16}"/; s/^  export S5000_MOMENTUM="${EXP_AVG_DTYPE:-fp32}"$/  export S5000_MOMENTUM="${EXP_AVG_DTYPE:-bf16}"/' "$train"
+    case "$RECOMP" in
+        none)      sed -i '/^  --recompute_granularity full \\/d; /^  --recompute_method uniform \\/d; /^  --recompute_num_layers 1 \\/d' "$train" ;;
+        selective) sed -i 's/^  --recompute_granularity full \\$/  --recompute_granularity selective \\/; /^  --recompute_method uniform \\/d; /^  --recompute_num_layers 1 \\/d' "$train" ;;
+        moe)       sed -i 's/^  --recompute_granularity full \\$/  --recompute_granularity selective \\\n  --recompute_modules core_attn moe \\/; /^  --recompute_method uniform \\/d; /^  --recompute_num_layers 1 \\/d' "$train" ;;
+        full) ;;
+        *) echo "Unknown RECOMP $RECOMP" >&2; exit 2 ;;
+    esac
+    # Stage 0 carries the embeddings and the audio tower (and holds pp-rank in-flight micro-batches);
+    # middle totals must divide by the number of middle stages.
+    case "$LAYOUT" in
+        even) ;;
+        uneven)  sed -i 's/^  --pipeline_model_parallel_size "\$PP" \\$/  --pipeline_model_parallel_size "$PP" \\\n  --decoder_first_pipeline_num_layers 10 \\\n  --decoder_last_pipeline_num_layers 12 \\/' "$train" ;;   # PP4: 10/13/13/12
+        uneven2) sed -i 's/^  --pipeline_model_parallel_size "\$PP" \\$/  --pipeline_model_parallel_size "$PP" \\\n  --decoder_first_pipeline_num_layers 20 \\\n  --decoder_last_pipeline_num_layers 28 \\/' "$train" ;;   # PP2: 20/28 (stage 0 recomputes half its micro-batches; stage 1 holds 1 in flight and never recomputes)
+        uneven3) sed -i 's/^  --pipeline_model_parallel_size "\$PP" \\$/  --pipeline_model_parallel_size "$PP" \\\n  --decoder_first_pipeline_num_layers 18 \\\n  --decoder_last_pipeline_num_layers 30 \\/' "$train" ;;   # PP2: 18/30, both stages without MoE recompute (stage 0: 2 in flight x 1.74 GiB/layer fits)
+        uneven4) sed -i 's/^  --pipeline_model_parallel_size "\$PP" \\$/  --pipeline_model_parallel_size "$PP" \\\n  --decoder_first_pipeline_num_layers 21 \\\n  --decoder_last_pipeline_num_layers 27 \\/' "$train" ;;   # PP2: 21/27, stage 0 windowed MoE recompute (T0 ~ T1 when recompute costs ~12-18 ms/layer)
+        uneven5) sed -i 's/^  --pipeline_model_parallel_size "\$PP" \\$/  --pipeline_model_parallel_size "$PP" \\\n  --decoder_first_pipeline_num_layers 19 \\\n  --decoder_last_pipeline_num_layers 29 \\/' "$train" ;;   # PP2: 19/29, no recompute on either stage (stage 0 ~72 GiB; 20/28 OOMs at step-2 compile)
+        uneven6) sed -i 's/^  --pipeline_model_parallel_size "\$PP" \\$/  --pipeline_model_parallel_size "$PP" \\\n  --decoder_first_pipeline_num_layers 16 \\\n  --decoder_last_pipeline_num_layers 32 \\/' "$train" ;;   # PP2: 16/32, stage 0 without audio-tower checkpointing (VIT_CKPT=0) needs ~3 GiB more
+        *) echo "Unknown LAYOUT $LAYOUT" >&2; exit 2 ;;
+    esac
+    # moe_router_dtype none (= input dtype, bf16) makes the expert combine run in bf16 instead of
+    # fp32: halves the combine ReduceScatter bytes and removes a 512 MiB/layer fp32 cast, at the
+    # cost of bf16 routing weights and a bf16 cross-rank expert sum (numerics change).
+    if [[ "$ROUTER_DTYPE" == bf16 ]]; then
+        sed -i 's/^  --moe_aux_loss_coeff 0 \\$/  --moe_aux_loss_coeff 0 \\\n  --moe_router_dtype none \\/' "$train"
+    fi
+    # PARAM_GATHER=1 + BUCKET_ALL_STAGES=1: --overlap_param_gather true with per-layer buckets on EVERY
+    # pipeline stage (Megatron disables bucketing for pp_rank > 0, leaving each stage with one
+    # exposed whole-buffer All-Gather + ReduceScatter per step: 0.75 s on stage 0, 0.9 s on stage 1).
+    if [[ "${PARAM_GATHER:-0}" == 1 ]]; then
+        sed -i 's/--overlap_param_gather false/--overlap_param_gather true/' "$train"
+    fi
+    if [[ "${BUCKET_ALL_STAGES:-0}" == 1 ]]; then
+        cp "$src"/qwen_ddp_buckets.py "$dir/project/scripts/"
+        sed -i 's/^    install_windowed_moe()$/    install_windowed_moe()\n    from qwen_ddp_buckets import install as install_ddp_buckets\n    install_ddp_buckets()/' "$dir/project/scripts/sft_main.py"
+    fi
+    # ACE=1: route the expert-DP2 parameter All-Gather / gradient ReduceScatter through the
+    # copy engine (qwen_ace_sync, as in the single-node aceparamgrad2 candidate: +5% there).
+    if [[ "${ACE:-0}" == 1 ]]; then
+        cp "$src"/qwen_ddp_buckets.py "$src"/qwen_ace_sync.py "$dir/project/scripts/"
+        sed -i 's/^    install_windowed_moe()$/    install_windowed_moe()\n    from qwen_ddp_buckets import install as install_ddp_buckets\n    from qwen_ace_sync import install as install_ace_sync\n    install_ddp_buckets()\n    install_ace_sync()/' "$dir/project/scripts/sft_main.py"
+        sed -i 's/--overlap_param_gather false/--overlap_param_gather true/; s/--overlap_grad_reduce false/--overlap_grad_reduce true/' "$train"
+        sed -i 's/^export PYTHONUNBUFFERED=1$/export PYTHONUNBUFFERED=1\nexport QWEN_DDP_BUCKET_SIZE=160000000\nexport QWEN_ACE_GRAD=1\nexport QWEN_GRAD_COPY=0/' "$train"
+    fi
+    # PERMUTE_FUSION=0 turns off TE's fused MoE permute (crashes on this TE/MUSA build with the alltoall dispatcher).
+    if [[ "${PERMUTE_FUSION:-1}" == 0 ]]; then
+        sed -i 's/--moe_permute_fusion true/--moe_permute_fusion false/' "$train"
+    fi
+    # TCP_IFNAME: interface for the pipeline TCP mesh (default: whatever reaches MASTER_ADDR, i.e. bond0);
+    # the 400 GbE ports (172.21.4.x, ens13np0) do 4 GB/s vs 2.6 on bond0 but are only same-subnet among 32.16/.17/.20.
+    find "$dir/project" -type f -print0 | sort -z | xargs -0 sha256sum > "$dir/source.sha256"
+    printf 'model=qwen\nvariant=%s\nhost=%s\nimage=%s\nsteps=%s\nprofile=%s\nport=%s\nnnodes=%s\npp=%s\nep=%s\nmb_per_rank=%s\nglobal_batch=%s\nrecomp=%s\nmoe_window=%s\nlayout=%s\nrouter_dtype=%s\nskip_rank1=%s\ngloo_p2p=%s\nrdma=%s\nace=%s\ntcp_ifname=%s\ndispatcher=%s\nstaged_at=%s\n' \
+        "$VARIANT" "$(hostname -s)" "$image" "$STEPS" "$PROFILE" "$PORT" "$NNODE" "$NNODE" "$EP" "$MB_PER_RANK" "$(( MB_PER_RANK * 8 ))" \
+        "$RECOMP" "$MOE_WINDOW" "$LAYOUT" "$ROUTER_DTYPE" "$SKIP_RANK1" "$GLOO_P2P" "$SFT_RDMA" "${ACE:-0}" "$TCP_IFNAME" "${DISPATCHER:-allgather}" "$(date -Is)" > "$dir/trial.env"
+    printf '%s\n' "$MASTER_ADDR" > "$dir/master.addr"
+else
+    # Wait for node 0 to finish staging (source.sha256 is written last).
+    for _ in $(seq 1 180); do
+        [[ -f "$root/trials/$TRIAL/source.sha256" && -f "$root/trials/$TRIAL/master.addr" ]] && break
+        sleep 1
+    done
+    test -f "$root/trials/$TRIAL/source.sha256"
+    MASTER_ADDR="$(cat "$root/trials/$TRIAL/master.addr")"
+    cd "$root"
+fi
+if command -v mthreads-gmi >/dev/null 2>&1; then
+mthreads-gmi > "trials/$TRIAL/before_launch.node$NODE_RANK.gmi"
+if awk '/Processes:/{p=1} p&&$1~/^[0-7]$/&&$2~/^[0-9]+$/{print; b=1} END{exit !b}' "trials/$TRIAL/before_launch.node$NODE_RANK.gmi"; then
+    printf 'GPU processes are present on %s. Staged only.\n' "$(hostname -s)" >&2
+    exit 4
+fi
+fi
+env_args=( SFT_QWEN_DISPATCHER="${DISPATCHER:-allgather}" EXP_AVG_DTYPE=bf16 EXP_AVG_SQ_DTYPE=bf16 TRIAL_STEPS="$STEPS" S5000_PROFILE="$PROFILE" \
+    NNODES="$NNODE" PP="$NNODE" MB_PER_RANK="$MB_PER_RANK" S5000_EP="$EP" SFT_RDMA="$SFT_RDMA" \
+    QWEN_SKIP_RANK1_SYNC="$SKIP_RANK1" QWEN_GLOO_DEBUG="$QWEN_GLOO_DEBUG" QWEN_MEMPROFILE="$QWEN_MEMPROFILE" \
+    QWEN_MOE_RECOMPUTE_WINDOW="$MOE_WINDOW" QWEN_MICROBATCHES_PER_STEP="$MB_PER_RANK" TRIAL="$TRIAL" QWEN_TCP_IFNAME="$TCP_IFNAME" QWEN_NO_COREATTN_RECOMP="${NO_COREATTN_RECOMP:-0}" QWEN_NO_COREATTN_STAGE="${NO_COREATTN_STAGE:-}" QWEN_CPU_PIN="${CPU_PIN:-0}" QWEN_BUCKET_ALL_STAGES="${BUCKET_ALL_STAGES:-0}" QWEN_TCP_ASYNC="${TCP_ASYNC:-0}" QWEN_TORCH_COMPILE="${TORCH_COMPILE:-0}" QWEN_COMPILE_STAGE="${COMPILE_STAGE:-1}" QWEN_COMPILE_MODE="${COMPILE_MODE:-default}" QWEN_COMPILE_REPORT="${COMPILE_REPORT:-64}" QWEN_COMPILE_AUDIO="${COMPILE_AUDIO:-0}" )
+if [[ "${IN_CONTAINER:-0}" == 1 ]]; then
+    # Inside the packaged image: the docker -e allowlist of start_sft_node.sh is replaced by the
+    # env run_node.sh passed; the container cap (2400 s) becomes the caller's responsibility.
+    exec env "${env_args[@]}" NPROC_PER_NODE=8 NODE_RANK="$NODE_RANK" MASTER_ADDR="$MASTER_ADDR" MASTER_PORT="$PORT" \
+        MCCL_SOCKET_IFNAME="${MCCL_SOCKET_IFNAME:-bond0}" NCCL_SOCKET_IFNAME="${NCCL_SOCKET_IFNAME:-bond0}" \
+        bash "trials/$TRIAL/container_sft.sh" qwen "$TRIAL"
+fi
+setsid nohup env "${env_args[@]}" \
+    bash "trials/$TRIAL/start_sft_node.sh" qwen "$TRIAL" "$NODE_RANK" 0,1,2,3,4,5,6,7 "$image" "$MASTER_ADDR" "$PORT" \
+    > "trials/$TRIAL/node$NODE_RANK.log" 2>&1 < /dev/null &
+printf '%s\n' "$!" > "trials/$TRIAL/node$NODE_RANK.pid"
+sleep 3
+printf 'started %s node %s on %s PID %s master %s:%s\n' "$TRIAL" "$NODE_RANK" "$(hostname -s)" "$!" "$MASTER_ADDR" "$PORT"
