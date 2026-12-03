@@ -7,9 +7,11 @@ import time
 # 64 calls (one call per MoE layer per micro-batch), so a step of 64 micro-batches x 30
 # layers on stage 1 gives one line per step and the total exposed sync time per step.
 _SYNC = {"t": 0.0, "n": 0, "max": 0.0}
+_TOT = {"t": 0.0, "n": 0}
 
 
 def dispatch_with_probs(self, hidden_states, probs, permute, fused=False):
+    _t_entry = time.perf_counter()
     self.hidden_shape_before_permute = hidden_states.shape
     experts = slice(self.local_expert_indices[0], self.local_expert_indices[-1] + 1)
     self.local_map = self.routing_map[:, experts].contiguous()
@@ -21,9 +23,6 @@ def dispatch_with_probs(self, hidden_states, probs, permute, fused=False):
     _SYNC["t"] += _dt
     _SYNC["n"] += 1
     _SYNC["max"] = max(_SYNC["max"], _dt)
-    if _SYNC["n"] % 64 == 0 and os.environ.get("LOCAL_RANK", "0") == "0":
-        print(f"QWEN_SYNC_STATS calls={_SYNC['n']} total={_SYNC['t']:.2f}s "
-              f"avg={_SYNC['t'] / _SYNC['n'] * 1000:.2f}ms max={_SYNC['max'] * 1000:.1f}ms", flush=True)
     self.s5000_fused_mapping = fused and count > 0
     hidden, local_probs, mapping, _, _ = permute(
         hidden_states, self.local_map, probs=local_probs,
@@ -32,6 +31,13 @@ def dispatch_with_probs(self, hidden_states, probs, permute, fused=False):
     self.local_probs = local_probs
     self.reversed_local_input_permutation_mapping = mapping
     self.routing_map = None
+    _tot = time.perf_counter() - _t_entry
+    _TOT["t"] += _tot
+    _TOT["n"] += 1
+    if _SYNC["n"] % 64 == 0 and os.environ.get("LOCAL_RANK", "0") == "0":
+        print(f"QWEN_DISP_STATS calls={_SYNC['n']} dispatch_total_avg={_TOT['t'] / _TOT['n'] * 1000:.2f}ms "
+              f"sync_avg={_SYNC['t'] / _SYNC['n'] * 1000:.2f}ms sync_max={_SYNC['max'] * 1000:.1f}ms",
+              flush=True)
     return hidden, counts, local_probs
 
 
