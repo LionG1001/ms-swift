@@ -171,11 +171,25 @@ A2A 分发器（崩/停滞，且 top-8/EP4 下字节量是 AllGather 的 2 倍�
 
 已排除：数据侧并行度（worker 2→8 反而慢 4%，r85）、音视频解码（8 条样本特征提取 0.63 s，但 worker 能喂上）、传输带宽（bond0 与 400 GbE 无差别）。要拿 25%（需 69.5 s/步）就得消掉这部分等待与尾部停顿。
 
-### 9.2 kernel 层的预算（每层每 micro-batch 末段 44 ms）
+### 9.2 根因：每层一次主机同步把 CPU/GPU 流水深度压到 12 ms（12/04 实测）
+
+r91 给那次 `tokens_per_expert` 的 `.cpu()` 加了计时：**平均 12.2 ms/次**（5248 次累计 64.0 s，最大 883 ms）。首段每步 1152 次 → **14.1 s**；末段每步 1920 次 → 约 23 s（同机制推断）。步时与对照一致（83.3/81.8/85.9 s），说明这不是计时开销。
+
+机制：`.cpu()` 在主 stream 上，必须等此前入队的全部 GPU 工作完成；每层同步一次，CPU 只能领先 GPU 约 12 ms，而每层 GPU 工作约 44 ms，于是 **GPU 每层等 CPU 约 30 ms**。这与 trace 的 19–22% 空转、以及两次 1 s 级的无 CPU 活动停顿吻合。
+
+**收益上限**：去掉每次同步，首段 −14 s、末段 −23 s → 步时 83 → 62–69 s，**MFU 25–28%**。实现的唯一干净路径是让 TE 的 grouped GEMM 接受**设备端 `m_splits`**（当前是 host `List[int]`，`torch.split` 消费）；"固定容量 + 掩码"会引入 token 丢弃或多算，不建议。这条已作为对 MThreads 的主要修复需求记录。
+
+### 9.3 kernel 层的预算（每层每 micro-batch 末段 44 ms）
 
 token AG/RS ~12 ms（bf16 ReduceScatter kernel 47 GB/s，fp32 版 147 GB/s → 追平可 −6 ms）、专家 GEMM 逐专家发射 191 次 8.5 ms（grouped 单次发射 −3 ms）、FlashAttention 7.5 ms（bwd 48% 峰值 → −2.5 ms）、发射地板 ~10 ms（每层 `tokens_per_expert` 回传 CPU：TE 的 `m_splits` 是 `List[int]`，结构性要一次 D2H，需改 TE 才能去掉）。全部做到 44 → ~28 ms；做到一半即过 22%。首段另有音频塔 ~3000–4000 个 µs 级 kernel（HF 实现，参数显式训练，反向不可省）。
 
-### 9.3 已实测否决的两条新路（12/04）
+### 9.4 FP8：硬件能跑、栈不能跑（12/04 实测）
+
+单卡实测：bf16 GEMM 376 TFLOP/s（**峰值 460 的 82%**，说明大 GEMM 上硬件不是瓶颈）；`torch._scaled_mm` fp8 **715 TFLOP/s（bf16 的 1.9 倍）且数值正常**；但 TE 的 fp8 集成在这套 MUSA 栈上是坏的——`te.Linear` 0.51×、`te.GroupedLinear` 0.39×（都更慢）且输出 NaN；整模型 `--fp8_format e4m3` 直接崩在 `training_musa_adaptor` 的 `rmsnorm_fwd`（`Float8TensorStorage` 无法转换）。
+
+含义：**fp8 是唯一能一次性把 MFU 抬到 25–28% 的路**（GEMM 占步时约一半，1.9× → 步时 −20~25%），但前提是 MThreads 修 TE/MUSA 的 fp8 路径；框架层绕不过去（我们的层拿不到比 TE 更底层的 fp8 GEMM 入口）。已把两条实测数据与崩溃栈写进 `docs/优化实验记录.md`，可作为 MThreads 侧的修复输入。
+
+### 9.5 已实测否决的两条新路（12/04）
 
 - **更深的 dataloader 并行**（`DL_WORKERS=8 DL_PREFETCH=4`，r85）：87.85 s，比对照慢 4%。
 - **显式虚拟流水线**（`VP_LAYOUT='Et*8|t*12|t*10|t*18L'`，每卡层数不变、hop 更细）：r86 因 p2p 返回类型契约失败（Megatron `_communicate` 在 `batch_p2p_comm=false` 时要 dict、且每个方向是单个可 `wait()` 句柄），补丁已修（`QWEN_P2P_DICT=1` + `_HandleSet`）；r89 跑进模型后 **OOM**（已分配 76.93 GiB）——interleaved 每卡两个虚拟块在飞，激活约为 18/30 的 4/3，80 GB 放不下。结论：需要更小每卡层数（破坏平衡）或更大显存，当前不可行；补丁保留，换卡后可直接用。

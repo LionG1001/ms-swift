@@ -1,6 +1,12 @@
 """Reuse the AllGather dispatcher's existing permutation for routing probabilities."""
 
 import os
+import time
+
+# Wall time spent inside the per-layer tokens_per_expert device->host sync. Printed every
+# 64 calls (one call per MoE layer per micro-batch), so a step of 64 micro-batches x 30
+# layers on stage 1 gives one line per step and the total exposed sync time per step.
+_SYNC = {"t": 0.0, "n": 0, "max": 0.0}
 
 
 def dispatch_with_probs(self, hidden_states, probs, permute, fused=False):
@@ -8,8 +14,16 @@ def dispatch_with_probs(self, hidden_states, probs, permute, fused=False):
     experts = slice(self.local_expert_indices[0], self.local_expert_indices[-1] + 1)
     self.local_map = self.routing_map[:, experts].contiguous()
     local_probs = probs[:, experts].contiguous()
+    _t0 = time.perf_counter()
     counts = self.local_map.sum(dim=0).long().cpu()
     count = counts.sum().item()
+    _dt = time.perf_counter() - _t0
+    _SYNC["t"] += _dt
+    _SYNC["n"] += 1
+    _SYNC["max"] = max(_SYNC["max"], _dt)
+    if _SYNC["n"] % 64 == 0 and os.environ.get("LOCAL_RANK", "0") == "0":
+        print(f"QWEN_SYNC_STATS calls={_SYNC['n']} total={_SYNC['t']:.2f}s "
+              f"avg={_SYNC['t'] / _SYNC['n'] * 1000:.2f}ms max={_SYNC['max'] * 1000:.1f}ms", flush=True)
     self.s5000_fused_mapping = fused and count > 0
     hidden, local_probs, mapping, _, _ = permute(
         hidden_states, self.local_map, probs=local_probs,
