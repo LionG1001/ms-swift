@@ -183,19 +183,25 @@ r91 给那次 `tokens_per_expert` 的 `.cpu()` 加了计时：**平均 12.2 ms/�
 
 token AG/RS ~12 ms（bf16 ReduceScatter kernel 47 GB/s，fp32 版 147 GB/s → 追平可 −6 ms）、专家 GEMM 逐专家发射 191 次 8.5 ms（grouped 单次发射 −3 ms）、FlashAttention 7.5 ms（bwd 48% 峰值 → −2.5 ms）、发射地板 ~10 ms（每层 `tokens_per_expert` 回传 CPU：TE 的 `m_splits` 是 `List[int]`，结构性要一次 D2H，需改 TE 才能去掉）。全部做到 44 → ~28 ms；做到一半即过 22%。首段另有音频塔 ~3000–4000 个 µs 级 kernel（HF 实现，参数显式训练，反向不可省）。
 
-### 9.4 FP8：硬件能跑、栈不能跑（12/04 实测）
+### 9.4 分子复核：250.64 TFLOP/序列 已含音频塔，塔本身效率只有其它的 1/3
+
+用 `flops_mbu.py` 复核（本模型的真实形状）：前向 **83.55 TFLOP/序列**（decoder 71.69 + 音频塔 11.85），fwd+bwd = ×3 = **250.64 TFLOP/序列** ✓ 与 MFU 分子一致，**音频塔占 FLOPs 的 14.2%**。
+
+时间侧的对照：音频塔在首段前向里约 **0.26 s / 0.635 s = 41%** 的时间，却只占 14.2% 的 FLOPs → **塔的算力效率只有其它部分的约 1/3**（HF 逐算子实现，3000–4000 个 µs 级 kernel）。这是 kernel 侧的又一个具体目标（融合 conv/attention，或把塔的 32 层换成 Megatron 的实现）；注意塔的参数是显式训练的（`--trainable_parameters visual.audio_tower`），不能靠预计算特征绕开。
+
+### 9.5 FP8：硬件能跑、栈不能跑（12/04 实测）
 
 单卡实测：bf16 GEMM 376 TFLOP/s（**峰值 460 的 82%**，说明大 GEMM 上硬件不是瓶颈）；`torch._scaled_mm` fp8 **715 TFLOP/s（bf16 的 1.9 倍）且数值正常**；但 TE 的 fp8 集成在这套 MUSA 栈上是坏的——`te.Linear` 0.51×、`te.GroupedLinear` 0.39×（都更慢）且输出 NaN；整模型 `--fp8_format e4m3` 直接崩在 `training_musa_adaptor` 的 `rmsnorm_fwd`（`Float8TensorStorage` 无法转换）。
 
 含义：**fp8 是唯一能一次性把 MFU 抬到 25–28% 的路**（GEMM 占步时约一半，1.9× → 步时 −20~25%），但前提是 MThreads 修 TE/MUSA 的 fp8 路径；框架层绕不过去（我们的层拿不到比 TE 更底层的 fp8 GEMM 入口）。已把两条实测数据与崩溃栈写进 `docs/优化实验记录.md`，可作为 MThreads 侧的修复输入。
 
-### 9.5 MUSA 栈自带的四个"捷径"也都不行（12/04 早晨，r93–r97）
+### 9.6 MUSA 栈自带的四个"捷径"也都不行（12/04 早晨，r93–r97）
 
 同段对照 84.4/85.3 s。逐个实测：**zero-bubble**（titan 的 `zbb_light`）因 API 版本不符无法使用（`ImportError: recv_forward`，为旧版 Megatron 写的，移植需重写 schedule）；**DeepEP-over-ACE 分发器**能跑通但稳态 **104.5 s（慢 25%）**，EP4 + 每微批 8 条的小消息走 ACE all-to-all 不划算；**titan 的 MUSA 内核补丁组**中性（84.6 s）；**titan 的 `USE_MUSA_MOE`** 中性偏负（85.2 s，D2H 同步仍在 12.75 ms/次）。
 
 另外一个事实：r1–r92 跑的都是**未打 titan 补丁的原生 Megatron**（`import musa_titan` 从未被调用）。现在四个入口都试过，这个形状上没有免费增益。新增旋钮 `FP8`/`ZERO_BUBBLE`/`DEEPEP_ACE`/`TITAN_PATCH` 与探针已进仓库，换栈或换卡可直接复测。
 
-### 9.6 已实测否决的两条新路（12/04）
+### 9.7 已实测否决的新路（12/04）
 
 - **更深的 dataloader 并行**（`DL_WORKERS=8 DL_PREFETCH=4`，r85）：87.85 s，比对照慢 4%。
 - **显式虚拟流水线**（`VP_LAYOUT='Et*8|t*12|t*10|t*18L'`，每卡层数不变、hop 更细）：r86 因 p2p 返回类型契约失败（Megatron `_communicate` 在 `batch_p2p_comm=false` 时要 dict、且每个方向是单个可 `wait()` 句柄），补丁已修（`QWEN_P2P_DICT=1` + `_HandleSet`）；r89 跑进模型后 **OOM**（已分配 76.93 GiB）——interleaved 每卡两个虚拟块在飞，激活约为 18/30 的 4/3，80 GB 放不下。结论：需要更小每卡层数（破坏平衡）或更大显存，当前不可行；补丁保留，换卡后可直接用。
