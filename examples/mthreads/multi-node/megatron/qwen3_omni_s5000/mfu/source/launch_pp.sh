@@ -170,6 +170,116 @@ open(path, "w").write(text)
 PY
         grep -q -- "--fp8_format" "$dir/project/scripts/run_train_megatron.sh" || { echo "FP8 insert did not apply" >&2; exit 2; }
     fi
+    # ZERO_BUBBLE=1: MUSA titan's zero-bubble pipeline schedule (zbb_light). It defers the
+    # weight-gradient GEMMs into a "W" phase and replaces Megatron's
+    # get_forward_backward_func, so the pipeline idle measured in trace r81 (8-10% median on
+    # both stages) can be filled with real work. patch_megatron() asserts that no megatron
+    # module is imported yet, hence the insertion at the very top of sft_main.py.
+    if [[ "${ZERO_BUBBLE:-0}" == 1 ]]; then
+        python3 - "$dir/project/scripts/sft_main.py" <<'PY'
+import sys
+
+path = sys.argv[1]
+text = open(path).read()
+marker = "import s5000_megatron_callback"
+assert marker in text, "sft_main.py: s5000_megatron_callback import not found"
+snippet = (
+    "import os as _os\n"
+    "if _os.environ.get(\"ENABLE_ZERO_BUBBLE\", \"0\") == \"1\":\n"
+    "    from musa_titan.megatron.zbb_light import patch_megatron as _zbpp_patch\n"
+    "    _zbpp_patch()\n"
+)
+text = text.replace(marker, snippet + marker, 1)
+open(path, "w").write(text)
+PY
+        grep -q "_zbpp_patch" "$dir/project/scripts/sft_main.py" || { echo "ZERO_BUBBLE insert did not apply" >&2; exit 2; }
+        if ! grep -q "ENABLE_ZERO_BUBBLE=1" "$dir/project/scripts/run_train_megatron.sh"; then
+            sed -i "s/^export PYTHONUNBUFFERED=1\$/export PYTHONUNBUFFERED=1\nexport ENABLE_ZERO_BUBBLE=1/" "$dir/project/scripts/run_train_megatron.sh"
+        fi
+        grep -q "export ENABLE_ZERO_BUBBLE=1" "$dir/project/scripts/run_train_megatron.sh" || { echo "ENABLE_ZERO_BUBBLE export did not apply" >&2; exit 2; }
+    fi
+    # TITAN_PATCH=1: import musa_titan.megatron without changing anything else. That module
+    # installs the MUSA-specific Megatron patches for core_v0.19.0 (fused bias+swiglu,
+    # dot_product_attention, rotary, linear_with_grad_accumulation_and_async_allreduce,
+    # p2p_communication, arguments defaults, plus opt-in moe_utils via USE_MUSA_MOE=1).
+    # Our previous runs never imported it, so they ran stock Megatron kernels.
+    if [[ "${TITAN_PATCH:-0}" == 1 ]]; then
+        python3 - "$dir/project/scripts/sft_main.py" "$dir/project/scripts/run_train_megatron.sh" "${USE_MUSA_MOE:-0}" <<'PY'
+import sys
+
+sft, train, musa_moe = sys.argv[1], sys.argv[2], sys.argv[3]
+text = open(sft).read()
+marker = "import s5000_megatron_callback"
+assert marker in text, "sft_main.py: s5000_megatron_callback import not found"
+snippet = (
+    "import os as _os\n"
+    "if _os.environ.get(\"TITAN_PATCH\", \"0\") == \"1\":\n"
+    "    import musa_titan.megatron  # MUSA-specific Megatron patches (must precede megatron imports)\n"
+)
+if "musa_titan.megatron" not in text:
+    text = text.replace(marker, snippet + marker, 1)
+    open(sft, "w").write(text)
+t = open(train).read()
+if "TITAN_PATCH=1" not in t:
+    extra = "export TITAN_PATCH=1\n"
+    if musa_moe == "1":
+        extra += "export USE_MUSA_MOE=1\n"
+    t = t.replace(
+        "export PYTHONUNBUFFERED=1",
+        "export PYTHONUNBUFFERED=1\n" + extra + "export PYTHONPATH=/home/megatron-musa-titan:${PYTHONPATH:-}",
+        1,
+    )
+open(train, "w").write(t)
+PY
+        grep -q "musa_titan.megatron" "$dir/project/scripts/sft_main.py" || { echo "TITAN_PATCH import did not apply" >&2; exit 2; }
+        grep -q "export TITAN_PATCH=1" "$dir/project/scripts/run_train_megatron.sh" || { echo "TITAN_PATCH export did not apply" >&2; exit 2; }
+    fi
+    # DEEPEP_ACE=1: switch the MoE token dispatcher to MUSA titan's DeepEP-over-ACE backend.
+    # musa_titan.megatron installs MUSA patches for core_v0.19.0 (same commit as this stack) and
+    # imports the dispatcher when USE_DEEPEP_ACE=1; DeepEP's dispatch/combine are asynchronous, so
+    # the per-layer tokens_per_expert host sync (12.2 ms per layer, measured) disappears.
+    # The import must run before any other megatron import, hence the top-of-file insertion.
+    if [[ "${DEEPEP_ACE:-0}" == 1 ]]; then
+        python3 - "$dir/project/scripts/sft_main.py" "$dir/project/scripts/run_train_megatron.sh" <<'PY'
+import re
+import sys
+
+sft, train = sys.argv[1], sys.argv[2]
+text = open(sft).read()
+marker = "import s5000_megatron_callback"
+assert marker in text, "sft_main.py: s5000_megatron_callback import not found"
+snippet = (
+    "import os as _os\n"
+    "if _os.environ.get(\"USE_DEEPEP_ACE\", \"0\") == \"1\":\n"
+    "    import musa_titan.megatron  # installs the MUSA Megatron patches + DeepEP-ACE dispatcher\n"
+)
+if "musa_titan.megatron" not in text:
+    text = text.replace(marker, snippet + marker, 1)
+    open(sft, "w").write(text)
+
+t = open(train).read()
+if "USE_DEEPEP_ACE=1" not in t:
+    t = t.replace(
+        "export PYTHONUNBUFFERED=1",
+        "export PYTHONUNBUFFERED=1\nexport USE_DEEPEP_ACE=1\n"
+        "export PYTHONPATH=/home/megatron-musa-titan:${PYTHONPATH:-}",
+        1,
+    )
+if "moe_flex_dispatcher_backend" not in t:
+    t, n = re.subn(
+        r"DISPATCHER_ARGS=\(--moe_token_dispatcher_type \"\$\{SFT_QWEN_DISPATCHER:-alltoall\}\"\)",
+        'DISPATCHER_ARGS=(--moe_token_dispatcher_type "${SFT_QWEN_DISPATCHER:-flex}" '
+        '--megatron_extra_kwargs \'{"variable_seq_lengths":false,"moe_flex_dispatcher_backend":"deepep"}\')',
+        t,
+        count=1,
+    )
+    assert n == 1, "DISPATCHER_ARGS line not found"
+open(train, "w").write(t)
+PY
+        grep -q "musa_titan.megatron" "$dir/project/scripts/sft_main.py" || { echo "DEEPEP_ACE import did not apply" >&2; exit 2; }
+        grep -q "USE_DEEPEP_ACE=1" "$dir/project/scripts/run_train_megatron.sh" || { echo "USE_DEEPEP_ACE export did not apply" >&2; exit 2; }
+        grep -q "moe_flex_dispatcher_backend" "$dir/project/scripts/run_train_megatron.sh" || { echo "flex backend arg did not apply" >&2; exit 2; }
+    fi
     cp "$src"/container_sft_pp.sh "$dir/container_sft.sh"   # start_sft_node.sh execs container_sft.sh by name
     cp "$src"/qwen_opt_permute_reuse.py "$dir/project/scripts/qwen_permute_reuse.py"
     cp "$src"/qwen_gloo_p2p.py "$src"/qwen_tcp_p2p.py "$src"/qwen_windowed_moe.py "$src"/qwen_no_core_attn_recompute.py "$src"/qwen_cpu_pin.py "$src"/qwen_compile.py "$dir/project/scripts/"
