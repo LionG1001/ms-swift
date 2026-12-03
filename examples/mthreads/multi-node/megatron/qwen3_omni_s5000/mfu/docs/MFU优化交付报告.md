@@ -177,7 +177,7 @@ r91 给那次 `tokens_per_expert` 的 `.cpu()` 加了计时：**平均 12.2 ms/�
 
 机制（r92 把两部分分开测了）：首段 dispatch 全程 12.23 ms，其中同步 **11.54 ms**、其余 Python/张量操作只有 **0.69 ms**；末段 6.98 ms 里同步 6.42 ms、Python 0.56 ms。所以**优化 Python 没有空间**，代价全在"`.cpu()` 必须等 GPU 排到拷贝点"。它真正的危害是**每层把 GPU 队列排空一次**，于是跨节点传输的延迟每一层都被完整暴露——这正是 trace 里 19–22% 空转（`DtoH → HtoD` 间隙均 170–200 ms）的来源。
 
-**收益上限**：去掉每次同步，首段 −14 s、末段 −23 s → 步时 83 → 62–69 s，**MFU 25–28%**。实现的唯一干净路径是让 TE 的 grouped GEMM 接受**设备端 `m_splits`**（当前是 host `List[int]`，`torch.split` 消费）；"固定容量 + 掩码"会引入 token 丢弃或多算，不建议。这条已作为对 MThreads 的主要修复需求记录。
+**收益上限**：去掉每次同步（首段 −13 s、末段 −12 s 的主机阻塞），步时 83 → 62–69 s，**MFU 25–28%**。可直接交给 TE/MThreads 的接口规格见 `docs/设备端m_splits_需求规格.md`（含期望 API 形状、验证判据、同样值得修的 fp8，以及已排除路线的清单）。实现的唯一干净路径是让 TE 的 grouped GEMM 接受**设备端 `m_splits`**（当前是 host `List[int]`，`torch.split` 消费）；"固定容量 + 掩码"会引入 token 丢弃或多算，不建议。这条已作为对 MThreads 的主要修复需求记录。
 
 ### 9.3 kernel 层的预算（每层每 micro-batch 末段 44 ms）
 
