@@ -1,6 +1,8 @@
 """Select the validated MUSA SDPA path for dense causal attention in the benchmark."""
 
 from collections import Counter
+from functools import partial
+from itertools import accumulate
 
 
 def causal_sdpa(query, key, value, attention_mask, scale, causal_masks, keep):
@@ -69,11 +71,52 @@ def packed_causal_sdpa(query, key, value, packed, scale):
     return output
 
 
-def enable_musa_sdpa(trainer, *, tilelang=False, grouped_kv=False, attention_prefix=None):
+def packed_causal_varlen(query, key, value, packed, scale, varlen, *, expand_kv):
+    import torch
+    from torch.nn.functional import pad
+
+    plan = getattr(packed, "qwen36_varlen_attention_plan", None)
+    if plan is None:
+        lengths = packed.qwen36_segment_lengths
+        ends = tuple(accumulate(lengths, initial=0))
+        if not lengths or min(lengths) < 1 or ends[-1] > query.shape[0]:
+            raise ValueError("Packed FlashAttention received invalid segment lengths.")
+        # Swift's real segment lengths exclude the synthetic padding sequence.
+        offsets = torch.tensor(ends, dtype=torch.int32, device=query.device)
+        plan = (ends[-1], max(lengths), offsets)
+        packed.qwen36_varlen_attention_plan = plan
+    valid, max_length, offsets = plan
+    q, k, v = (tensor[:valid].contiguous() for tensor in (query, key, value))
+    if expand_kv:
+        ratio = q.shape[1] // k.shape[1]
+        k, v = (tensor.repeat_interleave(ratio, dim=1) for tensor in (k, v))
+    output = varlen(
+        q, k, v, cu_seqlens_q=offsets, cu_seqlens_k=offsets,
+        max_seqlen_q=max_length, max_seqlen_k=max_length,
+        softmax_scale=scale, causal=True,
+    )
+    return pad(output.flatten(1), (0, 0, 0, query.shape[0] - valid)).contiguous()
+
+
+def enable_musa_sdpa(trainer, *, tilelang=False, grouped_kv=False, attention_prefix=None,
+                     packed_backend="sdpa"):
     import torch
     from megatron.core.extensions.transformer_engine import TEDotProductAttention
     from megatron.core.transformer.enums import AttnMaskType
 
+    varlen = None
+    if packed_backend in ("fa2-expanded", "fa2-native"):
+        from flash_attn import flash_attn_varlen_func
+
+        varlen = partial(flash_attn_varlen_func, dropout_p=0.0)
+    elif packed_backend in ("fa3-expanded", "fa3-native"):
+        from flash_attn_3.interface import flash_attn_varlen_func
+
+        varlen = flash_attn_varlen_func
+    elif packed_backend != "sdpa":
+        raise ValueError(f"Unknown packed attention backend: {packed_backend}.")
+    expand_kv = packed_backend.endswith("-expanded")
+    packed_counter = "packed_" + packed_backend.replace("-", "_")
     if grouped_kv and not tilelang:
         raise ValueError("Grouped K/V requires the TileLang attention path.")
     if tilelang:
@@ -97,6 +140,19 @@ def enable_musa_sdpa(trainer, *, tilelang=False, grouped_kv=False, attention_pre
                 and query.shape[0] == key.shape[0] == value.shape[0]
                 and query.shape[1] % key.shape[1] == 0
             ):
+                if varlen is not None:
+                    if (
+                        query.device.type == "musa" and query.device == key.device == value.device
+                        and query.dtype == key.dtype == value.dtype == torch.bfloat16
+                        and query.shape[1:] == (16, 256)
+                        and key.shape[1:] == value.shape[1:] == (2, 256)
+                    ):
+                        output = packed_causal_varlen(
+                            query, key, value, packed_seq_params, scale, varlen, expand_kv=expand_kv,
+                        )
+                        counters[packed_counter] += 1
+                        return output
+                    counters["packed_varlen_fallback"] += 1
                 counters["packed_sdpa"] += 1
                 return packed_causal_sdpa(query, key, value, packed_seq_params, scale)
             if (

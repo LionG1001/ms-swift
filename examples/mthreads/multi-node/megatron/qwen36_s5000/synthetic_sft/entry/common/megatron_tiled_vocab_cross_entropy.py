@@ -50,17 +50,23 @@ def _vocab_gradient(Logits, Targets, Normalizer, Upstream, Gradients,
 
 class _VocabularyCrossEntropy(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, logits, targets):
-        rows, vocab = logits.shape
-        tile = 4096
-        tiles = triton.cdiv(vocab, tile)
-        maxima = torch.empty((rows, tiles), device=logits.device, dtype=torch.float32)
-        totals = torch.empty_like(maxima)
-        loss = torch.empty((rows,), device=logits.device, dtype=torch.float32)
-        normalizer = torch.empty_like(loss)
-        _vocab_partials[(tiles, rows)](logits, maxima, totals, vocab, tiles, tile, num_warps=8)
-        _row_loss[(rows,)](logits, targets, maxima, totals, loss, normalizer,
-                            vocab, tiles, triton.next_power_of_2(tiles), num_warps=1)
+    def forward(ctx, logits, targets, replay_stats):
+        if replay_stats:
+            loss, normalizer = replay_stats
+        else:
+            rows, vocab = logits.shape
+            tile = 4096
+            tiles = triton.cdiv(vocab, tile)
+            maxima = torch.empty((rows, tiles), device=logits.device, dtype=torch.float32)
+            totals = torch.empty_like(maxima)
+            loss = torch.empty((rows,), device=logits.device, dtype=torch.float32)
+            normalizer = torch.empty_like(loss)
+            _vocab_partials[(tiles, rows)](logits, maxima, totals, vocab, tiles, tile, num_warps=8)
+            _row_loss[(rows,)](logits, targets, maxima, totals, loss, normalizer,
+                                vocab, tiles, triton.next_power_of_2(tiles), num_warps=1)
+            if replay_stats is not None:
+                # Keep per-row FP32 data only. Checkpoint replay still regenerates logits.
+                replay_stats.extend((loss.detach(), normalizer))
         ctx.save_for_backward(logits, targets, normalizer)
         return loss
 
@@ -73,13 +79,13 @@ class _VocabularyCrossEntropy(torch.autograd.Function):
         _vocab_gradient[(triton.cdiv(vocab, tile), rows)](
             logits, targets, normalizer, grad_loss.contiguous(), grad_logits, vocab, tile, num_warps=8,
         )
-        return grad_logits, None
+        return grad_logits, None, None
 
 
-def tiled_vocab_cross_entropy(logits, targets):
+def tiled_vocab_cross_entropy(logits, targets, *, replay_stats=None):
     if (logits.ndim != 2 or logits.shape[0] == 0 or logits.shape[1] == 0
             or not logits.is_contiguous() or logits.dtype != torch.bfloat16 or logits.device.type != "musa"
             or targets.shape != (logits.shape[0],) or not targets.is_contiguous()
             or targets.dtype not in (torch.int32, torch.int64) or targets.device != logits.device):
         raise ValueError("Expected contiguous MUSA BF16 vocabulary logits and matching integer labels.")
-    return _VocabularyCrossEntropy.apply(logits, targets)
+    return _VocabularyCrossEntropy.apply(logits, targets, replay_stats)

@@ -128,6 +128,12 @@ grouped_gdn=${QWEN36_FLA_GROUPED_GDN:-1}
 capture_gdn=${QWEN36_CAPTURE_PACKED_GDN:-0}
 tiled_vocab_ce=${QWEN36_TILED_VOCAB_CE:-0}
 head_recompute_rows=${QWEN36_HEAD_RECOMPUTE_ROWS:-0}
+retain_ce_stats=${QWEN36_HEAD_RETAIN_CE_STATS:-0}
+packed_attention=${QWEN36_PACKED_ATTENTION_BACKEND:-sdpa}
+case $packed_attention in
+    sdpa|fa2-expanded|fa2-native|fa3-expanded|fa3-native) ;;
+    *) die "Unknown packed attention backend: $packed_attention." ;;
+esac
 single_param_gather=${QWEN36_SINGLE_PARAM_GATHER:-0}
 mate_wgrad=${QWEN36_MATE_WGRAD:-0}
 fla_rmsnorm=${QWEN36_FLA_RMSNORM:-0}
@@ -211,6 +217,8 @@ fi
 [[ $head_recompute_rows =~ ^(0|[1-9][0-9]{0,4})$ ]] && (( head_recompute_rows < 16384 )) ||
     die "QWEN36_HEAD_RECOMPUTE_ROWS needs a count below 16384."
 (( head_recompute_rows == 0 || tiled_vocab_ce == 1 )) || die "Head recompute requires tiled cross-entropy."
+[[ $retain_ce_stats =~ ^[01]$ ]] || die "CE stats retention accepts 0 or 1."
+(( retain_ce_stats == 0 || head_recompute_rows > 0 )) || die "CE stats retention requires head recompute."
 [[ $single_param_gather =~ ^[01]$ ]] || die "QWEN36_SINGLE_PARAM_GATHER accepts 0 or 1."
 [[ $mate_wgrad == 0 || (($mate_wgrad == direct || $mate_wgrad == full) && $profile == pp1ep8 && $grads == bf16) ]] ||
     die "MATE direct wgrad requires PP1/EP8 and BF16 main gradients."
@@ -258,7 +266,9 @@ expert_layout=${QWEN36_INSQA_EXPERT_LAYOUT:-balanced}
 case $expert_layout in
     balanced) expert_plan=insqa-ep8-expert-placement.json ;;
     colocated) expert_plan=insqa-ep8-colocation.json ;;
-    *) die "Expected balanced or colocated expert layout." ;;
+    exact-peer) expert_plan=insqa-ep8-exact-peer.json ;;
+    paired-peer) expert_plan=insqa-ep8-paired-peer.json ;;
+    *) die "Expected balanced, colocated, exact-peer or paired-peer expert layout." ;;
 esac
 if (( balance_experts )); then
     [[ $profile == pp1ep8 && $use_ace == 1 ]] || die "Balanced experts require PP1/EP8 ACE."
@@ -280,6 +290,28 @@ replay_combine=${QWEN36_SKIP_REPLAY_COMBINE:-0}
 replay_tail=${QWEN36_SKIP_REPLAY_MOE_TAIL:-0}
 [[ $replay_tail =~ ^[01]$ ]] && (( ! replay_tail || replay_combine )) ||
     die "Skipping the replay expert tail requires skipping replay combine."
+replay_dispatch=${QWEN36_ACE_REPLAY:-0}
+[[ $replay_dispatch =~ ^[01]$ ]] && (( ! replay_dispatch || replay_tail )) ||
+    die "Reusing the ACE dispatch layout requires the serial replay-tail recipe."
+replay_diagnostic=${QWEN36_ACE_REPLAY_DIAGNOSTIC:-0}
+[[ $replay_diagnostic =~ ^[01]$ ]] && (( ! replay_diagnostic || replay_dispatch )) ||
+    die "The ACE layout diagnostic requires the dispatch replay launcher."
+replay_stable_layers=${QWEN36_ACE_REPLAY_STABLE_LAYERS:-0}
+[[ $replay_stable_layers =~ ^[01]$ ]] && (( ! replay_stable_layers || (replay_dispatch && ! replay_diagnostic) )) ||
+    die "Selective layout replay requires the dispatch replay launcher with diagnostics off."
+payload_sample=${QWEN36_ACE_PAYLOAD_SAMPLE:-0}
+[[ $payload_sample =~ ^[01]$ ]] || die "ACE payload sampling expects 0 or 1."
+replay_payload=${QWEN36_ACE_REPLAY_PAYLOAD:-0}
+conv_adjoint=${QWEN36_FLA_CONV_ADJOINT:-0}
+local_numa=${QWEN36_LOCAL_NUMA:-0}
+cache_expert_counts=${QWEN36_MATE_CACHE_EXPERT_COUNTS:-0}
+[[ $cache_expert_counts =~ ^[01]$ ]] && (( ! cache_expert_counts || ! ep_overlap )) ||
+    die "Caching expert token counts requires the serial MATE schedule."
+[[ $local_numa =~ ^[01]$ ]] || die "GPU-local CPU affinity expects 0 or 1."
+[[ $conv_adjoint =~ ^[01]$ ]] || die "Packed convolution adjoint expects 0 or 1."
+(( ! payload_sample || replay_payload )) || die "ACE payload sampling requires payload replay."
+[[ $replay_payload =~ ^[01]$ ]] && (( ! replay_payload || (replay_dispatch && ! replay_diagnostic && ! replay_stable_layers) )) ||
+    die "ACE payload reuse requires the full serial layout replay entry."
 if (( replay_combine )); then
     [[ $mate_wgrad == full && $use_ace == 1 && $ep_overlap == 0 ]] ||
         die "Replay combine requires the serial MATE full ACE recipe."
@@ -331,12 +363,16 @@ if (( mate_gdn_state )); then
     worker_sources+=("$script_dir/scripts/megatron_fla_mate_state.py" "$script_dir/scripts/mate_train_state_source.py")
 fi
 if (( tune_gdn_backward )); then worker_sources+=("$script_dir/scripts/megatron_fla_gdn_backward.py"); fi
+if (( conv_adjoint )); then worker_sources+=("$script_dir/scripts/megatron_fla_conv_adjoint.py"); fi
+if (( local_numa )); then worker_sources+=("$script_dir/scripts/megatron_rank_numa.py"); fi
 if (( balance_experts )); then
     worker_sources+=("$script_dir/scripts/megatron_expert_placement.py"
                      "$script_dir/configs/$expert_plan")
 fi
 if (( ep_overlap )); then worker_sources+=("$script_dir/scripts/megatron_packed_ep_schedule.py"); fi
 if (( replay_combine )); then worker_sources+=("$script_dir/scripts/megatron_replay_combine.py"); fi
+if (( replay_dispatch )); then worker_sources+=("$script_dir/scripts/megatron_ace_replay.py"); fi
+if (( payload_sample )); then worker_sources+=("$script_dir/scripts/probe_bf16_exponent_range.py"); fi
 if (( single_param_gather )); then worker_sources+=("$common/megatron_param_sync.py"); fi
 if [[ -n $retain_layers ]]; then worker_sources+=("$common/megatron_retain_decoder_activations.py"); fi
 if (( capture_gdn )); then worker_sources+=("$script_dir/scripts/probe_packed_kkt.py"); fi
@@ -352,6 +388,7 @@ printf 'deployment=%s/%s\nimage_digest=%s\nshared_root=%s\nmodel=%s\ndataset=%s\
 printf 'stage_recompute=%s packed_kkt=%s capture_packed_gdn=%s\n' "${stage_recompute:-uniform}" "$packed_kkt" "$capture_gdn"
 printf 'main_grads_dtype=%s tiled_vocab_ce=%s\n' "$grads" "$tiled_vocab_ce"
 printf 'head_recompute_rows=%s single_param_gather=%s\n' "$head_recompute_rows" "$single_param_gather"
+printf 'packed_attention_backend=%s head_retain_ce_stats=%s\n' "$packed_attention" "$retain_ce_stats"
 if [[ -n $retain_layers ]]; then printf 'retained_decoder_layers=%s\n' "$retain_layers"; fi
 if [[ -n $retain_gdn ]]; then printf 'retained_gdn_layers=%s\n' "$retain_gdn"; fi
 if [[ -v PYTORCH_JIT ]]; then printf 'pytorch_jit=%s\n' "$PYTORCH_JIT"; fi
@@ -363,6 +400,9 @@ if [[ $grouped_gdn == swift_packed ]]; then printf 'swift_packed_qk=1\n'; fi
 if (( mate_gdn_prefill )); then printf 'mate_gdn_prefill=1\n'; fi
 if (( mate_gdn_state )); then printf 'mate_gdn_state_reuse=1\n'; fi
 if (( tune_gdn_backward )); then printf 'tuned_fla_gdn_backward=1\n'; fi
+if (( conv_adjoint )); then printf 'packed_conv_adjoint=1\n'; fi
+if (( local_numa )); then printf 'gpu_local_cpu_affinity=1\n'; fi
+if (( cache_expert_counts )); then printf 'mate_cache_expert_counts=1\n'; fi
 if (( te_rmsnorm )); then printf 'te_zero_centered_rmsnorm=1\n'; fi
 if (( fla_rmsnorm )); then printf 'fla_zero_centered_rmsnorm=1\n'; fi
 if (( balance_experts )); then printf 'balanced_experts=1\n'; fi
@@ -373,6 +413,10 @@ if (( ep_overlap )); then printf 'packed_ep_schedule=1 ace_buffers=%s\n' "$ace_b
 if (( shared_overlap )); then printf 'shared_expert_overlap=1\n'; fi
 if (( replay_combine )); then printf 'skip_replay_combine=1\n'; fi
 if (( replay_tail )); then printf 'skip_replay_moe_tail=1\n'; fi
+if (( replay_dispatch )); then printf 'replay_ace_dispatch_layout=1\n'; fi
+if (( replay_diagnostic )); then printf 'replay_ace_route_diagnostic=1\n'; fi
+if (( replay_stable_layers )); then printf 'replay_ace_stable_layers=1\n'; fi
+if (( replay_payload )); then printf 'replay_ace_bf16_payload=1\n'; fi
 if [[ $mate_wgrad == full ]]; then printf 'mate_expert_full_projection=1\n'; fi
 if (( fence_ace_combine )); then printf 'ace_combine_payload_event=1\n'; fi
 if (( protect_ace_reuse )); then printf 'ace_combine_slot_reuse_fence=1\n'; fi
@@ -460,13 +504,15 @@ worker_env=(
     BENCHMARK_TIMEOUT_SECONDS="$timeout" QWEN36_NUM_NODES=2 QWEN36_MEGATRON_STACK="$stack"
     QWEN36_SWIFT_DEPS="$deps" QWEN36_REQUIRE_FLA=1 QWEN36_TRAINING_MODE=sft
     TORCH_COMPILE_DISABLE=1 QWEN36_MUSA_STREAM_AUTOTUNE=1
-    QWEN36_MUSA_SDPA=1 QWEN36_DEFER_LOSS_REPORTING=1 QWEN36_WEIGHTED_SWIGLU=1
+    QWEN36_MUSA_SDPA=1 QWEN36_PACKED_ATTENTION_BACKEND="$packed_attention"
+    QWEN36_DEFER_LOSS_REPORTING=1 QWEN36_WEIGHTED_SWIGLU=1
     QWEN36_FLA_GATED_RMSNORM=1 QWEN36_FLA_SHORT_CONV=1 QWEN36_FLA_GROUPED_GDN="$grouped_gdn"
     QWEN36_FLA_SEPARATE_KKT=1 QWEN36_TE_PERMUTATION_PREFIX=1
     QWEN36_STAGE_RECOMPUTE_LAYERS="$stage_recompute" QWEN36_FLA_PACKED_KKT="$packed_kkt"
     QWEN36_CAPTURE_PACKED_GDN="$capture_gdn"
     QWEN36_SPARSE_SFT_HEAD=1 QWEN36_FINGERPRINT_BATCH=1
     QWEN36_TILED_VOCAB_CE="$tiled_vocab_ce"
+    QWEN36_HEAD_RETAIN_CE_STATS="$retain_ce_stats"
     QWEN36_HEAD_RECOMPUTE_ROWS="$head_recompute_rows" QWEN36_SINGLE_PARAM_GATHER="$single_param_gather"
     QWEN36_SAVE_ACTIVATION_LAYERS="$retain_layers" QWEN36_MATE_WGRAD="$mate_wgrad"
     QWEN36_SAVE_GDN_LAYERS="$retain_gdn" QWEN36_TE_RMSNORM="$te_rmsnorm" QWEN36_FLA_RMSNORM="$fla_rmsnorm"
@@ -477,6 +523,7 @@ worker_env=(
     QWEN36_PACKED_EP_SCHEDULE="$ep_overlap" QWEN36_ADAM_MOMENTS="$adam_moments"
     QWEN36_SHARED_EXPERT_OVERLAP="$shared_overlap" QWEN36_SKIP_REPLAY_COMBINE="$replay_combine"
     QWEN36_SKIP_REPLAY_MOE_TAIL="$replay_tail"
+    QWEN36_ACE_REPLAY="$replay_dispatch"
     QWEN36_PACKED_EP_COMBINE_EVENT="$fence_ace_combine"
     QWEN36_PACKED_EP_REUSE_FENCE="$protect_ace_reuse"
     QWEN36_PROFILE_STEP="$profile_step" QWEN36_PROFILE_RANKS="$trace_ranks"
@@ -484,6 +531,16 @@ worker_env=(
     QWEN36_PROFILE_DEEPEP_ACE="$((trace * use_ace))"
 )
 if [[ -v PYTORCH_JIT ]]; then worker_env+=(PYTORCH_JIT="$PYTORCH_JIT"); fi
+if (( conv_adjoint )); then worker_env+=(QWEN36_FLA_CONV_ADJOINT=1); fi
+if (( local_numa )); then worker_env+=(QWEN36_LOCAL_NUMA=1); fi
+if (( cache_expert_counts )); then worker_env+=(QWEN36_MATE_CACHE_EXPERT_COUNTS=1); fi
+if (( replay_payload )); then
+    worker_env+=(QWEN36_ACE_REPLAY_PAYLOAD=1 QWEN36_ACE_PAYLOAD_SAMPLE="$payload_sample" MEGATRON_ACTIVATION_REPLAY_CACHE_BYTES=6442450944)
+elif (( replay_dispatch )); then
+    worker_env+=(MEGATRON_ACTIVATION_REPLAY_CACHE_BYTES=2147483648)
+fi
+if (( replay_diagnostic )); then worker_env+=(QWEN36_ACE_REPLAY_DIAGNOSTIC=1); fi
+if (( replay_stable_layers )); then worker_env+=(QWEN36_ACE_REPLAY_STABLE_LAYERS=1); fi
 if (( balance_experts )); then
     worker_env+=(QWEN36_EXPERT_PLACEMENT="$scripts/$expert_plan" QWEN36_SAVE_CHECKPOINTS=0)
 fi

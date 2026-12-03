@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Use the image's FlashAttention-2 varlen entry on the packed full-attention layers.
+export QWEN36_PACKED_ATTENTION_BACKEND=fa2-native
+exec bash "$(dirname -- "${BASH_SOURCE[0]}")/launch-mate-cache-expert-counts.sh" "$@"

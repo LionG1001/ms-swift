@@ -6,9 +6,11 @@
 
 在能够访问集群的控制端准备 Bash 4.3+ 和 kubectl。两个训练 Pod 应为 Ready，属于同一 Deployment，容器名为 `main`，启用 `hostNetwork` 并在同一路径挂载共享盘。
 
-使用验收镜像 `harbor.mthreads.com:4433/his-test/training-suite:v2.2.2`。`QWEN36_MEGATRON_STACK` 指向交付环境中的 `ms-swift`、`Megatron-LM`、`mcore-bridge`、`megatron-lm-musa-patch` 四个目录的共同父目录。将 `QWEN36_SWIFT_DEPS` 指向两端可导入的 qwen-vl-utils 0.0.14 目录。
+使用验收镜像 `harbor.mthreads.com:4433/his-test/training-suite:v2.2.2`，双机复测使用 3.3.8-server 驱动。`QWEN36_MEGATRON_STACK` 指向交付环境中的 `ms-swift`、`Megatron-LM`、`mcore-bridge`、`megatron-lm-musa-patch` 四个目录的共同父目录。将 `QWEN36_SWIFT_DEPS` 指向两端可导入的 qwen-vl-utils 0.0.14 目录。
 
-在本示例目录运行准备脚本。把路径改为实际共享根目录，并与 hostfile 中的 `QWEN36_ROOT` 一致。脚本会复用已有模型和数据，缺少时下载固定版本，并检查文件。使用其他模型目录时，可将其作为第二个参数传入，与 `QWEN36_MODEL_DIR` 一致。 [模型来源](https://huggingface.co/Qwen/Qwen3.6-35B-A3B) · [数据集](https://huggingface.co/datasets/JaneDing2025/InsQABench)
+控制端的代码检出用于运行启动脚本。训练进程从 hostfile 指定的框架目录导入 Python 包。选择 MATE 或分段 FlashAttention 配方时，确认训练端的 ms-swift 含本分支 `swift/model/models/qwen.py` 中的 packed Q/K 支持。新建独立框架目录时，先在两端可读的共享位置检出本分支为 `ms-swift`，再放入交付环境中已适配的另外三个框架目录。使用指向已适配目录的符号链接时，两端也要能访问链接目标。
+
+在能写入共享盘的机器上，从本示例目录运行准备脚本。把路径改为实际共享根目录，并与 hostfile 中的 `QWEN36_ROOT` 一致。脚本会复用已有模型和数据，缺少时下载固定版本，并检查文件。使用其他模型目录时，可将其作为第二个参数传入，与 `QWEN36_MODEL_DIR` 一致。 [模型来源](https://huggingface.co/Qwen/Qwen3.6-35B-A3B) · [数据集](https://huggingface.co/datasets/JaneDing2025/InsQABench)
 
 ```bash
 bash prepare-inputs.sh /workspace/qwen36
@@ -16,7 +18,7 @@ bash prepare-inputs.sh /workspace/qwen36
 
 下载需要 Hugging Face CLI 和共享目录写权限。脚本会创建共享运行目录，并记录模型检查通过的状态。若模型已放在其他目录，可执行 `bash prepare-inputs.sh /workspace/qwen36 /workspace/models/Qwen3.6-35B-A3B`。已有训练文件放在其他位置时，在 hostfile 增加 `# env INSQABENCH_TRAIN_FILE=/实际路径/commonsense_train.json`，使用同一份固定数据。
 
-启动时自动把原始 JSON 转成 Swift 消息，并生成 `messages.jsonl` 与 `data-manifest.json`。Swift 在训练进程内完成编码与打包。
+启动时自动把原始 `commonsense_train.json` 的 8,922 条记录转成 Swift 消息，并生成 `messages.jsonl` 与 `data-manifest.json`。Swift 在训练进程内完成编码与打包。
 
 ## 用 hostfile 启动
 
@@ -35,7 +37,7 @@ kubectl config current-context
 | PP1/EP8，保留第 32、36、40 层全注意力激活 | `launch-retained-activations.sh` |
 | PP4/EP4，按 10/11/11/8 切分解码层 | `launch-pp4-ep4.sh` |
 
-三个入口共用同一份 hostfile，默认都是 20 步。用 `--steps N` 修改训练步数。先用 `--dry-run` 检查节点、路径和生效配置，这一步只解析本地配置。正式启动时，脚本检查 Pod 归属、镜像、共享路径、网络端口和 GPU 空闲状态。
+三个入口共用同一份 hostfile，默认都是 20 步。用 `--steps N` 同时设置训练步数和学习率衰减步数。先用 `--dry-run` 检查节点、路径和生效配置，这一步只解析本地配置。正式启动时，脚本检查 Pod 归属、镜像、共享路径、网络端口和 GPU 空闲状态。
 
 ```bash
 bash launch.sh --dry-run --steps 100 hostfile
@@ -45,6 +47,28 @@ bash launch.sh --steps 100 hostfile
 bash launch-retained-activations.sh --steps 100 hostfile
 bash launch-pp4-ep4.sh hostfile
 ```
+
+## 分段 FlashAttention 和词表统计量复用
+
+用原生 GQA 和词表统计量复用的配方做 20 步复测。它使用 TP1/PP1/CP1/EP8、MBS1、GBS128 和 ACE。分段 FlashAttention 使用原始问答边界。词表头按 4,096 个监督位置分块，反向重算 logits 时复用前向的 FP32 交叉熵统计量。
+
+```bash
+bash launch-mate-packed-fa3-native-ce-stats.sh --dry-run --steps 20 hostfile
+bash launch-mate-packed-fa3-native-ce-stats.sh --steps 20 hostfile
+```
+
+各入口沿用同一份 hostfile。按测量目的选择一条命令。
+
+| 配方 | 启动命令 |
+| --- | --- |
+| Packed SDPA 和 MATE 专家行数缓存 | `bash launch-mate-cache-expert-counts.sh hostfile` |
+| FA2，展开 K/V | `bash launch-mate-packed-fa2.sh hostfile` |
+| FA2，原生 GQA | `bash launch-mate-packed-fa2-native.sh hostfile` |
+| FA3，展开 K/V | `bash launch-mate-packed-fa3-expanded.sh hostfile` |
+| FA3，原生 GQA | `bash launch-mate-packed-fa3-native.sh hostfile` |
+| FA3，原生 GQA 加词表统计量复用 | `bash launch-mate-packed-fa3-native-ce-stats.sh hostfile` |
+
+节点使用镜像中的 `flash-attn` 或 `flash-attn-3` varlen 接口。换到其他镜像时，先确认两个 Pod 都有相应实现。训练结束后，`summary.json` 记录注意力后端、词表路径的调用次数，以及 460T 和 500T 两种 MFU 口径。
 
 ## 已验证的独立优化配方
 
@@ -86,4 +110,7 @@ Q/K、MATE、专家重排和 GDN 反向调优的入口要求训练框架目录�
 
 ```bash
 bash launch.sh --steps 5 --profile-step 3 hostfile
+bash launch-mate-packed-fa3-native-ce-stats.sh --steps 7 --profile-step 5 --profile-ranks 0,8 hostfile
 ```
+
+第二条命令采两节点各一个 rank 的第 5 步 Trace，同时校验两个节点都正常退出。Trace 运行以指定的 `step*.rank*.json.gz` 文件为结果。统计训练吞吐时单独运行不开 profiler 的配方。

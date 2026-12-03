@@ -1,6 +1,6 @@
 """Use MATE for the Qwen expert weight gradients that match the pinned TE ABI."""
 
-from collections import Counter, defaultdict
+from collections import Counter, OrderedDict, defaultdict
 from functools import wraps
 
 
@@ -86,7 +86,7 @@ def enable_mate_wgrad_layout():
     return counts, restore
 
 
-def enable_mate_wgrad(*, direct_only=False, include_forward_and_dgrad=False, replay_fc2_skip=None):
+def enable_mate_wgrad(*, direct_only=False, include_forward_and_dgrad=False, replay_fc2_skip=None, cache_splits=False):
     import torch
     from mate.gemm import ragged_k_moe_gemm_16bit, ragged_m_moe_gemm_16bit
     from musa_patch.mate_fc2_wgrad import _joined_rows, _stacked_outputs
@@ -95,6 +95,26 @@ def enable_mate_wgrad(*, direct_only=False, include_forward_and_dgrad=False, rep
 
     original = grouped_linear.general_grouped_gemm
     counts = Counter()
+    split_cache = OrderedDict()
+
+    def device_splits(rows, device):
+        if not cache_splits:
+            return torch.tensor(rows, dtype=torch.int32, device=device)
+        key = (device, torch.musa.current_stream(device).musa_stream, tuple(rows))
+        metadata = split_cache.get(key)
+        if metadata is None:
+            metadata = torch.tensor(rows, dtype=torch.int32, device=device)
+            split_cache[key] = metadata
+            if len(split_cache) > 128:
+                split_cache.popitem(last=False)
+            counts["split_metadata_cache_misses"] += 1
+        else:
+            if not counts["split_metadata_cache_hits"]:
+                if metadata.cpu().tolist() != list(rows):
+                    raise RuntimeError("MATE modified the cached expert token counts.")
+            split_cache.move_to_end(key)
+            counts["split_metadata_cache_hits"] += 1
+        return metadata
 
     def run_ragged_m(weights, parts, results, quantizers, output_dtype, layout, splits):
         if (len(weights) != 32 or len(parts) != 32 or len(results) != 1 or output_dtype != torch.bfloat16
@@ -121,7 +141,7 @@ def enable_mate_wgrad(*, direct_only=False, include_forward_and_dgrad=False, rep
         # The replay-only unpermute rebuilds autograd using the saved row map.
         if replay_fc2_skip and projection == "fc2" and phase == "forward" and replay_fc2_skip():
             return True
-        metadata = torch.tensor(splits, dtype=torch.int32, device=output.device)
+        metadata = device_splits(splits, output.device)
         kwargs = {"major_b_mode": "N"} if layout == "NN" else {}
         ragged_m_moe_gemm_16bit(joined_input, stacked_weights, metadata, output,
                                 gemm_mode="per_expert", **kwargs)
@@ -171,7 +191,7 @@ def enable_mate_wgrad(*, direct_only=False, include_forward_and_dgrad=False, rep
             counts["te_layout"] += 1
             return original(a, b, out, *args, **kwargs)
 
-        splits = torch.tensor(rows, dtype=torch.int32, device=hidden.device)
+        splits = device_splits(rows, hidden.device)
         accumulate = kwargs.get("accumulate", False)
         destination = _stacked_outputs(out, torch)
         if destination is None:

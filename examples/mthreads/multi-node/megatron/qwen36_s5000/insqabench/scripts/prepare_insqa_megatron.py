@@ -113,6 +113,7 @@ def main():
         "--dataset": str(messages), "--output_dir": str(run / "output"),
         "--max_length": str(args.length), "--global_batch_size": str(args.global_batch),
         "--micro_batch_size": str(args.micro_batch), "--train_iters": str(args.steps),
+        "--lr_decay_iters": str(args.steps),
         "--pipeline_model_parallel_size": str(pipeline),
         "--expert_model_parallel_size": str(experts),
         "--pipeline_model_parallel_layout": layout,

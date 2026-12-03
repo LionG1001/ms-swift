@@ -13,6 +13,11 @@ from pathlib import Path
 
 
 def main() -> None:
+    affinity = None
+    if mapping := os.environ.get("QWEN36_GPU_NUMA_MAP"):
+        from megatron_rank_numa import bind_rank
+
+        affinity = bind_rank(mapping)
     launcher_rank = int(os.environ["RANK"])
     rank_order = os.environ.get("QWEN36_RANK_ORDER")
     if rank_order:
@@ -97,6 +102,8 @@ def main() -> None:
             log.write(json.dumps(row, allow_nan=False) + "\n")
 
         emit({"event": "training_mode", "mode": training_mode})
+        if affinity is not None:
+            emit({"event": "gpu_local_cpu_affinity", **affinity})
         if os.environ.get("QWEN36_PACKED_EP_SCHEDULE") == "1":
             from megatron_packed_ep_schedule import enable_packed_ep_schedule
 
@@ -429,6 +436,7 @@ def main() -> None:
                     self.sdpa_counts = enable_musa_sdpa(
                         self.trainer, tilelang=attention_mode == "tilelang", grouped_kv=grouped_kv,
                         attention_prefix=datacomp_mlp_rows.attention_prefix if trim_masked_attention else None,
+                        packed_backend=os.environ.get("QWEN36_PACKED_ATTENTION_BACKEND", "sdpa"),
                     )
                 if mate_wgrad_mode in ("1", "direct", "full"):
                     from megatron_mate_wgrad import enable_mate_wgrad
@@ -437,6 +445,7 @@ def main() -> None:
                         direct_only=mate_wgrad_mode in ("direct", "full"),
                         include_forward_and_dgrad=mate_wgrad_mode == "full",
                         replay_fc2_skip=replay_fc2_skip,
+                        cache_splits=os.environ.get("QWEN36_MATE_CACHE_EXPERT_COUNTS") == "1",
                     )
                 if os.environ.get("QWEN36_WEIGHTED_SWIGLU") == "1":
                     from megatron_weighted_swiglu import enable_weighted_swiglu
@@ -475,6 +484,11 @@ def main() -> None:
                     self.mate_gdn_prefill_counts, self.restore_mate_gdn_prefill = enable_packed_mate_gdn_prefill(
                         save_training_state=os.environ.get("QWEN36_MATE_GDN_SAVE_STATE") == "1",
                     )
+                self.conv_adjoint_counts = None
+                if os.environ.get("QWEN36_FLA_CONV_ADJOINT") == "1":
+                    from megatron_fla_conv_adjoint import enable_packed_conv_adjoint
+
+                    self.conv_adjoint_counts, self.restore_conv_adjoint = enable_packed_conv_adjoint()
                 self.gdn_backward_counts = None
                 if os.environ.get("QWEN36_FLA_GDN_BWD_TUNE") == "1":
                     from megatron_fla_gdn_backward import enable_packed_gdn_backward_tuning
@@ -637,6 +651,9 @@ def main() -> None:
                             raise RuntimeError("MATE's checkpoint state was missing or not fully reused.")
                     emit({"event": "mate_gdn_prefill", **self.mate_gdn_prefill_counts})
                     self.restore_mate_gdn_prefill()
+                if self.conv_adjoint_counts is not None:
+                    emit({"event": "fla_packed_conv_adjoint", **self.conv_adjoint_counts})
+                    self.restore_conv_adjoint()
                 if self.gdn_backward_counts is not None:
                     emit({"event": "fla_gdn_backward_tuning", **self.gdn_backward_counts})
                     self.restore_gdn_backward()
