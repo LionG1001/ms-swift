@@ -54,6 +54,36 @@ m_splits: Union[List[int], torch.Tensor]  # 传 tensor 时，走 kernel 内的 d
 
 两条路径满足任一，`dispatch_postprocess` 即可去掉那次 `.cpu()`。
 
+## 2.3 好消息：不必等 TE —— PyTorch 自带设备端 offsets 的 grouped GEMM
+
+单卡实测（`probe_grouped_mm.py`，S5000）：
+
+| 项 | 结果 |
+| --- | --- |
+| `torch._grouped_mm(a, b, offs=<int32 device tensor>)` | **可用**，返回 `[total_pairs, out]` |
+| 数值 | 与逐专家循环 `max\|diff\| = 0.00000`（完全一致） |
+| 性能（T=16384, E=32, K=2048, N=1408，即本模型的真实形状） | **0.85 ms** vs TE `GroupedLinear`（host splits）**0.79 ms** —— 基本持平 |
+| `torch._scaled_grouped_mm` | 也存在（fp8 版） |
+
+也就是说 **Megatron 侧完全可以自己把专家 GEMM 换成 `torch._grouped_mm` + 设备端 `offs = cumsum(counts)`**，不需要 TE 改 API。剩下的唯一障碍是 permute 的 `num_out_tokens`（见下）。
+
+## 2.4 permute 的 `num_out_tokens`：用上界规避，代价可算
+
+`moe_utils.permute(..., fused=True)` 最终调用 `fused_permute_with_probs(tokens, probs, routing_map, num_out_tokens=int)`；非 fused 的 argsort 分支同样是 `flat_sorted[:num_out_tokens]`。两条路都需要一个主机整数。
+
+规避办法：**传上界**（`num_out_tokens = num_tokens × topk`，静态整数）。语义上安全，因为：
+
+- argsort 把路由为 True 的项排在前面，多出来的行是 `sorted_indices = flat_sorted[:upper] % num_tokens` 指向 token 0 的**填充行**，其 `permuted_probs = flat_probs[flat_sorted]` 为 **0**；
+- 真实 pair 都在前 `total` 行；`_grouped_mm` 的 `offs = cumsum(counts)` 之和等于 `total`，因此 GEMM **只读前 `total` 行**，填充行不参与计算；
+- unpermute 用 `row_id_map` 散回，填充行的概率为 0，对结果无影响。
+
+代价：上界是实际的约 4 倍（每 token top-8、EP4 下平均 2 个本地专家 → 实际 ≈ 16384 行，上界 65536 行），即 `index_select`/unpermute 各多搬 ~200 MB/层。按 ~25 GB/s 估约 +8 ms/层，而同步省 12 ms/层 —— **净收益取决于两者谁占优，必须实测**。若上界改为"平均值的 1.25 倍"则代价可忽略，但存在溢出风险（需要设备端校验 + 兜底，属于工程实现细节）。
+
+因此建议的实现顺序（我们可以自己做，只需 MThreads 确认 API 语义）：
+
+1. `qwen_grouped_mm.py`：把 `GroupedMLP` 的专家 GEMM 换成 `torch._grouped_mm`，`offs` 由设备端 `local_map.sum(0, dtype=int32)` 的 `cumsum` 给出（**去掉一次主机同步**）。
+2. 同一补丁里把 `dispatch_postprocess` 的 `num_out_tokens` 改为静态上界（去掉第二次同步），并在步末用一次异步校验 `total <= upper`（不在关键路径上）。
+3. A/B 判据：步时 83 → 目标 ≤ 70 s；loss 轨迹与基线一致（10 步 0.437 → 0.011）。
 ## 3. 预期收益（实测外推）
 
 | 项 | 数值 |
