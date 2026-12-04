@@ -374,6 +374,17 @@ PY
         sed -i 's/^export PYTHONUNBUFFERED=1$/export PYTHONUNBUFFERED=1\nexport QWEN_DDP_BUCKET_SIZE=160000000\nexport QWEN_ACE_GRAD=1\nexport QWEN_GRAD_COPY=0/' "$train"
 
     fi
+    # PAD_MOE=1: capacity-padded MoE dispatch (qwen_pad_moe.py). The experts run on a layout whose
+    # per-expert sizes are known on the host from the previous call, so TE keeps its grouped GEMM
+    # and the per-layer tokens_per_expert host sync disappears (measured gain: 12.2 ms per layer,
+    # cost: a few percent extra GEMM work plus the padded permutation).
+    if [[ "${PAD_MOE:-0}" == 1 ]]; then
+        cp "$src"/qwen_pad_moe.py "$dir/project/scripts/qwen_pad_moe.py"
+        sed -i 's/^    install_windowed_moe()$/    install_windowed_moe()\n    from qwen_pad_moe import install as install_pad_moe\n    install_pad_moe()/' "$dir/project/scripts/sft_main.py"
+        grep -q "install_pad_moe" "$dir/project/scripts/sft_main.py" || { echo "PAD_MOE import did not apply" >&2; exit 2; }
+        sed -i "s/^export PYTHONUNBUFFERED=1$/export PYTHONUNBUFFERED=1\nexport QWEN_PAD_MOE=1\nexport QWEN_PAD_MOE_MEMLOG=1/" "$dir/project/scripts/run_train_megatron.sh"
+        grep -q "QWEN_PAD_MOE=1" "$dir/project/scripts/run_train_megatron.sh" || { echo "PAD_MOE env did not apply" >&2; exit 2; }
+    fi
 # DEV_MOE=1: remove the per-layer tokens_per_expert host sync. Counts stay on the device, the
 # fused permute gets a static upper bound, and the expert GEMMs run through torch._grouped_mm
 # with a device-side cumulative offset (see source/qwen_dev_moe.py; single-GPU equivalence and
