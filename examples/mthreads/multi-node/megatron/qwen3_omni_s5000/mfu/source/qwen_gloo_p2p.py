@@ -121,6 +121,19 @@ def _staged_irecv(tensor, src):
                       f"irecv {tuple(tensor.shape)} {tensor.dtype} <- rank {src}")
 
 
+def install_faulthandler():
+    """Dump every thread's stack on SIGUSR1 (QWEN_FAULTHANDLER=1), for hangs in collectives."""
+    if os.environ.get("QWEN_FAULTHANDLER", "0") != "1":
+        return
+    try:
+        import faulthandler
+        import signal
+
+        faulthandler.register(signal.SIGUSR1, all_threads=True)
+        print("QWEN_FAULTHANDLER armed on SIGUSR1", flush=True)
+    except Exception as exc:  # noqa: BLE001
+        print(f"QWEN_FAULTHANDLER not armed: {exc}", flush=True)
+
 def _p2p_ops(*, tensor_send_prev, tensor_recv_prev, tensor_send_next, tensor_recv_next, group, prev_pipeline_rank, next_pipeline_rank):
     # Megatron 0.19's _communicate builds `reqs = []` when batch_p2p_comm is set and
     # `reqs = {}` otherwise, then requires the return value to have the same shape
