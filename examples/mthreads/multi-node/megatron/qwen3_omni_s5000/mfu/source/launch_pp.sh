@@ -397,9 +397,17 @@ fi
             sed -i "s/^export PYTHONUNBUFFERED=1$/export PYTHONUNBUFFERED=1\nexport QWEN_GLOO_DEBUG=1/" "$dir/project/scripts/run_train_megatron.sh"
             grep -q "QWEN_GLOO_DEBUG=1" "$dir/project/scripts/run_train_megatron.sh" || { echo "P2P_DEBUG env did not apply" >&2; exit 2; }
         fi
+        if [[ -n "${P2P_RING:-}" ]]; then
+            sed -i "s/^export PYTHONUNBUFFERED=1$/export PYTHONUNBUFFERED=1\nexport QWEN_TCP_RING=${P2P_RING}\nexport QWEN_TCP_DEV_RING=${P2P_DEV_RING:-2}/" "$dir/project/scripts/run_train_megatron.sh"
+            grep -q "QWEN_TCP_RING=${P2P_RING}" "$dir/project/scripts/run_train_megatron.sh" || { echo "P2P_RING env did not apply" >&2; exit 2; }
+        fi
         if [[ "${FAULTHANDLER:-0}" == 1 ]]; then
             sed -i "s/^export PYTHONUNBUFFERED=1$/export PYTHONUNBUFFERED=1\nexport QWEN_FAULTHANDLER=1/" "$dir/project/scripts/run_train_megatron.sh"
             grep -q "QWEN_FAULTHANDLER=1" "$dir/project/scripts/run_train_megatron.sh" || { echo "FAULTHANDLER env did not apply" >&2; exit 2; }
+        fi
+        if [[ -n "${P2P_RING:-}" ]]; then
+            sed -i "s/^export PYTHONUNBUFFERED=1$/export PYTHONUNBUFFERED=1\nexport QWEN_TCP_RING=${P2P_RING}\nexport QWEN_TCP_DEV_RING=${P2P_DEV_RING:-2}/" "$dir/project/scripts/run_train_megatron.sh"
+            grep -q "QWEN_TCP_RING=${P2P_RING}" "$dir/project/scripts/run_train_megatron.sh" || { echo "P2P_RING env did not apply" >&2; exit 2; }
         fi
         if [[ "${FAULTHANDLER:-0}" == 1 ]]; then
             sed -i "s/^export PYTHONUNBUFFERED=1$/export PYTHONUNBUFFERED=1\nexport QWEN_FAULTHANDLER=1/" "$dir/project/scripts/run_train_megatron.sh"

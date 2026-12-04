@@ -83,7 +83,10 @@ class _Peer:
     ring so the main thread only pays a fast device-to-device copy in wait_recv.
     Per micro-batch that used to block the bottleneck stage for ~30-40 ms."""
 
-    def __init__(self, rank, send_sock, recv_sock, ctrl_send_sock, ctrl_recv_sock, ring=4, dev_ring=2):
+    def __init__(self, rank, send_sock, recv_sock, ctrl_send_sock, ctrl_recv_sock,
+                 ring=None, dev_ring=None):
+        ring = ring or int(os.environ.get("QWEN_TCP_RING", "4"))
+        dev_ring = dev_ring or int(os.environ.get("QWEN_TCP_DEV_RING", "2"))
         self.rank = rank
         self.send_sock = send_sock
         self.recv_sock = recv_sock
