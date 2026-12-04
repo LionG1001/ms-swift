@@ -21,7 +21,7 @@ MFU 口径：`全局 batch × 250.64 TFLOP ÷ (稳态步时 × 卡数 × 460 TFL
 - 共享盘：两台机同一绝对路径，默认 `/mnt/his_test/shanzhiyu/qwen_omni_repro_20261201`，用 `QWEN_ROOT` 覆盖。其下放模型与数据（见下）。
 - 模型：[Qwen/Qwen3-Omni-30B-A3B-Instruct](https://huggingface.co/Qwen/Qwen3-Omni-30B-A3B-Instruct)，目录需含 `model.safetensors.index.json`（示例：`$QWEN_ROOT/models/Qwen3-Omni-30B-A3B-Instruct`）。
 - 数据：基准吞吐 fixture 用 `prepare-inputs.sh` 生成（192 行合成样本 + `manifest.json` + `train.jsonl`）；真实数据用 `source/prepare_qwen_data.py` 转换，格式说明见 `docs/GUIDE.md` §4。
-- 依赖（**硬性**）：`deps/` 里只有自研模块（`ace_alltoall.py`、`patch_megatron_logits.py`、`flops_mbu.py`）。**`qwen-omni-utils >= 0.0.9`（swift 加载 Qwen3-Omni 必需）及 `librosa`/`audioread`/`pooch` 不在仓库里，必须自行放进 `deps/`**：`pip install --target ./deps "qwen-omni-utils>=0.0.9" librosa audioread pooch`。训练脚本启动时检查不到会尝试 `pip install`，**离线集群上会直接失败**（imgtest5 的翻车点）。容器里 `PYTHONPATH` 含 `deps/`。
+- 依赖（**硬性**）：`deps/` 里只有自研模块（`ace_alltoall.py`、`patch_megatron_logits.py`、`flops_mbu.py`）。**`qwen-omni-utils >= 0.0.9`（swift 加载 Qwen3-Omni 必需）及 `librosa`/`audioread`/`pooch` 不在仓库里，必须自行放进 `deps/`**：在有外网且有训练镜像的机器上跑 `bash fetch_deps.sh . && bash trim_deps_in_image.sh .`（第二步不能省：`pip --target` 会把 numpy 等整包拖进来覆盖镜像的栈）。训练脚本启动时检查不到会尝试 `pip install`，**离线集群上会直接失败**（imgtest5 的翻车点）。容器里 `PYTHONPATH` 含 `deps/`。
 
 ```bash
 export QWEN_ROOT=/workspace/qwen3omni          # 共享盘根目录（两台一致）

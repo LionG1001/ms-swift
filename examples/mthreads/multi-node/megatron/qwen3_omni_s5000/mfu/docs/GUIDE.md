@@ -42,9 +42,13 @@ qwen_omni_mfu_docs_20261203.tar.gz            （项目共享/20261201/，NFS bu
 **唯一的硬性第三方依赖（仓库里没有、必须自己放进 `deps/`）**：`qwen-omni-utils >= 0.0.9`（swift 加载 Qwen3-Omni 模板必需）及其音频依赖 `librosa`、`audioread`、`pooch`。训练脚本启动时会检查 `qwen_omni_utils`，找不到就 `pip install`（`base/scripts/run_train_megatron.sh:80`）——**离线集群上这一步会直接失败**（imgtest5 的翻车点）。在任一有外网的机器上执行，然后把整个 `deps/` 一起带走：
 
 ```bash
-pip install --target ./deps "qwen-omni-utils>=0.0.9" librosa audioread pooch
-ls deps/qwen_omni_utils-*.dist-info     # 必须存在
+# 在有外网、且有训练镜像的机器上（用 fetch_deps.sh，两步都要）：
+bash fetch_deps.sh .          # pip install --target deps/ ...
+bash trim_deps_in_image.sh .  # 删掉镜像已有的包，只留 qwen_omni_utils / librosa / audioread / pooch
+ls deps/qwen_omni_utils-*.dist-info     # 必须存在；deps/ 里不应再有 numpy/scipy/pillow
 ```
+
+**为什么要裁剪**：`pip install --target` 会把整个依赖闭包（numpy 2.5、scipy 1.18、pillow 13…）都拖进 `deps/`，而 `deps/` 在 `PYTHONPATH` 最前面，会**覆盖镜像里的 numpy 1.26.1 等运行时栈**。实测裁剪后 `deps/` 只剩 4 个 dist-info，import 时 numpy 回到镜像的 1.26.1。
 
 `deps/` 里的 `ace_alltoall.py`、`patch_megatron_logits.py`、`flops_mbu.py` 是自研模块，已在仓库中。
 
@@ -114,11 +118,14 @@ cat $WORK/fixtures/qwen/manifest.json   # seq_len=8192 audio_tokens=7282 audio_f
 两台机都执行，**node 1 先，node 0 几秒后**（node 0 负责在共享目录 stage 试验，node 1 等 `source.sha256`）：
 
 ```bash
-WORK=/shared/qwen MODEL_DIR=$WORK/models/Qwen3-Omni-30B-A3B-Instruct DATA_DIR=$WORK/fixtures/qwen \
-MODE=pp NNODE=2 TRIAL=run_$(date +%m%d_%H%M) MASTER_ADDR=<node0-ip> PORT=29870
-# node 1（10.121.32.17）
+WORK=/shared/qwen MODEL_DIR=$WORK/models/Qwen3-Omni-30B-A3B-Instruct DATA_DIR=$WORK/fixtures/qwen
+MODE=pp NNODE=2 MASTER_ADDR=<node0-ip> PORT=29870
+# 两台机必须用【完全相同】的 TRIAL：不要在各自主机上都跑 $(date)——两台机时钟差一分钟就会 stage 出
+# 两个不同的目录、永远会合不了（2026-12-04 验证时踩到）。先定好名字再分别启动：
+export TRIAL=run_1204_a
+# node 1 先（10.121.32.17）
 NODE_RANK=1 bash run_node.sh
-# node 0（10.121.32.16）
+# node 0 几秒后（10.121.32.16）
 NODE_RANK=0 bash run_node.sh
 ```
 
@@ -132,6 +139,7 @@ NODE_RANK=0 bash run_node.sh
 - 步时：`grep 's5000_metrics\] step=' …/train.node0.log`，取第 6–10 步均值。
 - 计算：`MFU = 全局 batch × 250.64 / (均步时 × 卡数 × 460) × 100%`，双机 m=64 全局 512。
 - 预期：双机 82 ± 2 s（21.2%），单机 3.46 s（15.7%）。同时段 A/A 噪声 ±0.5%，跨时段 ±2%。
+- **已按本 GUIDE 从零验证过一次（2026-12-04）**：只用本目录脚本 + 全新空 `WORK`（合成音频 → `prepare_qwen_data.py` → 从仓库目录 `docker build` 的镜像）→ 双机 10 步退出 0，稳态 **85.61 s → 20.37%**，与同时段对照（84.44 s）差 +1.4%，在噪声内；manifest 四个数字（8192 / 7282 / 56009 / 907）与报告一致。验证脚本：`fetch_deps.sh`、`trim_deps_in_image.sh`（根目录）。
 - 数值门：loss 从 ~0.44 下降到 ~0.01（10 步，基准 fixture）；第 1 步出现 NaN 多为传输竞态/配置错误，重起并检查 §7。
 
 ## 7. 排错
@@ -139,6 +147,8 @@ NODE_RANK=0 bash run_node.sh
 | 现象 | 原因 | 处理 |
 | --- | --- | --- |
 | 容器一启动就退出，日志 `model missing` / `data missing` | 挂载布局不对 | 模型在 `/repro/models/Qwen3-Omni-30B-A3B-Instruct`，数据在 `/repro/fixtures/qwen`（或传 `MODEL_DIR`/`DATA_DIR`） |
+| 两台机容器都起了但一直等不到第 1 步、`WORK/trials/` 下出现**两个**不同 trial 目录 | 两台机 `TRIAL` 不一致（各自主机上 `$(date)` 差了一分钟） | 两台机用同一个 `TRIAL`（先 `export` 再启动），删掉多余目录重跑 |
+| 进容器后 numpy/scipy 版本和镜像不一样，或 import 报 ABI 错误 | `deps/` 里残留了 `pip --target` 拖进来的 numpy 等 | 跑 `trim_deps_in_image.sh`，只留 4 个包 |
 | `test ! -e` 失败 / `source.sha256` 不出现 | 同名 trial 目录已存在 | 换 `TRIAL` 名，或 `mv WORK/trials/<TRIAL>` 改名（容器写过的文件 rm 不掉） |
 | 启动卡在 pip 重试 | 镜像 BASH_ENV 的 `install qwen-omni-utils` 无外网 | 正常，等几分钟自动继续；有外网则秒过 |
 | `mesh timeout … retry` | TCP 建连偶发 | 自动换端口重试，≤3 分钟；连续失败检查 `PORT+200..207` 是否被占 |
