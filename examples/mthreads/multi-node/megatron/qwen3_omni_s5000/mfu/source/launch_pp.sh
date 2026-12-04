@@ -198,6 +198,36 @@ PY
         fi
         grep -q "export ENABLE_ZERO_BUBBLE=1" "$dir/project/scripts/run_train_megatron.sh" || { echo "ENABLE_ZERO_BUBBLE export did not apply" >&2; exit 2; }
     fi
+    # TE_FUSER=1: switch the MoE experts to TransformerEngine's OperationFuser path with a
+    # single stacked grouped weight (--moe_single_grouped_weight). Two reasons: (a) the fused
+    # path issues far fewer kernels per layer; (b) stacked [G, out, in] weights are what
+    # torch._grouped_mm needs (TE's default layout is one parameter per expert, weight0..weightN,
+    # which cannot be passed to a batched GEMM without a per-step 500 MB copy).
+    if [[ "${TE_FUSER:-0}" == 1 ]]; then
+        python3 - "$dir/project/scripts/run_train_megatron.sh" <<'PY'
+import json
+import re
+import sys
+
+path = sys.argv[1]
+text = open(path).read()
+want = {"use_transformer_engine_op_fuser": True, "moe_single_grouped_weight": True}
+m = re.search(r"--megatron_extra_kwargs '([^']*)'", text)
+if m:
+    cfg = json.loads(m.group(1))
+    cfg.update(want)
+    text = text[:m.start(1)] + json.dumps(cfg) + text[m.end(1):]
+else:
+    text = text.replace(
+        "  --moe_grouped_gemm true \\",
+        "  --moe_grouped_gemm true \\\n  --megatron_extra_kwargs '" + json.dumps(want) + "' \\",
+        1,
+    )
+open(path, "w").write(text)
+PY
+        grep -q "moe_single_grouped_weight" "$dir/project/scripts/run_train_megatron.sh" || { echo "TE_FUSER insert did not apply" >&2; exit 2; }
+        grep -q "use_transformer_engine_op_fuser" "$dir/project/scripts/run_train_megatron.sh" || { echo "op fuser insert did not apply" >&2; exit 2; }
+    fi
     # TITAN_PATCH=1: import musa_titan.megatron without changing anything else. That module
     # installs the MUSA-specific Megatron patches for core_v0.19.0 (fused bias+swiglu,
     # dot_product_attention, rotary, linear_with_grad_accumulation_and_async_allreduce,
