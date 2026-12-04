@@ -392,6 +392,10 @@ fi
             sed -i "s/^export PYTHONUNBUFFERED=1$/export PYTHONUNBUFFERED=1\nexport QWEN_P2P_DICT=1/" "$dir/project/scripts/run_train_megatron.sh"
         fi
         grep -q "QWEN_P2P_DICT=1" "$dir/project/scripts/run_train_megatron.sh" || { echo "P2P_DICT env did not apply" >&2; exit 2; }
+        if [[ "${P2P_DEBUG:-0}" == 1 ]]; then
+            sed -i "s/^export PYTHONUNBUFFERED=1$/export PYTHONUNBUFFERED=1\nexport QWEN_GLOO_DEBUG=1/" "$dir/project/scripts/run_train_megatron.sh"
+            grep -q "QWEN_GLOO_DEBUG=1" "$dir/project/scripts/run_train_megatron.sh" || { echo "P2P_DEBUG env did not apply" >&2; exit 2; }
+        fi
     fi
     # PERMUTE_FUSION=0 turns off TE's fused MoE permute (crashes on this TE/MUSA build with the alltoall dispatcher).
     if [[ "${PERMUTE_FUSION:-1}" == 0 ]]; then

@@ -141,3 +141,14 @@ m_splits: Union[List[int], torch.Tensor]  # 传 tensor 时，走 kernel 内的 d
 | titan MUSA 内核补丁组 / `USE_MUSA_MOE` | 中性（84.6 / 85.2 s vs 对照 84.4 s） |
 | 容量填充（`moe_pad_expert_input_to_capacity`） | 只在 A2A/flex 分发器实现，而 A2A 路径本身慢 25%，绕不通 |
 | 更多 dataloader worker | 更慢（+4%） |
+
+## 7. 实测补充（12/04）：为什么必须由 TE 改，而不是我们自己写 kernel
+
+| 事实 | 数据 | 含义 |
+| --- | --- | --- |
+| TE `GroupedLinear` 的实际算力 | fc1 形状（65536 行 × K2048 × N1536）**1.56 ms = 264 TFLOP/s** | 内核本身很好（峰值的 57%），不是性能问题所在 |
+| `torch._grouped_mm`（设备 offsets + 自带 autograd） | 空队列主机 0.41 ms；**深队列 67 ms** | 它内部仍要读分段信息 → 自己就是一次主机同步，绕不过去 |
+| Triton 自写分组 GEMM（朴素实现） | **5 TFLOP/s（84 ms）**，且分块跨越专家段时结果错 | 要追平 TE 需要 padding 对齐的分段 + 专门的 tiling，属一天以上的工程量，且上限也只是 TE 的水平 |
+| Triton 分组 wgrad（变长分段） | 1.74 ms vs 逐专家 mublas 4.84 ms | 唯一自研能赢的一项（分组收缩），但前向/dgrad 替不掉 TE |
+
+**结论**：正确的最小改动是让 TE 的 `_GroupedLinear` 前向/反向接受**设备端 `m_splits`**（内部用设备端 cumsum 得到的偏移，而不是 `torch.split`），这样 TE 自己的 264 TFLOP/s 内核不动，只把"读分段大小"从左到右从主机挪到设备。改动位置已在 §2.5 列出。
