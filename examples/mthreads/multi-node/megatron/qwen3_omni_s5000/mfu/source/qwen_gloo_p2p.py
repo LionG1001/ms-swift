@@ -137,9 +137,21 @@ def _p2p_ops(*, tensor_send_prev, tensor_recv_prev, tensor_send_next, tensor_rec
     if tensor_recv_next is not None:
         next_reqs.append(_staged_irecv(tensor_recv_next, next_pipeline_rank))
     if os.environ.get("QWEN_P2P_DICT", "0") == "1":
-        # Megatron iterates reqs.values() and calls .wait() on each value, so each direction
-        # must be a single handle (it may cover a send and a recv).
-        return {"prev": _HandleSet(prev_reqs), "next": _HandleSet(next_reqs)}
+        # --batch_p2p_comm false (interleaved virtual pipeline / --overlap_p2p_comm) makes
+        # Megatron's _communicate build `reqs = {}` and `reqs.update(p2p_reqs)`, and the
+        # interleaved schedule then pops handles by operation name:
+        # recv_prev / send_next in the forward path, send_prev / recv_next in the backward path
+        # (schedules.py:1584-2018). Each value must be a single object with .wait().
+        reqs = {}
+        if tensor_send_next is not None:
+            reqs["send_next"] = _staged_isend(tensor_send_next, next_pipeline_rank)
+        if tensor_recv_prev is not None:
+            reqs["recv_prev"] = _staged_irecv(tensor_recv_prev, prev_pipeline_rank)
+        if tensor_send_prev is not None:
+            reqs["send_prev"] = _staged_isend(tensor_send_prev, prev_pipeline_rank)
+        if tensor_recv_next is not None:
+            reqs["recv_next"] = _staged_irecv(tensor_recv_next, next_pipeline_rank)
+        return reqs
     return prev_reqs + next_reqs
 
 

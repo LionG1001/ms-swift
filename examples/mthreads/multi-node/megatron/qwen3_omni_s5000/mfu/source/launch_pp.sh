@@ -384,6 +384,15 @@ if [[ "${DEV_MOE:-0}" == 1 ]]; then
     sed -i "s/^export PYTHONUNBUFFERED=1$/export PYTHONUNBUFFERED=1\nexport QWEN_DEV_MOE=1\nexport QWEN_DEV_MOE_SLACK=${SLACK:-1.00}\nexport QWEN_DEV_MOE_MARGIN=2048\nexport QWEN_DEV_MOE_MEMLOG=1\nexport QWEN_DEV_MOE_TIMERS=${TIMERS:-0}\nexport QWEN_DEV_MOE_ANOMALY=${ANOMALY:-0}\nexport PYTORCH_MUSA_ALLOC_CONF=expandable_segments:True/" "$dir/project/scripts/run_train_megatron.sh"
     grep -q "QWEN_DEV_MOE=1" "$dir/project/scripts/run_train_megatron.sh" || { echo "DEV_MOE env did not apply" >&2; exit 2; }
 fi
+    # P2P_DICT=1: make the p2p patch return Megatron's per-operation dict shape
+    # {send_next, recv_prev, send_prev, recv_next}. Required by --batch_p2p_comm false, which the
+    # interleaved virtual-pipeline layout forces; the schedule pops handles by those names.
+    if [[ "${P2P_DICT:-0}" == 1 ]]; then
+        if ! grep -q "QWEN_P2P_DICT=1" "$dir/project/scripts/run_train_megatron.sh"; then
+            sed -i "s/^export PYTHONUNBUFFERED=1$/export PYTHONUNBUFFERED=1\nexport QWEN_P2P_DICT=1/" "$dir/project/scripts/run_train_megatron.sh"
+        fi
+        grep -q "QWEN_P2P_DICT=1" "$dir/project/scripts/run_train_megatron.sh" || { echo "P2P_DICT env did not apply" >&2; exit 2; }
+    fi
     # PERMUTE_FUSION=0 turns off TE's fused MoE permute (crashes on this TE/MUSA build with the alltoall dispatcher).
     if [[ "${PERMUTE_FUSION:-1}" == 0 ]]; then
         sed -i 's/--moe_permute_fusion true/--moe_permute_fusion false/' "$train"
