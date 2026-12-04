@@ -15,7 +15,7 @@
 #            --security-opt seccomp=unconfined (SECCOMP=default to keep Docker's profile)
 set -euo pipefail
 : "${WORK:?}" "${TRIAL:?}" "${MODE:?}" "${NODE_RANK:?}" "${MASTER_ADDR:?}" "${PORT:?}"
-NNODE="${NNODE:-1}"; IMAGE="${IMAGE:-dockerhub.kubekey.local/his-test/qwen-omni-mfu:v2.2.0-20261203}"
+NNODE="${NNODE:-1}"; IMAGE="${IMAGE:-registry.mthreads.com/mcconline/training-suite:v2.2.2}"   # override with the delivered temp image (IMAGE.md section 1)
 DEV="${DEVICES:-0,1,2,3,4,5,6,7}"
 n=$(awk -F, '{print NF}' <<<"$DEV"); logical=$(seq -s, 0 $((n - 1)))
 [[ "$WORK" = /* ]] || { echo "WORK must be absolute" >&2; exit 2; }

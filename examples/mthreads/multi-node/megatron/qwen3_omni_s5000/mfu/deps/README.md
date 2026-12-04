@@ -9,7 +9,7 @@
 | `flops_mbu.py` | 每条序列的有效 FLOPs（MFU 分子）与 MBU 计算 |
 | `patch_moe_a2a_overlap.py` | A2A 分发器的 overlap 补丁（实测不可用，保留作对照） |
 
-第三方依赖不在本目录，用镜像自带的，或安装后放进来：
+**以下第三方依赖是硬性的、且不在本 git 目录里**（镜像 `/opt/qwen-omni-mfu/deps/` 里有，但只用仓库目录重建镜像时必须自己装）：
 
 ```bash
 pip install --target ./deps qwen-omni-utils librosa audioread pooch

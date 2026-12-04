@@ -24,7 +24,7 @@ MFU = 全局 batch × 250.64 TFLOP ÷（第 6–10 步均步时 × 卡数 × 460
 
 ## 2. 拉代码与镜像
 
-### 2.1 交付包
+### 2.1 目录（ms-swift 仓库 examples/mthreads/multi-node/megatron/qwen3_omni_s5000/mfu/）
 
 ```
 qwen_omni_mfu_docs_20261203.tar.gz            （项目共享/20261201/，NFS bundle/qwen_omni_mfu_docs_20261203/）
@@ -37,7 +37,18 @@ qwen_omni_mfu_docs_20261203.tar.gz            （项目共享/20261201/，NFS bu
 └── evidence/                                 ← 关键 A/B 试验全现场 + 配对 JSON + 探针日志 + 镜像验证运行
 ```
 
-下文 `IMAGE` 指临时镜像完整地址（见 `IMAGE.md` §1）。
+**只需要三样东西就能复现**：本目录的脚本（`source/`、`base/scripts/`、`deps/`、`run_node.sh`、`launch.sh`、`Dockerfile`）+ 本 GUIDE + `IMAGE.md`。`docs/` 里其余文件（报告、实验记录、教案）和 `evidence/` 只是证据，**不是运行依赖**。
+
+**唯一的硬性第三方依赖（仓库里没有、必须自己放进 `deps/`）**：`qwen-omni-utils >= 0.0.9`（swift 加载 Qwen3-Omni 模板必需）及其音频依赖 `librosa`、`audioread`、`pooch`。训练脚本启动时会检查 `qwen_omni_utils`，找不到就 `pip install`（`base/scripts/run_train_megatron.sh:80`）——**离线集群上这一步会直接失败**（imgtest5 的翻车点）。在任一有外网的机器上执行，然后把整个 `deps/` 一起带走：
+
+```bash
+pip install --target ./deps "qwen-omni-utils>=0.0.9" librosa audioread pooch
+ls deps/qwen_omni_utils-*.dist-info     # 必须存在
+```
+
+`deps/` 里的 `ace_alltoall.py`、`patch_megatron_logits.py`、`flops_mbu.py` 是自研模块，已在仓库中。
+
+下文 `IMAGE` 指镜像地址：正式交付的临时镜像见 `IMAGE.md` §1（推送后各节点 `docker pull`）；`run_node.sh` 的默认值是基底 `registry.mthreads.com/mcconline/training-suite:v2.2.2`，**用它只能跑方式 B（宿主机直跑启动器），方式 A 必须显式传 `IMAGE=<含 /opt/qwen-omni-mfu 的镜像>`**。
 
 ### 2.2 构建镜像（任何有外网的 docker 主机，约 4 分钟；已构建并打 tag 的正式镜像见 `IMAGE.md` §2 推送）
 
@@ -73,7 +84,7 @@ docker run --rm --runtime=mthreads -e MTHREADS_VISIBLE_DEVICES=0 -e MUSA_VISIBLE
 
 ### 4.1 MFU 基准 fixture（复现报告里的数字用这个）
 
-一条 16 kHz 单声道 PCM 语音，用 Swift 的 `qwen3_omni` 模板编码成 **音频 7282 token + 文本，打包 8192，监督 907 token**，重复 192 行：
+一条 16 kHz / 16 bit / 单声道 PCM 语音（**任意长度即可**，脚本会把它重复到 56009 mel 帧；实验用的是一段 75 s 的语音，文件不在包里——用 `source/make_synthetic_wav.py OUT.wav 560` 可生成一段合成语音，或放任意 16 kHz 单声道 wav），用 Swift 的 `qwen3_omni` 模板编码成 **音频 7282 token + 文本，打包 8192，监督 907 token**，重复 192 行：
 
 ```bash
 docker run --rm --runtime=mthreads -e MTHREADS_VISIBLE_DEVICES=0 -e MUSA_VISIBLE_DEVICES=0 \
@@ -81,7 +92,7 @@ docker run --rm --runtime=mthreads -e MTHREADS_VISIBLE_DEVICES=0 -e MUSA_VISIBLE
   --entrypoint bash <image> -c '
 python /opt/qwen-omni-mfu/source/ensure_chat_template.py /repro/models/Qwen3-Omni-30B-A3B-Instruct
 python /opt/qwen-omni-mfu/source/prepare_qwen_data.py --model /repro/models/Qwen3-Omni-30B-A3B-Instruct \
-    --source /repro/fixtures_src/speech_16k_mono.wav --output /repro/fixtures/qwen --rows 192'
+    --source /repro/fixtures_src/speech_16k_mono.wav --output /repro/fixtures/qwen --rows 192'   # 源 wav 由你准备，见上
 ls -la $WORK/fixtures/qwen      # manifest.json  train.jsonl  speech_7282.wav
 cat $WORK/fixtures/qwen/manifest.json   # seq_len=8192 audio_tokens=7282 audio_frames=5600 supervised_tokens=907
 ```
