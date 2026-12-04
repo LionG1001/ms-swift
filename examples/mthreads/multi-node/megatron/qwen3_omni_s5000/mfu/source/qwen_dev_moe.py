@@ -22,6 +22,7 @@ or a gradient.
 Enable with QWEN_DEV_MOE=1; otherwise the stock TE path is used unchanged.
 """
 import os
+import time
 
 import torch
 import triton
@@ -124,6 +125,9 @@ _DEV_MOE_STATS = {}
 _MEMLOG = os.environ.get("QWEN_DEV_MOE_MEMLOG", "0") == "1"
 
 
+_TIMERS = {"stack": 0.0, "fc1": 0.0, "mask": 0.0, "act": 0.0, "fc2": 0.0, "n": 0}
+
+
 def _dev_forward(self, x, counts):
     if _MEMLOG:
         _DEV_MOE_STATS["calls"] = _DEV_MOE_STATS.get("calls", 0) + 1
@@ -135,16 +139,67 @@ def _dev_forward(self, x, counts):
                 f"reserved={torch.musa.memory_reserved() / 2**30:.2f} GiB",
                 flush=True,
             )
+    timed = os.environ.get("QWEN_DEV_MOE_TIMERS", "0") == "1"
+    # Keep TE's per-expert parameters: they are the ones the DDP gradient buckets and the optimizer
+    # know about. Replacing them with a single folded parameter (the r104-r121 design) leaves the new
+    # parameter without DDP hooks, so its grads never reach main_grad and the bucket norm comes out
+    # NaN (r122-r125). Stacking per call costs a ~200 MB copy per GEMM and the stacked tensor is
+    # kept for backward, which the stage-0 MoE recompute window now pays for.
+    t0 = time.perf_counter() if timed else 0.0
+    w1 = torch.stack([p for p in self.linear_fc1.parameters()], dim=0)
+    t1 = time.perf_counter() if timed else 0.0
+    w2 = torch.stack([p for p in self.linear_fc2.parameters()], dim=0)
+    t2 = time.perf_counter() if timed else 0.0
     offs = torch.cumsum(counts, dim=0).to(torch.int32)
-    h = torch._grouped_mm(x, self.linear_fc1.weight, offs=offs)
+    h = torch._grouped_mm(x, w1.transpose(1, 2), offs=offs)
+    t3 = time.perf_counter() if timed else 0.0
+    # Rows past the real pair count are never written by the grouped GEMM (and the permute's tail
+    # is uninitialised), so they can hold NaNs. SwiGLU's backward multiplies its input gradient by
+    # silu(gate), and 0 * NaN = NaN would poison the weight gradients (r122: NaN grad norm at
+    # iteration 0), so zero the invalid rows before the activation.
+    total = counts.sum()
+    valid = (torch.arange(h.shape[0], device=h.device) < total).unsqueeze(-1)
+    h = torch.where(valid, h, h.new_zeros(()))
+    t4 = time.perf_counter() if timed else 0.0
     up, gate = h.chunk(2, dim=-1)                      # Megatron SwiGLU: up * silu(gate)
     act = up * torch.nn.functional.silu(gate)
-    out = torch._grouped_mm(act, self.linear_fc2.weight, offs=offs)
+    act = torch.where(valid, act, act.new_zeros(()))
+    t5 = time.perf_counter() if timed else 0.0
+    out = torch._grouped_mm(act, w2.transpose(1, 2), offs=offs)
+    if timed:
+        t6 = time.perf_counter()
+        _TIMERS["stack"] += t1 - t0 + t2 - t1
+        _TIMERS["fc1"] += t3 - t2
+        _TIMERS["mask"] += t4 - t3
+        _TIMERS["act"] += t5 - t4
+        _TIMERS["fc2"] += t6 - t5
+        _TIMERS["n"] += 1
+        if _TIMERS["n"] % 240 == 0:
+            n = _TIMERS["n"]
+            print(
+                "QWEN_DEV_MOE timers (avg ms): "
+                f"stack={_TIMERS['stack'] / n * 1e3:.2f} fc1={_TIMERS['fc1'] / n * 1e3:.2f} "
+                f"mask={_TIMERS['mask'] / n * 1e3:.2f} act={_TIMERS['act'] / n * 1e3:.2f} "
+                f"fc2={_TIMERS['fc2'] / n * 1e3:.2f} calls={n}",
+                flush=True,
+            )
     return out, None
 
 def install():
     if os.environ.get("QWEN_DEV_MOE", "0") != "1":
         return
+    if os.environ.get("QWEN_DEV_MOE_ANOMALY", "0") == "1":
+        torch.autograd.set_detect_anomaly(True)
+        print("QWEN_DEV_MOE: autograd anomaly detection ON", flush=True)
+    if os.environ.get("QWEN_DEV_MOE_NANCHECK", "0") == "1":
+        def _nan_hook(name):
+            def hook(module, grad_input, grad_output):
+                for i, g in enumerate(grad_output):
+                    if g is not None and not torch.isfinite(g).all():
+                        print(f"QWEN_DEV_MOE NaNCHECK: {name} grad_output[{i}] not finite", flush=True)
+                        return
+            return hook
+        print("QWEN_DEV_MOE: NaN hooks ON", flush=True)
     from megatron.core.transformer.moe import experts, token_dispatcher
 
     original_forward = experts.TEGroupedMLP.forward
@@ -200,6 +255,8 @@ def install():
 
         def load_weights(self, models, model_dir, *args, **kwargs):
             result = original_load_weights(self, models, model_dir, *args, **kwargs)
+            if os.environ.get("QWEN_DEV_MOE_REPACK", "0") != "1":
+                return result
             try:
                 _repack_all_moe_experts(models)
                 if os.environ.get("RANK", "0") == "0":
@@ -278,6 +335,12 @@ def install():
             hidden_states, self.local_map, probs=local_probs,
             num_out_tokens=upper, fused=True,
         )
+        # The permute writes only the real pair rows; the rest of the output (and of the permuted
+        # probabilities) is uninitialised and can contain NaNs. Mask both so any downstream use of
+        # the full tensors (statistics, logging, sums) stays finite.
+        valid = torch.arange(upper, device=hidden.device) < total_dev
+        if local_probs is not None:
+            local_probs = torch.where(valid, local_probs, local_probs.new_zeros(()))
         self.local_probs = local_probs
         self.reversed_local_input_permutation_mapping = mapping
         self.routing_map = None

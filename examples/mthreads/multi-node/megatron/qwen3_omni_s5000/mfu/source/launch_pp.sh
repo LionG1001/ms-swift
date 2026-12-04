@@ -381,7 +381,7 @@ if [[ "${DEV_MOE:-0}" == 1 ]]; then
     cp "$src"/qwen_dev_moe.py "$dir/project/scripts/qwen_dev_moe.py"
     sed -i 's/^    install_windowed_moe()$/    install_windowed_moe()\n    from qwen_dev_moe import install as install_dev_moe\n    install_dev_moe()/' "$dir/project/scripts/sft_main.py"
     grep -q "install_dev_moe" "$dir/project/scripts/sft_main.py" || { echo "DEV_MOE import did not apply" >&2; exit 2; }
-    sed -i "s/^export PYTHONUNBUFFERED=1$/export PYTHONUNBUFFERED=1\nexport QWEN_DEV_MOE=1\nexport QWEN_DEV_MOE_SLACK=${SLACK:-1.00}\nexport QWEN_DEV_MOE_MARGIN=2048\nexport QWEN_DEV_MOE_MEMLOG=1\nexport PYTORCH_MUSA_ALLOC_CONF=expandable_segments:True/" "$dir/project/scripts/run_train_megatron.sh"
+    sed -i "s/^export PYTHONUNBUFFERED=1$/export PYTHONUNBUFFERED=1\nexport QWEN_DEV_MOE=1\nexport QWEN_DEV_MOE_SLACK=${SLACK:-1.00}\nexport QWEN_DEV_MOE_MARGIN=2048\nexport QWEN_DEV_MOE_MEMLOG=1\nexport QWEN_DEV_MOE_TIMERS=${TIMERS:-0}\nexport QWEN_DEV_MOE_ANOMALY=${ANOMALY:-0}\nexport PYTORCH_MUSA_ALLOC_CONF=expandable_segments:True/" "$dir/project/scripts/run_train_megatron.sh"
     grep -q "QWEN_DEV_MOE=1" "$dir/project/scripts/run_train_megatron.sh" || { echo "DEV_MOE env did not apply" >&2; exit 2; }
 fi
     # PERMUTE_FUSION=0 turns off TE's fused MoE permute (crashes on this TE/MUSA build with the alltoall dispatcher).
