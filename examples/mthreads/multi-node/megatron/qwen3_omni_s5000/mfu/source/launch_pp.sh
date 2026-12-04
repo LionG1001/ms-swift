@@ -203,15 +203,17 @@ PY
     # path issues far fewer kernels per layer; (b) stacked [G, out, in] weights are what
     # torch._grouped_mm needs (TE's default layout is one parameter per expert, weight0..weightN,
     # which cannot be passed to a batched GEMM without a per-step 500 MB copy).
-    if [[ "${TE_FUSER:-0}" == 1 ]]; then
-        python3 - "$dir/project/scripts/run_train_megatron.sh" <<'PY'
+    if [[ "${TE_FUSER:-0}" != 0 ]]; then
+        python3 - "$dir/project/scripts/run_train_megatron.sh" "${TE_FUSER}" <<'PY'
 import json
 import re
 import sys
 
-path = sys.argv[1]
+path, mode = sys.argv[1], sys.argv[2]
 text = open(path).read()
-want = {"use_transformer_engine_op_fuser": True, "moe_single_grouped_weight": True}
+want = {"use_transformer_engine_op_fuser": True}
+if mode == "1":
+    want["moe_single_grouped_weight"] = True      # requires TE >= 2.14 (2.13 rejects it, see r103)
 m = re.search(r"--megatron_extra_kwargs '([^']*)'", text)
 if m:
     cfg = json.loads(m.group(1))
@@ -225,7 +227,6 @@ else:
     )
 open(path, "w").write(text)
 PY
-        grep -q "moe_single_grouped_weight" "$dir/project/scripts/run_train_megatron.sh" || { echo "TE_FUSER insert did not apply" >&2; exit 2; }
         grep -q "use_transformer_engine_op_fuser" "$dir/project/scripts/run_train_megatron.sh" || { echo "op fuser insert did not apply" >&2; exit 2; }
     fi
     # TITAN_PATCH=1: import musa_titan.megatron without changing anything else. That module

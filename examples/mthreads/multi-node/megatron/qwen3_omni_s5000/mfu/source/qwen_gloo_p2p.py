@@ -129,8 +129,13 @@ def install_faulthandler():
         import faulthandler
         import signal
 
-        faulthandler.register(signal.SIGUSR1, all_threads=True)
-        print("QWEN_FAULTHANDLER armed on SIGUSR1", flush=True)
+        rank = os.environ.get("RANK", "0")
+        # One file per rank: a shared node log shreds the dump from 8 ranks into
+        # unreadable fragments (r142).
+        path = os.environ.get("QWEN_FAULTHANDLER_DIR", "/tmp") + f"/faulthandler.rank{rank}.log"
+        handle = open(path, "w")
+        faulthandler.register(signal.SIGUSR1, file=handle, all_threads=True)
+        print(f"QWEN_FAULTHANDLER armed on SIGUSR1 -> {path}", flush=True)
     except Exception as exc:  # noqa: BLE001
         print(f"QWEN_FAULTHANDLER not armed: {exc}", flush=True)
 
