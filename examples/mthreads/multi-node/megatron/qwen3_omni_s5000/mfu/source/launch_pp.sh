@@ -371,7 +371,19 @@ PY
         sed -i 's/^    install_windowed_moe()$/    install_windowed_moe()\n    from qwen_ddp_buckets import install as install_ddp_buckets\n    from qwen_ace_sync import install as install_ace_sync\n    install_ddp_buckets()\n    install_ace_sync()/' "$dir/project/scripts/sft_main.py"
         sed -i 's/--overlap_param_gather false/--overlap_param_gather true/; s/--overlap_grad_reduce false/--overlap_grad_reduce true/' "$train"
         sed -i 's/^export PYTHONUNBUFFERED=1$/export PYTHONUNBUFFERED=1\nexport QWEN_DDP_BUCKET_SIZE=160000000\nexport QWEN_ACE_GRAD=1\nexport QWEN_GRAD_COPY=0/' "$train"
+
     fi
+# DEV_MOE=1: remove the per-layer tokens_per_expert host sync. Counts stay on the device, the
+# fused permute gets a static upper bound, and the expert GEMMs run through torch._grouped_mm
+# with a device-side cumulative offset (see source/qwen_dev_moe.py; single-GPU equivalence and
+# the bf16 5.63 ms fwd+bwd are in docs/优化实验记录.md).
+if [[ "${DEV_MOE:-0}" == 1 ]]; then
+    cp "$src"/qwen_dev_moe.py "$dir/project/scripts/qwen_dev_moe.py"
+    sed -i 's/^    install_windowed_moe()$/    install_windowed_moe()\n    from qwen_dev_moe import install as install_dev_moe\n    install_dev_moe()/' "$dir/project/scripts/sft_main.py"
+    grep -q "install_dev_moe" "$dir/project/scripts/sft_main.py" || { echo "DEV_MOE import did not apply" >&2; exit 2; }
+    sed -i "s/^export PYTHONUNBUFFERED=1$/export PYTHONUNBUFFERED=1\nexport QWEN_DEV_MOE=1\nexport QWEN_DEV_MOE_SLACK=${SLACK:-1.00}\nexport QWEN_DEV_MOE_MARGIN=2048\nexport QWEN_DEV_MOE_MEMLOG=1\nexport PYTORCH_MUSA_ALLOC_CONF=expandable_segments:True/" "$dir/project/scripts/run_train_megatron.sh"
+    grep -q "QWEN_DEV_MOE=1" "$dir/project/scripts/run_train_megatron.sh" || { echo "DEV_MOE env did not apply" >&2; exit 2; }
+fi
     # PERMUTE_FUSION=0 turns off TE's fused MoE permute (crashes on this TE/MUSA build with the alltoall dispatcher).
     if [[ "${PERMUTE_FUSION:-1}" == 0 ]]; then
         sed -i 's/--moe_permute_fusion true/--moe_permute_fusion false/' "$train"

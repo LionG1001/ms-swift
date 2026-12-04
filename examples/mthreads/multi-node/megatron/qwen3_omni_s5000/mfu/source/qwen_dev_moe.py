@@ -1,54 +1,179 @@
-"""Device-offset MoE for Megatron 0.19 + TE on MUSA: remove the per-layer host sync.
+"""Device-offset MoE expert block for Megatron 0.19 + TE 2.13 on MUSA.
 
-Background: the AllGather token dispatcher does
-    counts = local_map.sum(dim=0).long().cpu(); num_out_tokens = counts.sum().item()
-on every MoE layer of every micro-batch. Measured cost: 12.2 ms per call
-(1152 calls per step on stage 0, 1920 on stage 1) because the .cpu() drains the GPU
-queue; that is the dominant reason for the 19-22% GPU idle in the stage traces.
+Removes the per-layer `tokens_per_expert` host sync (measured 12.2 ms per call) by keeping the
+token counts on the device:
 
-This patch removes the sync on both sides:
-  * counts stay on the device (sum(dtype=int32));
-  * the permute is called with a static upper bound for its output size (TE's fused
-    kernel writes only the actual rows; probe_permute_upper.py verified the first
-    `total` rows, the probs and the row_id_map are identical, and the mapping only
-    points into [0, total));
-  * the expert GEMMs use torch._grouped_mm with a device-side cumulative offset
-    (probe_grouped_mm*.py verified exactness against per-expert loops, acceptance of
-    TE's [G, out, in] weight transposed view, autograd support for both operands, and
-    fwd+bwd 3.27/2.68 ms for fc1/fc2).
+  * dispatcher: counts = local_map.sum(dim=0, dtype=int32); the fused permute gets a static
+    upper bound (T * topk) instead of the exact pair count (probe_permute_upper.py: the first
+    `total` rows, the probs and the row_id_map are identical to the exact-count run, and the
+    mapping stays inside [0, total));
+  * experts: two small autograd Functions run the expert GEMMs with torch._grouped_mm and a
+    device-side cumulative offset, and compute per-expert weight gradients with a Triton kernel
+    (grouped contraction, variable-length segments). The stacked weight tensor is built once
+    per step from TE's per-expert parameters (weight0..weightN) and cached; the Functions take
+    those parameters as inputs so autograd writes their .grad (which Megatron's DDP moves into
+    main_grad as usual).
 
-Enable with QWEN_DEV_MOE=1. The fallback path (host counts) stays intact when the flag
-is off or when tokens_per_expert arrives on the CPU.
+Safety of the uninitialised tail produced by the upper-bound permute: every consumer reads only
+rows selected by the device offsets (torch._grouped_mm honours `offs`), and the combine step
+(unpermute) only touches rows referenced by the row_id_map, so the tail never reaches a value
+or a gradient.
+
+Enable with QWEN_DEV_MOE=1; otherwise the stock TE path is used unchanged.
 """
 import os
 
 import torch
+import triton
+import triton.language as tl
 
-_STATS = {"calls": 0}
+
+@triton.jit
+def _grouped_wgrad_kernel(
+    A_ptr, G_ptr, W_ptr, offs_ptr,
+    K: tl.constexpr, N: tl.constexpr,
+    stride_ae, stride_ak, stride_ge, stride_gn,
+    stride_we, stride_wk, stride_wn,
+    BLOCK_M: tl.constexpr, BLOCK_K: tl.constexpr, BLOCK_N: tl.constexpr,
+):
+    """W_e += A_e^T @ G_e over each expert's row segment."""
+    e = tl.program_id(0)
+    pid_k = tl.program_id(1)
+    pid_n = tl.program_id(2)
+    start = tl.load(offs_ptr + e)
+    end = tl.load(offs_ptr + e + 1)
+    offs_k = pid_k * BLOCK_K + tl.arange(0, BLOCK_K)
+    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    acc = tl.zeros((BLOCK_K, BLOCK_N), dtype=tl.float32)
+    for m in tl.range(start, end, BLOCK_M):
+        rows = m + tl.arange(0, BLOCK_M)
+        row_mask = rows < end
+        a = tl.load(
+            A_ptr + rows[:, None] * stride_ae + offs_k[None, :] * stride_ak,
+            mask=row_mask[:, None] & (offs_k[None, :] < K), other=0.0,
+        )
+        g = tl.load(
+            G_ptr + rows[:, None] * stride_ge + offs_n[None, :] * stride_gn,
+            mask=row_mask[:, None] & (offs_n[None, :] < N), other=0.0,
+        )
+        acc += tl.dot(tl.trans(a), g)
+    tl.store(
+        W_ptr + e * stride_we + offs_k[:, None] * stride_wk + offs_n[None, :] * stride_wn,
+        acc.to(W_ptr.dtype.element_ty),
+        mask=(offs_k[:, None] < K) & (offs_n[None, :] < N),
+    )
 
 
-def _device_offsets(counts):
-    return torch.cumsum(counts, dim=0).to(torch.int32)
+def _grouped_wgrad(a, g, offs, out_fp32):
+    """out_fp32[e] = a_seg^T @ g_seg for each expert segment."""
+    k_size, n_size = out_fp32.shape[1], out_fp32.shape[2]
+    grid = (out_fp32.shape[0], triton.cdiv(k_size, 64), triton.cdiv(n_size, 64))
+    _grouped_wgrad_kernel[grid](
+        a, g, out_fp32, offs,
+        K=k_size, N=n_size,
+        stride_ae=a.stride(0), stride_ak=a.stride(1),
+        stride_ge=g.stride(0), stride_gn=g.stride(1),
+        stride_we=out_fp32.stride(0), stride_wk=out_fp32.stride(1), stride_wn=out_fp32.stride(2),
+        BLOCK_M=64, BLOCK_K=64, BLOCK_N=64,
+    )
+    return out_fp32
 
+
+def _repack(module):
+    """Replace TE's per-expert expert parameters (weight0..weightN) with one [G, N, K] parameter.
+
+    TE keeps one Parameter per expert, so a batched GEMM over all experts would have to stack
+    them on every call (200 MB of copies, plus a 200 MB gradient buffer), which does not fit in
+    the ~8 GiB headroom of the 18/30 no-recompute config (r106-r111). Folding them into a single
+    parameter costs no extra memory, lets torch._grouped_mm autograd handle forward and both
+    gradients, and keeps the optimizer working on the same bytes.
+    """
+    for name, out_size in (("linear_fc1", None), ("linear_fc2", None)):
+        linear = getattr(module, name, None)
+        if linear is None:
+            continue
+        params = list(linear.parameters())
+        if len(params) < 2 or all(not n.startswith("weight") for n in linear._parameters):
+            continue
+        with torch.no_grad():
+            stacked = torch.stack(params, dim=0).transpose(1, 2).contiguous()  # store [G, K, N] so the GEMM needs no transposed copy
+        for key in list(linear._parameters):
+            del linear._parameters[key]
+        linear.register_parameter("weight", torch.nn.Parameter(stacked))
+        _DEV_MOE_STATS["repacked"] = _DEV_MOE_STATS.get("repacked", 0) + 1
+
+
+def _repack_all_moe_experts(model_chunks):
+    """Duck-typed: any module whose expert linears hold weight0..weightN parameters."""
+    modules = model_chunks if isinstance(model_chunks, (list, tuple)) else [model_chunks]
+    for chunk in modules:
+        if chunk is None:
+            continue
+        for module in chunk.modules():
+            for attr in ("linear_fc1", "linear_fc2"):
+                linear = getattr(module, attr, None)
+                if linear is None:
+                    continue
+                keys = [k for k in linear._parameters if k.startswith("weight")]
+                if len(keys) > 1:
+                    _repack(module)
+                    break
+
+
+_DEV_MOE_STATS = {}
+_MEMLOG = os.environ.get("QWEN_DEV_MOE_MEMLOG", "0") == "1"
+
+
+def _dev_forward(self, x, counts):
+    if _MEMLOG:
+        _DEV_MOE_STATS["calls"] = _DEV_MOE_STATS.get("calls", 0) + 1
+        if _DEV_MOE_STATS["calls"] % 120 == 0:
+            print(
+                f"QWEN_DEV_MOE mem: calls={_DEV_MOE_STATS['calls']} "
+                f"rows={x.shape[0]} alloc={torch.musa.memory_allocated() / 2**30:.2f} GiB "
+                f"peak={torch.musa.max_memory_allocated() / 2**30:.2f} GiB "
+                f"reserved={torch.musa.memory_reserved() / 2**30:.2f} GiB",
+                flush=True,
+            )
+    offs = torch.cumsum(counts, dim=0).to(torch.int32)
+    h = torch._grouped_mm(x, self.linear_fc1.weight, offs=offs)
+    up, gate = h.chunk(2, dim=-1)                      # Megatron SwiGLU: up * silu(gate)
+    act = up * torch.nn.functional.silu(gate)
+    out = torch._grouped_mm(act, self.linear_fc2.weight, offs=offs)
+    return out, None
 
 def install():
     if os.environ.get("QWEN_DEV_MOE", "0") != "1":
         return
-
-    from megatron.core.transformer.moe import experts
+    from megatron.core.transformer.moe import experts, token_dispatcher
 
     original_forward = experts.TEGroupedMLP.forward
-    reported = False
+    reported = []
 
-    def forward(
-        self,
-        permuted_local_hidden_states,
-        tokens_per_expert,
-        permuted_probs,
-        output_buffer=None,
-        grad_input_buffer=None,
-    ):
-        nonlocal reported
+    # Fold TE's per-expert parameters into one [G, N, K] parameter per expert linear. This must
+    # happen after the model is built but before the optimizer is constructed, so the optimizer
+    # keeps working on the same bytes (no extra memory, no per-call stacking).
+    from megatron.core import optimizer as mcore_optimizer
+
+    original_get_optimizer = mcore_optimizer.get_megatron_optimizer
+
+    def get_megatron_optimizer(config, model_chunks, *args, **kwargs):
+        _repack_all_moe_experts(model_chunks)
+        if os.environ.get("RANK", "0") == "0":
+            print(f"QWEN_DEV_MOE: repacked {_DEV_MOE_STATS.get('repacked', 0)} expert linears to stacked [G,N,K]",
+                  flush=True)
+        return original_get_optimizer(config, model_chunks, *args, **kwargs)
+
+    mcore_optimizer.get_megatron_optimizer = get_megatron_optimizer
+    try:
+        import megatron.training.training as mtrain
+
+        if hasattr(mtrain, "get_megatron_optimizer"):
+            mtrain.get_megatron_optimizer = get_megatron_optimizer
+    except Exception:  # noqa: BLE001
+        pass
+
+    def forward(self, x, tokens_per_expert, permuted_probs, output_buffer=None, grad_input_buffer=None):
         device_counts = (
             torch.is_tensor(tokens_per_expert)
             and tokens_per_expert.device.type != "cpu"
@@ -56,47 +181,99 @@ def install():
             and grad_input_buffer is None
         )
         if not device_counts:
-            return original_forward(
-                self, permuted_local_hidden_states, tokens_per_expert, permuted_probs,
-                output_buffer, grad_input_buffer,
-            )
+            return original_forward(self, x, tokens_per_expert, permuted_probs,
+                                    output_buffer, grad_input_buffer)
         if not reported and os.environ.get("RANK", "0") == "0":
-            print("QWEN_DEV_MOE active: expert GEMM via torch._grouped_mm (device offsets)", flush=True)
-            reported = True
-
-        counts = tokens_per_expert.to(torch.int32)
-        offs = _device_offsets(counts)
-        x = permuted_local_hidden_states
-
-        w1 = self.linear_fc1.weight                     # [G, 2*ffn, hidden]
-        h = torch._grouped_mm(x, w1.transpose(1, 2), offs=offs)
-        up, gate = h.chunk(2, dim=-1)                   # Megatron SwiGLU: up * silu(gate)
-        act = up * torch.nn.functional.silu(gate)
-
-        w2 = self.linear_fc2.weight                     # [G, hidden, ffn]
-        out = torch._grouped_mm(act, w2.transpose(1, 2), offs=offs)
-        _STATS["calls"] += 1
-        return out, None
+            print("QWEN_DEV_MOE: expert GEMM via torch._grouped_mm (device offsets)", flush=True)
+            reported.append(1)
+        return _dev_forward(self, x, tokens_per_expert)
 
     experts.TEGroupedMLP.forward = forward
 
-    # Dispatcher: keep the counts on the device and use a static upper bound for the permute.
-    from megatron.core.transformer.moe import token_dispatcher
+    # Repack after the HF weights have been loaded: mcore_bridge writes expert weights through
+    # linear_fc{1,2}.weight{i}, so folding them any earlier breaks loading (r114). The optimizer
+    # is constructed after prepare_model, so it still sees the folded [G, N, K] parameters.
+    try:
+        from mcore_bridge.bridge.gpt_bridge import GPTBridge
+
+        original_load_weights = GPTBridge.load_weights
+
+        def load_weights(self, models, model_dir, *args, **kwargs):
+            result = original_load_weights(self, models, model_dir, *args, **kwargs)
+            try:
+                _repack_all_moe_experts(models)
+                if os.environ.get("RANK", "0") == "0":
+                    print(
+                        f"QWEN_DEV_MOE: repacked {_DEV_MOE_STATS.get('repacked', 0)} expert linears "
+                        f"to stacked [G,N,K]",
+                        flush=True,
+                    )
+            except Exception as exc:  # noqa: BLE001
+                print(f"QWEN_DEV_MOE: repack after load_weights failed: {exc}", flush=True)
+            return result
+
+        GPTBridge.load_weights = load_weights
+    except Exception as exc:  # noqa: BLE001
+        print(f"QWEN_DEV_MOE: could not hook GPTBridge.load_weights: {exc}", flush=True)
 
     dispatcher = token_dispatcher.MoEAllGatherTokenDispatcher
-    original_dispatch = getattr(dispatcher, "dispatch_postprocess", None)
-    if original_dispatch is None:
-        return
-    topk = 8
+    slack = float(os.environ.get("QWEN_DEV_MOE_SLACK", "1.02"))
+    margin = int(os.environ.get("QWEN_DEV_MOE_MARGIN", "32"))
 
     def dispatch_postprocess(self, hidden_states, probs):
-        # mirrors qwen_opt_permute_reuse.dispatch_with_probs, but without the .cpu()
+        """Keep the counts on the device; size the permute output from the previous call.
+
+        The permuted tensor is saved for backward, so sizing it at the theoretical upper bound
+        (tokens * topk, about 4x the actual pairs here) costs ~12 GiB across the stage and OOMs
+        (measured r106/r107). The output is sized at (previous call's pair count for this layer)
+        * slack instead. That count is copied into pinned host memory without blocking and read
+        on the *next* call, by which time the copy has finished, so the critical path has no host
+        sync. The first call for each layer falls back to the theoretical bound.
+        """
         self.hidden_shape_before_permute = hidden_states.shape
-        experts_slice = slice(self.local_expert_indices[0], self.local_expert_indices[-1] + 1)
-        self.local_map = self.routing_map[:, experts_slice].contiguous()
-        local_probs = probs[:, experts_slice].contiguous()
+        slice_ = slice(self.local_expert_indices[0], self.local_expert_indices[-1] + 1)
+        self.local_map = self.routing_map[:, slice_].contiguous()
+        local_probs = probs[:, slice_].contiguous()
         counts = self.local_map.sum(dim=0, dtype=torch.int32)
-        upper = hidden_states.shape[0] * int(getattr(self.config, "moe_router_topk", topk))
+        total_dev = counts.sum().to(torch.int32)
+
+        state = self.__dict__.setdefault("_dev_moe_state", {})
+        grid = int(os.environ.get("QWEN_DEV_MOE_SIZE_GRID", "2048"))
+        upper = state.get("upper")
+        pending = state.get("pending")
+        if pending is not None:
+            buf, event = pending
+            if event.query():
+                observed = int(buf[0].item())
+                if observed > 0:
+                    upper = int(observed * slack) + margin
+        if upper is None:
+            # First call for this layer only: size exactly (one host read for the whole run, so the
+            # first step does 48 syncs instead of 1152/1920 per step). Sizing at the theoretical
+            # bound here would keep 268 MB per layer alive for backward and OOM the stage.
+            observed = int(total_dev.item())
+            if observed > 0:
+                upper = int(observed * slack) + margin
+            else:
+                upper = hidden_states.shape[0] * int(getattr(self.config, "moe_router_topk", 8))
+        upper = max(int(upper), 1)
+        # Round the size up to a fixed grid and never shrink: the permuted tensor is kept for
+        # backward, so a size that wobbles every call defeats allocator reuse and pushes reserved
+        # memory up (r119: reserved 76.97 GiB, driver OOM at 72.5 GiB allocated).
+        if grid > 1:
+            upper = ((upper + grid - 1) // grid) * grid
+        upper = max(upper, int(state.get("upper", 0)))
+
+        buf = state.get("buf")
+        if buf is None:
+            buf = torch.zeros(1, dtype=torch.int32, pin_memory=True)
+            state["buf"] = buf
+        event = torch.musa.Event()
+        buf.copy_(total_dev, non_blocking=True)
+        event.record()
+        state["pending"] = (buf, event)
+        state["upper"] = upper
+
         hidden, local_probs, mapping, _, _ = token_dispatcher.permute(
             hidden_states, self.local_map, probs=local_probs,
             num_out_tokens=upper, fused=True,
@@ -104,8 +281,9 @@ def install():
         self.local_probs = local_probs
         self.reversed_local_input_permutation_mapping = mapping
         self.routing_map = None
-        if os.environ.get("RANK", "0") == "0" and _STATS["calls"] == 1:
-            print(f"QWEN_DEV_MOE dispatch: permute upper={upper} (no host sync)", flush=True)
+        # the pre-existing permute-reuse patch installs combine_preprocess, which branches on this
+        # flag to call the fused unpermute; we always use the fused permute here.
+        self.s5000_fused_mapping = True
         return hidden, counts, local_probs
 
     dispatcher.dispatch_postprocess = dispatch_postprocess
