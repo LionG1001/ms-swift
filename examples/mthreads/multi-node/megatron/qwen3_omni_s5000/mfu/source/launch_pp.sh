@@ -50,7 +50,7 @@ if [[ "$NODE_RANK" == 0 ]]; then
     cp "$src"/start_sft_node.sh "$dir/"
     # The launcher's docker run passes a fixed -e allowlist: add the knobs this campaign needs,
     # allow node ranks 0..3 (stock accepts 0/1) and raise the container cap.
-    sed -i 's/^    -e EXP_AVG_SQ_DTYPE="${EXP_AVG_SQ_DTYPE:-fp32}" \\$/    -e EXP_AVG_SQ_DTYPE="${EXP_AVG_SQ_DTYPE:-fp32}" \\\n    -e PP="${PP:-1}" -e MB_PER_RANK="${MB_PER_RANK:-1}" -e NNODES="${NNODES:-2}" \\\n    -e MCCL_DEBUG="${MCCL_DEBUG:-}" -e MCCL_DEBUG_SUBSYS="${MCCL_DEBUG_SUBSYS:-INIT,NET}" \\\n    -e QWEN_GLOO_DEBUG="${QWEN_GLOO_DEBUG:-0}" -e QWEN_SKIP_RANK1_SYNC="${QWEN_SKIP_RANK1_SYNC:-0}" \\\n    -e S5000_EP="${S5000_EP:-8}" -e QWEN_MEMPROFILE="${QWEN_MEMPROFILE:-0}" \\\n    -e QWEN_MOE_RECOMPUTE_WINDOW="${QWEN_MOE_RECOMPUTE_WINDOW:-0}" -e QWEN_MICROBATCHES_PER_STEP="${MB_PER_RANK:-0}" \\\n    -e QWEN_TCP_IFNAME="${QWEN_TCP_IFNAME:-}" -e QWEN_NO_COREATTN_RECOMP="${QWEN_NO_COREATTN_RECOMP:-0}" -e QWEN_NO_COREATTN_STAGE="${QWEN_NO_COREATTN_STAGE:-}" -e QWEN_CPU_PIN="${QWEN_CPU_PIN:-0}" -e QWEN_BUCKET_ALL_STAGES="${QWEN_BUCKET_ALL_STAGES:-0}" -e QWEN_TCP_ASYNC="${QWEN_TCP_ASYNC:-0}" -e QWEN_TORCH_COMPILE="${QWEN_TORCH_COMPILE:-0}" -e QWEN_COMPILE_STAGE="${QWEN_COMPILE_STAGE:-1}" -e QWEN_COMPILE_MODE="${QWEN_COMPILE_MODE:-default}" -e QWEN_COMPILE_REPORT="${QWEN_COMPILE_REPORT:-64}" -e QWEN_COMPILE_AUDIO="${QWEN_COMPILE_AUDIO:-0}" \\/' "$dir/start_sft_node.sh"
+    sed -i 's/^    -e EXP_AVG_SQ_DTYPE="${EXP_AVG_SQ_DTYPE:-fp32}" \\$/    -e EXP_AVG_SQ_DTYPE="${EXP_AVG_SQ_DTYPE:-fp32}" \\\n    -e PP="${PP:-1}" -e MB_PER_RANK="${MB_PER_RANK:-1}" -e NNODES="${NNODES:-2}" \\\n    -e MCCL_DEBUG="${MCCL_DEBUG:-}" -e MCCL_DEBUG_SUBSYS="${MCCL_DEBUG_SUBSYS:-INIT,NET}" \\\n    -e QWEN_GLOO_DEBUG="${QWEN_GLOO_DEBUG:-0}" -e QWEN_SKIP_RANK1_SYNC="${QWEN_SKIP_RANK1_SYNC:-0}" \\\n    -e S5000_EP="${S5000_EP:-8}" -e QWEN_MEMPROFILE="${QWEN_MEMPROFILE:-0}" \\\n    -e QWEN_MOE_RECOMPUTE_WINDOW="${QWEN_MOE_RECOMPUTE_WINDOW:-0}" -e QWEN_MICROBATCHES_PER_STEP="${QWEN_MICROBATCHES_PER_STEP:-${MB_PER_RANK:-0}}" \\\n    -e QWEN_TCP_IFNAME="${QWEN_TCP_IFNAME:-}" -e QWEN_NO_COREATTN_RECOMP="${QWEN_NO_COREATTN_RECOMP:-0}" -e QWEN_NO_COREATTN_STAGE="${QWEN_NO_COREATTN_STAGE:-}" -e QWEN_CPU_PIN="${QWEN_CPU_PIN:-0}" -e QWEN_BUCKET_ALL_STAGES="${QWEN_BUCKET_ALL_STAGES:-0}" -e QWEN_TCP_ASYNC="${QWEN_TCP_ASYNC:-0}" -e QWEN_TORCH_COMPILE="${QWEN_TORCH_COMPILE:-0}" -e QWEN_COMPILE_STAGE="${QWEN_COMPILE_STAGE:-1}" -e QWEN_COMPILE_MODE="${QWEN_COMPILE_MODE:-default}" -e QWEN_COMPILE_REPORT="${QWEN_COMPILE_REPORT:-64}" -e QWEN_COMPILE_AUDIO="${QWEN_COMPILE_AUDIO:-0}" \\/' "$dir/start_sft_node.sh"
     sed -i 's/"\$node_rank" =~ ^\[01\]\$ /"$node_rank" =~ ^[0-3]\$ /' "$dir/start_sft_node.sh"
     sed -i 's/    timeout --signal=INT --kill-after=30s 920s docker run/    timeout --signal=INT --kill-after=30s 2400s docker run/' "$dir/start_sft_node.sh"
 train="$dir/project/scripts/run_train_megatron.sh"
@@ -379,10 +379,10 @@ PY
     # and the per-layer tokens_per_expert host sync disappears (measured gain: 12.2 ms per layer,
     # cost: a few percent extra GEMM work plus the padded permutation).
     if [[ "${PAD_MOE:-0}" == 1 ]]; then
-        cp "$src"/qwen_pad_moe.py "$dir/project/scripts/qwen_pad_moe.py"
+        cp "$src"/qwen_pad_moe.py "$src"/qwen_pad_kernel.py "$dir/project/scripts/"
         sed -i 's/^    install_windowed_moe()$/    install_windowed_moe()\n    from qwen_pad_moe import install as install_pad_moe\n    install_pad_moe()/' "$dir/project/scripts/sft_main.py"
         grep -q "install_pad_moe" "$dir/project/scripts/sft_main.py" || { echo "PAD_MOE import did not apply" >&2; exit 2; }
-        sed -i "s/^export PYTHONUNBUFFERED=1$/export PYTHONUNBUFFERED=1\nexport QWEN_PAD_MOE=1\nexport QWEN_PAD_MOE_MEMLOG=1\nexport QWEN_PAD_MOE_TIMERS=1\nexport QWEN_PAD_MOE_MPS=\${MB_PER_RANK}/" "$dir/project/scripts/run_train_megatron.sh"
+        sed -i "s/^export PYTHONUNBUFFERED=1$/export PYTHONUNBUFFERED=1\nexport QWEN_PAD_MOE=1\nexport QWEN_PAD_MOE_MEMLOG=1\nexport QWEN_PAD_MOE_TIMERS=1\nexport QWEN_PAD_MOE_MPS=\${MB_PER_RANK}\nexport QWEN_PAD_MOE_REFRESH=\${PAD_REFRESH:-64}/" "$dir/project/scripts/run_train_megatron.sh"
         grep -q "QWEN_PAD_MOE=1" "$dir/project/scripts/run_train_megatron.sh" || { echo "PAD_MOE env did not apply" >&2; exit 2; }
     fi
 # DEV_MOE=1: remove the per-layer tokens_per_expert host sync. Counts stay on the device, the
@@ -427,6 +427,49 @@ fi
         if [[ -n "${P2P_TRANSPORT:-}" ]]; then
             sed -i "s/^export PYTHONUNBUFFERED=1$/export PYTHONUNBUFFERED=1\nexport QWEN_P2P_TRANSPORT=${P2P_TRANSPORT}/" "$dir/project/scripts/run_train_megatron.sh"
             grep -q "QWEN_P2P_TRANSPORT=${P2P_TRANSPORT}" "$dir/project/scripts/run_train_megatron.sh" || { echo "P2P_TRANSPORT env did not apply" >&2; exit 2; }
+        fi
+    fi
+    # HOST_LEAD=1: measure whether the GPU is busy or idle while the host blocks in counts.cpu()
+    # (qwen_host_lead.py). Diagnostic only.
+    if [[ "${HOST_LEAD:-0}" == 1 ]]; then
+        cp "$src"/qwen_host_lead.py "$dir/project/scripts/qwen_host_lead.py"
+        # Install after every dispatch patch (pad_moe replaces dispatch_postprocess too), so the
+        # probe wraps whatever dispatch is actually in effect.
+        sed -i 's/^    install_pad_moe()$/    install_pad_moe()\n    from qwen_host_lead import install as install_host_lead\n    install_host_lead()/' "$dir/project/scripts/sft_main.py"
+        sed -i 's/^    install_gloo_p2p()$/    install_gloo_p2p()\n    from qwen_host_lead import install as install_host_lead\n    install_host_lead()/' "$dir/project/scripts/sft_main.py"
+        n=$(grep -c "install_host_lead()" "$dir/project/scripts/sft_main.py")
+        [[ "$n" == 1 ]] || { echo "HOST_LEAD import applied $n times (need exactly 1)" >&2; exit 2; }
+        sed -i "s/^export PYTHONUNBUFFERED=1$/export PYTHONUNBUFFERED=1\nexport QWEN_HOST_LEAD=1/" "$dir/project/scripts/run_train_megatron.sh"
+        grep -q "QWEN_HOST_LEAD=1" "$dir/project/scripts/run_train_megatron.sh" || { echo "HOST_LEAD env did not apply" >&2; exit 2; }
+    fi    # MBS=<n>: micro_batch_size n (samples per micro-batch). The global batch stays at
+    # MB_PER_RANK * mbs * world, so a bigger micro-batch means fewer micro-batches per step and
+    # each expert call sees n x more tokens: the expert weights (the dominant DRAM traffic on this
+    # bandwidth-bound model, 96.6% DRAM at baseline) are read once per call instead of n times.
+    # Costs activation memory: n x the per-micro-batch activations.
+    if [[ -n "${MBS:-}" ]]; then
+        python3 - "$dir/project/scripts/run_train_megatron.sh" "$MBS" "$MB_PER_RANK" <<'PY'
+import sys
+
+path, mbs, mb_per_rank = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+text = open(path).read()
+text = text.replace('MICRO_BATCH="${MICRO_BATCH:-1}"', f'MICRO_BATCH="${{MICRO_BATCH:-{mbs}}}"')
+open(path, "w").write(text)
+PY
+        grep -q "MICRO_BATCH:-${MBS}" "$dir/project/scripts/run_train_megatron.sh" || { echo "MBS insert did not apply" >&2; exit 2; }
+        export QWEN_MICROBATCHES_PER_STEP=$(( MB_PER_RANK / MBS ))
+    fi
+    # SEQ_LEN=<n>: sequence length n (S5000_SEQ_LEN and --max_length). Megatron forces
+    # micro_batch_size=1 on the fixed-length path (training/arguments.py:546: "to increase compute
+    # per micro batch increase the sequence length"), so a longer sequence is the supported way to
+    # put more tokens in front of each expert call and read the expert weights (the dominant DRAM
+    # traffic: 96.6% at baseline) fewer times per token. PACKING=1 packs several samples into one
+    # window (--packing true), which a length above one sample needs.
+    if [[ -n "${SEQ_LEN:-}" ]]; then
+        export S5000_SEQ_LEN="$SEQ_LEN"
+        sed -i "s/^  --max_length \"\$S5000_SEQ_LEN\" \\\\$/  --max_length \"\$S5000_SEQ_LEN\" \\\\/" "$dir/project/scripts/run_train_megatron.sh"
+        if [[ "${PACKING:-0}" == 1 ]]; then
+            sed -i 's/^  --packing false \\/  --packing true \\/' "$dir/project/scripts/run_train_megatron.sh"
+            grep -q -- "--packing true" "$dir/project/scripts/run_train_megatron.sh" || { echo "PACKING insert did not apply" >&2; exit 2; }
         fi
     fi
     # PERMUTE_FUSION=0 turns off TE's fused MoE permute (crashes on this TE/MUSA build with the alltoall dispatcher).

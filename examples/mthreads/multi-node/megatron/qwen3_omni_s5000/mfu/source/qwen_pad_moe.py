@@ -35,29 +35,26 @@ def _capacity_from(observed, growth=1.06, margin=8, multiple=8):
     return [max(_round_up(int(c * growth) + margin, multiple), multiple) for c in observed]
 
 
-class _ScaledScatterAdd(torch.autograd.Function):
-    """out[token] += expert_out[row] * prob[row], without materialising the scaled tensor.
+class _ScatterAdd(torch.autograd.Function):
+    """out[token_of_row[r]] += expert_out[r].
 
-    `expert_out * probs` costs a full [rows, hidden] temporary (287 MB at the real shapes), which
-    is what kept the zero-headroom 18/30 config from fitting (r169: 342 MB request, 280 MB free).
-    Scaling in place is safe here because the expert GEMM's backward needs its *input* and the
-    incoming gradient, never its output, and the backward below rebuilds the scaled gradient.
+    The row probability is applied inside the gather (qwen_pad_kernel._FusedGather), so the
+    combine is a single index_add_: no [rows, hidden] scaled copy (which pushed DRAM to 98% and
+    cost ~26 s per step, r184) and no in-place edit of expert_out (TE saves it, r180/r181).
     """
 
     @staticmethod
-    def forward(ctx, expert_out, probs_row, token_of_row, num_tokens):
-        ctx.save_for_backward(probs_row, token_of_row)
+    def forward(ctx, expert_out, token_of_row, num_tokens):
+        ctx.save_for_backward(token_of_row)
         out = torch.zeros(num_tokens, expert_out.shape[-1],
                           dtype=expert_out.dtype, device=expert_out.device)
-        expert_out.mul_(probs_row.unsqueeze(-1))
         out.index_add_(0, token_of_row, expert_out)
         return out
 
     @staticmethod
     def backward(ctx, grad_out):
-        probs_row, token_of_row = ctx.saved_tensors
-        grad_scaled = grad_out.index_select(0, token_of_row)
-        return grad_scaled.mul_(probs_row.unsqueeze(-1)), None, None, None
+        (token_of_row,) = ctx.saved_tensors
+        return grad_out.index_select(0, token_of_row), None, None
 
 
 class PaddedDispatch:
@@ -74,6 +71,7 @@ class PaddedDispatch:
         self.geom = None
         self.geom_caps = None
         self.observed = None
+        self.bufs = None
         self.calls = 0
         self.micro_per_step = int(os.environ.get("QWEN_PAD_MOE_MPS", "64"))
         self.pending = None
@@ -94,7 +92,10 @@ class PaddedDispatch:
         # patch removes. Between refreshes an overflow is routed to the trash row, never written
         # out of its block.
         self.calls += 1
-        refresh = self.calls % self.micro_per_step == 1
+        # QWEN_PAD_MOE_REFRESH=<n>: re-read the counts every n calls (0 = never after the first).
+        # The per-step refresh is itself a host sync; this knob isolates its cost.
+        refresh_every = int(os.environ.get("QWEN_PAD_MOE_REFRESH", str(self.micro_per_step)))
+        refresh = self.calls % max(refresh_every, 1) == 1 if refresh_every > 0 else self.caps is None
         if refresh:
             observed = [int(v) for v in counts.cpu().tolist()]
             # Size from this step's own observation only. A running maximum across steps only ever
@@ -116,25 +117,35 @@ class PaddedDispatch:
 
         # Slot of each (token, expert) pair inside its expert's block; a pair that does not fit
         # goes to the trash row instead of being written outside its block.
-        rank = local_map.to(torch.int32).cumsum(dim=0).sub_(1).clamp_min_(0)     # [T, E], in place
-        num_tokens = local_map.shape[0]
-        fits = rank < caps_dev.unsqueeze(0)
-        slots = offsets.unsqueeze(0) + rank                                       # [T, E]
-        keep = local_map & fits
-        # Pack (token, prob) per pair into one int64 key so a single scatter builds the row->token
-        # and row->prob tables: prob as the upper 16 bits of a bf16 bit pattern, token in the low
-        # 32 bits. Fewer temporaries matters here, the 18/30 config has no memory headroom.
-        probs_bits = torch.where(keep, probs, torch.zeros_like(probs)).view(torch.int16).to(torch.int64) & 0xFFFF
-        token_idx = torch.arange(num_tokens, device=dev, dtype=torch.int64).unsqueeze(1)
-        key = probs_bits << 32 | token_idx                                        # [T, E]
-        flat_slot = torch.where(keep, slots, torch.full_like(slots, total_rows)).reshape(-1)
-        flat_key = key.reshape(-1)
-        table = torch.zeros(total_rows + 1, dtype=torch.int64, device=dev)
-        table.scatter_(0, flat_slot, flat_key)
-        token_of_row = (table & 0xFFFFFFFF)[:total_rows]
-        probs_row = ((table >> 32) & 0xFFFF).to(torch.int16).view(torch.bfloat16)[:total_rows]
-
-        hidden_padded = hidden.index_select(0, token_of_row)              # differentiable gather
+        if os.environ.get("QWEN_PAD_MOE_FUSED", "1") == "1":
+            # Three kernel launches instead of a chain of ~10 small ops. Measured host cost with a
+            # deep GPU queue: 0.44 ms vs 6.19 ms for the torch-op version (probe_pad_kernel.py);
+            # the torch-op chain is what made the padded runs slower than baseline.
+            import qwen_pad_kernel as _K
+            if self.bufs is None:
+                self.bufs = {"rank": torch.empty(self.num_tokens, self.num_experts, dtype=torch.int32, device=dev)}
+            self.scaled_in_gather = False
+            map_i8 = local_map.to(torch.int8) if local_map.dtype != torch.int8 else local_map
+            hidden_padded, probs_row, token_of_row, starts, rows, self.bufs = _K.fused_dispatch_into(
+                map_i8, probs, hidden, caps_dev, offsets, total_rows, self.bufs)
+            self._combine_lists = (starts, rows)
+        else:
+            rank = local_map.to(torch.int32).cumsum(dim=0).sub_(1).clamp_min_(0)
+            num_tokens = local_map.shape[0]
+            fits = rank < caps_dev.unsqueeze(0)
+            slots = offsets.unsqueeze(0) + rank
+            keep = local_map & fits
+            probs_bits = torch.where(keep, probs, torch.zeros_like(probs)).view(torch.int16).to(torch.int64) & 0xFFFF
+            token_idx = torch.arange(num_tokens, device=dev, dtype=torch.int64).unsqueeze(1)
+            key = probs_bits << 32 | token_idx
+            flat_slot = torch.where(keep, slots, torch.full_like(slots, total_rows)).reshape(-1)
+            flat_key = key.reshape(-1)
+            table = torch.zeros(total_rows + 1, dtype=torch.int64, device=dev)
+            table.scatter_(0, flat_slot, flat_key)
+            token_of_row = (table & 0xFFFFFFFF)[:total_rows]
+            probs_row = ((table >> 32) & 0xFFFF).to(torch.int16).view(torch.bfloat16)[:total_rows]
+            hidden_padded = hidden.index_select(0, token_of_row)
+            self._combine_lists = None
         if os.environ.get("QWEN_PAD_MOE_MEMLOG", "0") == "1":
             _STATS["calls"] = _STATS.get("calls", 0) + 1
             if _STATS["calls"] % 400 == 0:
@@ -146,7 +157,14 @@ class PaddedDispatch:
 
     def combine(self, expert_out, aux):
         token_of_row, probs_row = aux
-        return _ScaledScatterAdd.apply(expert_out, probs_row, token_of_row, self.num_tokens)
+        lists = getattr(self, "_combine_lists", None)
+        if lists is not None:
+            import qwen_pad_kernel as _K
+            # One program per token sums its own expert rows scaled by the row probability: no
+            # [rows, hidden] scaled copy (that pushed DRAM to 98%, r184) and no atomics.
+            starts, rows = lists
+            return _K.token_combine(expert_out, starts, rows, probs_row, token_of_row, self.num_tokens)
+        return _ScatterAdd.apply(expert_out * probs_row.unsqueeze(-1), token_of_row, self.num_tokens)
 
     def padded_row_mask(self):
         token_of_row, probs_row = self.aux
