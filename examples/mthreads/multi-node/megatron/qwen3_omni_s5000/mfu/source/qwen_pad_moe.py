@@ -31,14 +31,39 @@ def _round_up(value, multiple):
     return ((value + multiple - 1) // multiple) * multiple
 
 
-def _capacity_from(observed, growth=1.0, margin=0, multiple=1):
+def _capacity_from(observed, growth=1.06, margin=8, multiple=8):
     return [max(_round_up(int(c * growth) + margin, multiple), multiple) for c in observed]
+
+
+class _ScaledScatterAdd(torch.autograd.Function):
+    """out[token] += expert_out[row] * prob[row], without materialising the scaled tensor.
+
+    `expert_out * probs` costs a full [rows, hidden] temporary (287 MB at the real shapes), which
+    is what kept the zero-headroom 18/30 config from fitting (r169: 342 MB request, 280 MB free).
+    Scaling in place is safe here because the expert GEMM's backward needs its *input* and the
+    incoming gradient, never its output, and the backward below rebuilds the scaled gradient.
+    """
+
+    @staticmethod
+    def forward(ctx, expert_out, probs_row, token_of_row, num_tokens):
+        ctx.save_for_backward(probs_row, token_of_row)
+        out = torch.zeros(num_tokens, expert_out.shape[-1],
+                          dtype=expert_out.dtype, device=expert_out.device)
+        expert_out.mul_(probs_row.unsqueeze(-1))
+        out.index_add_(0, token_of_row, expert_out)
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_out):
+        probs_row, token_of_row = ctx.saved_tensors
+        grad_scaled = grad_out.index_select(0, token_of_row)
+        return grad_scaled.mul_(probs_row.unsqueeze(-1)), None, None, None
 
 
 class PaddedDispatch:
     """Padded permutation/combine state for one MoE layer (one dispatcher instance)."""
 
-    def __init__(self, num_experts, num_tokens, growth=1.0, margin=0, multiple=1):
+    def __init__(self, num_experts, num_tokens, growth=1.06, margin=8, multiple=8):
         self.num_experts = num_experts
         self.num_tokens = num_tokens
         self.growth = growth
@@ -46,6 +71,10 @@ class PaddedDispatch:
         self.multiple = multiple
         self.caps = None
         self.caps_frozen = False
+        self.geom = None
+        self.geom_caps = None
+        self.observed = None
+        self.obs_left = 8
         self.pending = None
         self.aux = None
 
@@ -56,18 +85,37 @@ class PaddedDispatch:
         """Pad, permute and return (hidden_padded, probs_padded, caps_cpu, aux)."""
         dev = hidden.device
         counts = local_map.sum(dim=0, dtype=torch.int32)
-        exact_first = self.caps is None
-        if exact_first:
-            # First call of this layer for the whole run: use the exact sizes (one host read in
-            # total, 48 for the run) so nothing can overflow before the capacities are known.
+        # Observe the first few calls of this layer (routing right after init is atypical: the
+        # first call gave 88823 pairs where steady state is ~62k, which made both the GEMM work and
+        # the padded buffers 35% larger). A handful of one-off host reads per layer is cheap; then
+        # the capacities are frozen at the observed maximum so nothing changes per call.
+        if self.caps is None:
+            # Routing right after init is atypical (the first call gave 88823 pairs where steady
+            # state is ~65k, and a max over the first calls reached 107k = +64% GEMM work). Read the
+            # counts on the first few calls and freeze once, sized from the *last* of them so the
+            # capacities reflect warm routing; a handful of one-off host reads per layer is cheap
+            # compared with the 12.2 ms per-call sync this removes.
             observed = [int(v) for v in counts.cpu().tolist()]
-            self.caps = _capacity_from(observed, self.growth, self.margin, self.multiple)
-            caps = list(observed)
-
-        caps = caps if exact_first else self.caps
-        caps_dev = torch.tensor(caps, device=dev, dtype=torch.int64)
-        offsets = torch.cumsum(caps_dev, 0) - caps_dev                    # [G] block starts
-        total_rows = int(sum(caps))
+            self.obs_left -= 1
+            if self.obs_left > 0:
+                caps = observed                       # exact for now, nothing can overflow
+            else:
+                self.caps = _capacity_from(observed, self.growth, self.margin, self.multiple)
+                self.caps_frozen = True
+                caps = self.caps
+        else:
+            caps = self.caps
+        # Cache the frozen geometry: rebuilding it per call meant a pageable H2D copy of the
+        # capacities, which synchronises with the stream and waited on the GPU queue (19 ms per
+        # layer measured in r163/r167 -- the very stall this patch exists to remove).
+        if self.geom_caps is not None and tuple(caps) == self.geom_caps:
+            caps_dev, offsets, total_rows = self.geom
+        else:
+            caps_dev = torch.tensor(caps, device=dev, dtype=torch.int64)
+            offsets = torch.cumsum(caps_dev, 0) - caps_dev                # [G] block starts
+            total_rows = int(sum(caps))
+            self.geom = (caps_dev, offsets, total_rows)
+            self.geom_caps = tuple(caps)
 
         cum = local_map.to(torch.int32).cumsum(dim=0)                     # running per-expert count
         rank = (cum - 1).clamp(min=0)
@@ -103,10 +151,7 @@ class PaddedDispatch:
 
     def combine(self, expert_out, aux):
         token_of_row, probs_row = aux
-        out = torch.zeros(self.num_tokens, expert_out.shape[-1],
-                          dtype=expert_out.dtype, device=expert_out.device)
-        out.index_add_(0, token_of_row, expert_out * probs_row.unsqueeze(-1))
-        return out
+        return _ScaledScatterAdd.apply(expert_out, probs_row, token_of_row, self.num_tokens)
 
     def padded_row_mask(self):
         token_of_row, probs_row = self.aux
