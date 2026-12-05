@@ -482,6 +482,19 @@ PY
             grep -q -- "--packing true" "$dir/project/scripts/run_train_megatron.sh" || { echo "PACKING insert did not apply" >&2; exit 2; }
         fi
     fi
+    # EP_SYNC=1: EP-group barrier before each MoE dispatch (qwen_ep_sync.py). Diagnostic: moves the
+    # collective wait into a barrier to test whether the ranks arrive desynchronised.
+    if [[ "${EP_SYNC:-0}" == 1 ]]; then
+        cp "$src"/qwen_ep_sync.py "$dir/project/scripts/qwen_ep_sync.py"
+        sed -i 's/^    install_pad_moe()$/    install_pad_moe()\n    from qwen_ep_sync import install as install_ep_sync\n    install_ep_sync()/' "$dir/project/scripts/sft_main.py"
+        if ! grep -q "install_ep_sync" "$dir/project/scripts/sft_main.py"; then
+            sed -i 's/^    install_gloo_p2p()$/    install_gloo_p2p()\n    from qwen_ep_sync import install as install_ep_sync\n    install_ep_sync()/' "$dir/project/scripts/sft_main.py"
+        fi
+        n=$(grep -c "install_ep_sync()" "$dir/project/scripts/sft_main.py")
+        [[ "$n" == 1 ]] || { echo "EP_SYNC import applied $n times (need exactly 1)" >&2; exit 2; }
+        sed -i "s/^export PYTHONUNBUFFERED=1$/export PYTHONUNBUFFERED=1\nexport QWEN_EP_SYNC=1/" "$dir/project/scripts/run_train_megatron.sh"
+        grep -q "QWEN_EP_SYNC=1" "$dir/project/scripts/run_train_megatron.sh" || { echo "EP_SYNC env did not apply" >&2; exit 2; }
+    fi
     # PERMUTE_FUSION=0 turns off TE's fused MoE permute (crashes on this TE/MUSA build with the alltoall dispatcher).
     if [[ "${PERMUTE_FUSION:-1}" == 0 ]]; then
         sed -i 's/--moe_permute_fusion true/--moe_permute_fusion false/' "$train"
