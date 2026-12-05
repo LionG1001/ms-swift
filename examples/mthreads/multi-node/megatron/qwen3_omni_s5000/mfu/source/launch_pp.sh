@@ -382,7 +382,7 @@ PY
         cp "$src"/qwen_pad_moe.py "$dir/project/scripts/qwen_pad_moe.py"
         sed -i 's/^    install_windowed_moe()$/    install_windowed_moe()\n    from qwen_pad_moe import install as install_pad_moe\n    install_pad_moe()/' "$dir/project/scripts/sft_main.py"
         grep -q "install_pad_moe" "$dir/project/scripts/sft_main.py" || { echo "PAD_MOE import did not apply" >&2; exit 2; }
-        sed -i "s/^export PYTHONUNBUFFERED=1$/export PYTHONUNBUFFERED=1\nexport QWEN_PAD_MOE=1\nexport QWEN_PAD_MOE_MEMLOG=1\nexport QWEN_PAD_MOE_TIMERS=1/" "$dir/project/scripts/run_train_megatron.sh"
+        sed -i "s/^export PYTHONUNBUFFERED=1$/export PYTHONUNBUFFERED=1\nexport QWEN_PAD_MOE=1\nexport QWEN_PAD_MOE_MEMLOG=1\nexport QWEN_PAD_MOE_TIMERS=1\nexport QWEN_PAD_MOE_MPS=\${MB_PER_RANK}/" "$dir/project/scripts/run_train_megatron.sh"
         grep -q "QWEN_PAD_MOE=1" "$dir/project/scripts/run_train_megatron.sh" || { echo "PAD_MOE env did not apply" >&2; exit 2; }
     fi
 # DEV_MOE=1: remove the per-layer tokens_per_expert host sync. Counts stay on the device, the

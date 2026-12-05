@@ -74,7 +74,8 @@ class PaddedDispatch:
         self.geom = None
         self.geom_caps = None
         self.observed = None
-        self.obs_left = 8
+        self.calls = 0
+        self.micro_per_step = int(os.environ.get("QWEN_PAD_MOE_MPS", "64"))
         self.pending = None
         self.aux = None
 
@@ -85,28 +86,24 @@ class PaddedDispatch:
         """Pad, permute and return (hidden_padded, probs_padded, caps_cpu, aux)."""
         dev = hidden.device
         counts = local_map.sum(dim=0, dtype=torch.int32)
-        # Observe the first few calls of this layer (routing right after init is atypical: the
-        # first call gave 88823 pairs where steady state is ~62k, which made both the GEMM work and
-        # the padded buffers 35% larger). A handful of one-off host reads per layer is cheap; then
-        # the capacities are frozen at the observed maximum so nothing changes per call.
-        if self.caps is None:
-            # Routing right after init is atypical (the first call gave 88823 pairs where steady
-            # state is ~65k, and a max over the first calls reached 107k = +64% GEMM work). Read the
-            # counts on the first few calls and freeze once, sized from the *last* of them so the
-            # capacities reflect warm routing; a handful of one-off host reads per layer is cheap
-            # compared with the 12.2 ms per-call sync this removes.
+        # Capacities are re-derived once per *step* (on the first micro-batch of the step) from an
+        # exact read, and reused for the remaining micro-batches of that step. Routing drifts
+        # between steps and differs a lot between ranks on this fixture, so a capacity frozen once
+        # for the whole run is both too small and too large (r171: +64% GEMM work, r173: OOM).
+        # One read per layer per step is ~0.5 s per step, versus the 12.2 ms per-layer sync this
+        # patch removes. Between refreshes an overflow is routed to the trash row, never written
+        # out of its block.
+        self.calls += 1
+        refresh = self.calls % self.micro_per_step == 1
+        if refresh:
             observed = [int(v) for v in counts.cpu().tolist()]
-            self.obs_left -= 1
-            if self.obs_left > 0:
-                caps = observed                       # exact for now, nothing can overflow
-            else:
-                self.caps = _capacity_from(observed, self.growth, self.margin, self.multiple)
-                self.caps_frozen = True
-                caps = self.caps
-        else:
-            caps = self.caps
-        # Cache the frozen geometry: rebuilding it per call meant a pageable H2D copy of the
-        # capacities, which synchronises with the stream and waited on the GPU queue (19 ms per
+            # Size from this step's own observation only. A running maximum across steps only ever
+            # grows on this fixture (one layer reached 124280 rows for ~62k real pairs, r174).
+            self.observed = observed
+            self.caps = _capacity_from(observed, self.growth, self.margin, self.multiple)
+        caps = self.caps
+        # Cache the geometry per capacity set: rebuilding it per call meant a pageable H2D copy of
+        # the capacities, which synchronises with the stream and waited on the GPU queue (19 ms per
         # layer measured in r163/r167 -- the very stall this patch exists to remove).
         if self.geom_caps is not None and tuple(caps) == self.geom_caps:
             caps_dev, offsets, total_rows = self.geom
@@ -117,27 +114,25 @@ class PaddedDispatch:
             self.geom = (caps_dev, offsets, total_rows)
             self.geom_caps = tuple(caps)
 
-        cum = local_map.to(torch.int32).cumsum(dim=0)                     # running per-expert count
-        rank = (cum - 1).clamp(min=0)
-        caps_dev_i = caps_dev.unsqueeze(0)
-        fits = rank < caps_dev_i                                          # never exceed the block
-        slots = offsets.unsqueeze(0) + rank.to(torch.int64)               # [T, E]
-        trash = torch.full_like(slots, total_rows)
-        flat_slot = torch.where(local_map & fits, slots, trash).reshape(-1)
-
-        flat_token = torch.arange(self.num_tokens, device=dev, dtype=torch.int64)[:, None] \
-            .expand_as(local_map).reshape(-1)
-
-        token_of_row = torch.zeros(total_rows + 1, dtype=torch.int64, device=dev)
-        token_of_row.scatter_(0, flat_slot, flat_token)
-        row_hit = torch.zeros(total_rows + 1, dtype=torch.bool, device=dev)
-        row_hit.scatter_(0, flat_slot, torch.ones_like(flat_slot, dtype=torch.bool))
-        probs_to = torch.zeros(total_rows + 1, dtype=probs.dtype, device=dev)
-        probs_to.scatter_(0, flat_slot, torch.where(local_map, probs, torch.zeros_like(probs)).reshape(-1))
-
-        token_of_row = token_of_row[:total_rows]
-        probs_row = torch.where(row_hit[:total_rows], probs_to[:total_rows],
-                                torch.zeros((), dtype=probs.dtype, device=dev))
+        # Slot of each (token, expert) pair inside its expert's block; a pair that does not fit
+        # goes to the trash row instead of being written outside its block.
+        rank = local_map.to(torch.int32).cumsum(dim=0).sub_(1).clamp_min_(0)     # [T, E], in place
+        num_tokens = local_map.shape[0]
+        fits = rank < caps_dev.unsqueeze(0)
+        slots = offsets.unsqueeze(0) + rank                                       # [T, E]
+        keep = local_map & fits
+        # Pack (token, prob) per pair into one int64 key so a single scatter builds the row->token
+        # and row->prob tables: prob as the upper 16 bits of a bf16 bit pattern, token in the low
+        # 32 bits. Fewer temporaries matters here, the 18/30 config has no memory headroom.
+        probs_bits = torch.where(keep, probs, torch.zeros_like(probs)).view(torch.int16).to(torch.int64) & 0xFFFF
+        token_idx = torch.arange(num_tokens, device=dev, dtype=torch.int64).unsqueeze(1)
+        key = probs_bits << 32 | token_idx                                        # [T, E]
+        flat_slot = torch.where(keep, slots, torch.full_like(slots, total_rows)).reshape(-1)
+        flat_key = key.reshape(-1)
+        table = torch.zeros(total_rows + 1, dtype=torch.int64, device=dev)
+        table.scatter_(0, flat_slot, flat_key)
+        token_of_row = (table & 0xFFFFFFFF)[:total_rows]
+        probs_row = ((table >> 32) & 0xFFFF).to(torch.int16).view(torch.bfloat16)[:total_rows]
 
         hidden_padded = hidden.index_select(0, token_of_row)              # differentiable gather
         if os.environ.get("QWEN_PAD_MOE_MEMLOG", "0") == "1":
@@ -183,7 +178,8 @@ def install():
             if _TIMERS["n"] % 300 == 0:
                 n = _TIMERS["n"]
                 print(f"QWEN_PAD_MOE timers: build_avg={_TIMERS['build'] / n * 1e3:.2f}ms "
-                      f"combine_avg={_TIMERS.get('combine', 0.0) / n * 1e3:.2f}ms calls={n}", flush=True)
+                      f"combine_avg={_TIMERS.get('combine', 0.0) / n * 1e3:.2f}ms "
+                      f"expert_avg={_TIMERS.get('expert', 0.0) / n * 1e3:.2f}ms calls={n}", flush=True)
         self.local_map = local_map
         self.local_probs = probs_p
         self._pad_aux = aux
@@ -218,6 +214,25 @@ def install():
         if _TIMERS.get("on"):
             _TIMERS["combine"] = _TIMERS.get("combine", 0.0) + (_t.perf_counter() - _t0)
         return out
+
+    # Time the expert block (TE grouped GEMM + activation) so its cost can be compared with the
+    # dispatch/combine we add. Swallows nothing: just wraps the forward.
+    try:
+        from megatron.core.transformer.moe import experts as _experts
+
+        _orig_fwd = _experts.TEGroupedMLP.forward
+
+        def _timed_fwd(self, x, tpe, pp, *a, **k):
+            import time as _t
+            _t0 = _t.perf_counter()
+            out = _orig_fwd(self, x, tpe, pp, *a, **k)
+            if _TIMERS.get("on"):
+                _TIMERS["expert"] = _TIMERS.get("expert", 0.0) + (_t.perf_counter() - _t0)
+            return out
+
+        _experts.TEGroupedMLP.forward = _timed_fwd
+    except Exception as _exc:  # noqa: BLE001
+        print(f"QWEN_PAD_MOE: expert timer not installed: {_exc}", flush=True)
 
     dispatcher.dispatch_postprocess = dispatch_postprocess
     dispatcher.combine_preprocess = combine_preprocess
