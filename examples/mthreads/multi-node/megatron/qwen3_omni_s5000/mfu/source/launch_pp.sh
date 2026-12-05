@@ -312,6 +312,16 @@ PY
         grep -q "moe_flex_dispatcher_backend" "$dir/project/scripts/run_train_megatron.sh" || { echo "flex backend arg did not apply" >&2; exit 2; }
     fi
     cp "$src"/container_sft_pp.sh "$dir/container_sft.sh"   # start_sft_node.sh execs container_sft.sh by name
+    # FIXTURE=<dir under fixtures/>: which dataset to train on. The default is the 8192-token
+    # fixture; qwen16k is the same speech played twice (16384 tokens, 11.1% supervised), built by
+    # source/make_fixture_16k.py for the longer-sequence experiment (Megatron forces
+    # micro_batch_size=1 on the fixed-length path, so sequence length is the way to feed the
+    # experts more tokens per call).
+    if [[ -n "${FIXTURE:-}" ]]; then
+        sed -i "s#fixtures/qwen/#fixtures/${FIXTURE}/#g" "$dir/container_sft.sh"
+        grep -q "fixtures/${FIXTURE}/train.jsonl" "$dir/container_sft.sh" || { echo "FIXTURE rewrite did not apply" >&2; exit 2; }
+        [[ -f "$root/fixtures/${FIXTURE}/manifest.json" ]] || { echo "fixture $root/fixtures/${FIXTURE}/manifest.json missing" >&2; exit 2; }
+    fi
     cp "$src"/qwen_opt_permute_reuse.py "$dir/project/scripts/qwen_permute_reuse.py"
     cp "$src"/qwen_gloo_p2p.py "$src"/qwen_tcp_p2p.py "$src"/qwen_windowed_moe.py "$src"/qwen_no_core_attn_recompute.py "$src"/qwen_cpu_pin.py "$src"/qwen_compile.py "$dir/project/scripts/"
     if [[ "$SKIP_RANK1" == 1 ]]; then cp "$src"/qwen_skip_rank1.py "$dir/project/scripts/qwen_skip_rank1.py"; fi
