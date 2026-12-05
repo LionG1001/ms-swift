@@ -24,58 +24,38 @@ import torch
 
 
 _STATS = {}
+_TIMERS = {"on": os.environ.get("QWEN_PAD_MOE_TIMERS", "0") == "1"}
 
 
 def _round_up(value, multiple):
     return ((value + multiple - 1) // multiple) * multiple
 
 
-def _capacity_from(observed, growth=1.0, margin=8, multiple=8):
+def _capacity_from(observed, growth=1.0, margin=0, multiple=1):
     return [max(_round_up(int(c * growth) + margin, multiple), multiple) for c in observed]
 
 
 class PaddedDispatch:
     """Padded permutation/combine state for one MoE layer (one dispatcher instance)."""
 
-    def __init__(self, num_experts, num_tokens, growth=1.0, margin=8, multiple=8):
+    def __init__(self, num_experts, num_tokens, growth=1.0, margin=0, multiple=1):
         self.num_experts = num_experts
         self.num_tokens = num_tokens
         self.growth = growth
         self.margin = margin
         self.multiple = multiple
         self.caps = None
+        self.caps_frozen = False
         self.pending = None
         self.aux = None
 
-    def _refresh_caps(self):
-        """Adopt the previous call's counts if the async copy has landed (never blocks)."""
-        if self.pending is None:
-            return
-        buf, event = self.pending
-        if not event.query():
-            return
-        observed = [int(v) for v in buf.tolist()]
-        if not any(observed):
-            return
-        caps = _capacity_from(observed, self.growth, self.margin, self.multiple)
-        if self.caps is None or any(c > old for c, old in zip(caps, self.caps)):
-            self.caps = caps
-
     def _remember(self, counts):
-        if self.pending is None:
-            buf = torch.empty(self.num_experts, dtype=torch.int32, pin_memory=True)
-        else:
-            buf = self.pending[0]
-        buf.copy_(counts, non_blocking=True)
-        event = torch.musa.Event()
-        event.record()
-        self.pending = (buf, event)
+        """No per-call readback: the copy waited on the GPU queue and cost 19 ms per layer."""
 
     def build(self, local_map, probs, hidden):
         """Pad, permute and return (hidden_padded, probs_padded, caps_cpu, aux)."""
         dev = hidden.device
         counts = local_map.sum(dim=0, dtype=torch.int32)
-        self._refresh_caps()
         exact_first = self.caps is None
         if exact_first:
             # First call of this layer for the whole run: use the exact sizes (one host read in
@@ -119,7 +99,6 @@ class PaddedDispatch:
                       f"alloc={torch.musa.memory_allocated() / 2**30:.2f} GiB "
                       f"peak={torch.musa.max_memory_allocated() / 2**30:.2f} GiB", flush=True)
         self.aux = (token_of_row, probs_row)
-        self._remember(counts)
         return hidden_padded, probs_row, torch.tensor(caps, dtype=torch.int32), self.aux
 
     def combine(self, expert_out, aux):
@@ -150,7 +129,16 @@ def install():
         if state is None:
             state = PaddedDispatch(local_map.shape[1], hidden_states.shape[0])
             self.__dict__["_pad_moe"] = state
+        import time as _t
+        _t0 = _t.perf_counter()
         hidden_p, probs_p, caps, aux = state.build(local_map, local_probs, hidden_states)
+        if _TIMERS.get("on"):
+            _TIMERS["build"] = _TIMERS.get("build", 0.0) + (_t.perf_counter() - _t0)
+            _TIMERS["n"] = _TIMERS.get("n", 0) + 1
+            if _TIMERS["n"] % 300 == 0:
+                n = _TIMERS["n"]
+                print(f"QWEN_PAD_MOE timers: build_avg={_TIMERS['build'] / n * 1e3:.2f}ms "
+                      f"combine_avg={_TIMERS.get('combine', 0.0) / n * 1e3:.2f}ms calls={n}", flush=True)
         self.local_map = local_map
         self.local_probs = probs_p
         self._pad_aux = aux
@@ -159,7 +147,15 @@ def install():
         # before the EP all-gather, which we replace). The reduce-scatter divides the token count by
         # ep_size, so rebuild that shape here.
         ep_size = int(getattr(self, "ep_size", 1) or 1)
-        self.hidden_shape = (hidden_states.shape[0] // ep_size,) + tuple(hidden_states.shape[1:])
+        gathered = tuple(hidden_states.shape)
+        pre_rows = gathered[0] // ep_size
+        # The stock dispatcher records the *3-D* pre-gather shape [seq, batch, hidden]; restoring a
+        # 2-D shape here changes the downstream torch.compile region and trips inductor's MUSA
+        # XBLOCK limit (16384 > 4096).
+        if len(gathered) >= 3:
+            self.hidden_shape = (pre_rows,) + gathered[1:]
+        else:
+            self.hidden_shape = (pre_rows, 1, gathered[-1])
         if not reported and os.environ.get("RANK", "0") == "0":
             print(f"QWEN_PAD_MOE: capacity-padded experts, caps[:4]={caps[:4].tolist()} "
                   f"rows={int(caps.sum())}", flush=True)
@@ -171,7 +167,12 @@ def install():
         aux = self.__dict__.get("_pad_aux")
         if state is None or aux is None:
             raise RuntimeError("QWEN_PAD_MOE: combine without a padded dispatch")
-        return state.combine(hidden_states, aux)
+        import time as _t
+        _t0 = _t.perf_counter()
+        out = state.combine(hidden_states, aux)
+        if _TIMERS.get("on"):
+            _TIMERS["combine"] = _TIMERS.get("combine", 0.0) + (_t.perf_counter() - _t0)
+        return out
 
     dispatcher.dispatch_postprocess = dispatch_postprocess
     dispatcher.combine_preprocess = combine_preprocess
