@@ -174,6 +174,11 @@ def _ace_all_gather(bucket_group, sync):
             _memcpy(_ptr(sync.send_win.value + peer * shard_bytes), _ptr(local.data_ptr()), shard_bytes, copy_ptr)
     _settle_copy_stream(copy_ptr)
     ace_stream.wait_stream(copy_stream)
+    # One exchange then one copy-out per bucket. They cannot be batched separately: every
+    # bucket's exchange lands in the same receive window (sized to the largest bucket, and
+    # mcclMemAlloc already fails at 640 MB), so bucket i's data must be copied out before
+    # bucket i+1's exchange overwrites the window. Giving each bucket its own window would
+    # need n_buckets x 164 MB of symmetric memory, which does not fit.
     with torch.cuda.stream(ace_stream):
         for bucket in buckets:
             full = bucket.param_data
