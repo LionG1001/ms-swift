@@ -148,6 +148,19 @@ PY
             sed -i "s/^export PYTHONUNBUFFERED=1$/export PYTHONUNBUFFERED=1\nexport QWEN_P2P_DICT=1/" "$dir/project/scripts/run_train_megatron.sh"
         fi
         grep -q "QWEN_P2P_DICT=1" "$dir/project/scripts/run_train_megatron.sh" || { echo "QWEN_P2P_DICT export did not apply" >&2; exit 2; }
+        # Diagnostics for the overlap deadlock: per-rank p2p frame trace and stack dumps.
+        if ! grep -q "QWEN_TCP_TRACE=1" "$dir/project/scripts/run_train_megatron.sh"; then
+            sed -i "s/^export PYTHONUNBUFFERED=1$/export PYTHONUNBUFFERED=1\nexport QWEN_TCP_TRACE=${P2P_TRACE:-0}\nexport QWEN_FAULTHANDLER=1/" "$dir/project/scripts/run_train_megatron.sh"
+        fi
+        # The overlap schedule prefetches several micro-batches per peer; the transport rings
+        # must be at least as deep or the receiver thread stalls on a busy device slot and both
+        # sides deadlock (r197-r199: stage 0 posted 5 sends, stage 1 never got past its 2nd recv
+        # with the default ring=4 / dev_ring=2).
+        if [[ -n "${P2P_RING:-}" ]] && ! grep -q "QWEN_TCP_RING=" "$dir/project/scripts/run_train_megatron.sh"; then
+            sed -i "s/^export PYTHONUNBUFFERED=1$/export PYTHONUNBUFFERED=1\nexport QWEN_TCP_RING=${P2P_RING}\nexport QWEN_TCP_DEV_RING=${P2P_DEV_RING:-2}/" "$dir/project/scripts/run_train_megatron.sh"
+            grep -q "QWEN_TCP_RING=${P2P_RING}" "$dir/project/scripts/run_train_megatron.sh" || { echo "P2P_RING env did not apply" >&2; exit 2; }
+        fi
+        cp "$src"/qwen_gloo_p2p.py "$dir/project/scripts/qwen_gloo_p2p.py"
     fi
     # FP8=1: fp8 training (swift --fp8_format, e4m3 by default; FP8_RECIPE selects the
     # scaling recipe). Measured on S5000: fp8 GEMM 715 TFLOP/s vs bf16 376, i.e. the only

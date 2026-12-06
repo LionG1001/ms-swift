@@ -107,7 +107,6 @@ class _Peer:
         self.n_dev = dev_ring
         self.dev_ring = [None] * dev_ring
         self.dev_busy = [False] * dev_ring  # device slot not yet consumed by wait_recv
-        self.dev_events = [None] * dev_ring  # event after the consumer's D2D copy of that slot
         threading.Thread(target=self._send_loop, name=f"tcp-p2p-send-{rank}", daemon=True).start()
         threading.Thread(target=self._recv_loop, name=f"tcp-p2p-recv-{rank}", daemon=True).start()
 
@@ -159,23 +158,18 @@ class _Peer:
                 _read_exact(self.recv_sock, memoryview(entry[0]), nbytes)
                 if self.async_mode:
                     # Land on the GPU right away; wait for the main thread to release the slot.
-                    # Release only means "the consumer's D2D copy is enqueued": its completion
-                    # event is synchronised here, off the main thread, before the slot is reused.
                     dslot = slot % self.n_dev
                     with self.recv_cond:
                         while self.dev_busy[dslot] and not self.recv_errors:
                             self.recv_cond.wait(0.5)
                         self.dev_busy[dslot] = True
-                    ev = self.dev_events[dslot]
-                    if ev is not None:
-                        ev.synchronize()
                     dev = self.dev_ring[dslot]
                     if dev is None or dev.numel() < nbytes:
                         dev = torch.empty(max(nbytes, 1), dtype=torch.uint8, device="musa")
                         self.dev_ring[dslot] = dev
                     host_u8 = torch.frombuffer(memoryview(entry[0]), dtype=torch.uint8)[:nbytes]
                     dev[:nbytes].copy_(host_u8)  # pageable H2D on this thread; stream-ordered
-                    entry[3] = (dslot, dev[:nbytes], None)  # the consumer records an event after its D2D copy
+                    entry[3] = (dslot, dev[:nbytes])
             except Exception as exc:
                 _dbg(f"recv from rank {self.rank} failed: {exc!r}")
                 with self.recv_cond:
@@ -222,12 +216,9 @@ class _Peer:
             landed = entry[3] if self.async_mode else None
         with torch.no_grad():
             if landed is not None:
-                dslot, dev, _ = landed
+                dslot, dev = landed
                 tensor.view(torch.uint8).reshape(-1).copy_(dev)
-                ev = torch.musa.Event()
-                ev.record()  # the D2D copy above is enqueued, not done: the slot is released
-                with self.recv_cond:  # only after the reader thread has seen this event
-                    self.dev_events[dslot] = ev
+                with self.recv_cond:
                     self.dev_busy[dslot] = False
                     self.recv_cond.notify_all()
             else:
@@ -407,11 +398,7 @@ class _TcpReq:
 def tcp_isend(tensor, dst):
     peer = _peers[dst]
     if peer.async_mode:
-        # Clone on the GPU first (stream-ordered, ~0.1 ms for 32 MiB): the caller's wait()
-        # returns immediately and the caller's tensor may be reused or overwritten while the
-        # send thread is still staging it (NaN gradients in r64). The clone is owned by the
-        # send queue until the staging copy has consumed it.
-        peer.post_send_tensor(tensor.detach().clone())
+        peer.post_send_tensor(tensor)
         return _TcpReq(lambda: None, None, f"tcp isend (async) {tuple(tensor.shape)} {tensor.dtype} -> rank {dst}")
     host = _g._host_buffer(_g._send_buf, tensor)
     host.copy_(tensor)
