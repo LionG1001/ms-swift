@@ -508,6 +508,16 @@ PY
         sed -i "s/^export PYTHONUNBUFFERED=1$/export PYTHONUNBUFFERED=1\nexport QWEN_EP_SYNC=1/" "$dir/project/scripts/run_train_megatron.sh"
         grep -q "QWEN_EP_SYNC=1" "$dir/project/scripts/run_train_megatron.sh" || { echo "EP_SYNC env did not apply" >&2; exit 2; }
     fi
+    # ETP=<n>: expert tensor parallel size (--expert_tensor_parallel_size). EP x ETP must equal
+    # the 8 ranks of a stage. With ETP>1 every rank owns a 1/ETP slice of the ffn dimension of
+    # ALL experts instead of 1/EP of the experts, so tokens never leave the rank: the per-layer
+    # AllGather + ReduceScatter of the hidden states (268 MB per rank per layer at EP4) becomes
+    # one all-reduce of the fc2 output (50 MB) -- a different ownership structure, see
+    # source/bound_etp.py. EP is then 8/ETP.
+    if [[ -n "${ETP:-}" ]]; then
+        sed -i "s/^  --expert_tensor_parallel_size 1 \\\\$/  --expert_tensor_parallel_size ${ETP} \\\\/" "$dir/project/scripts/run_train_megatron.sh"
+        grep -q -- "--expert_tensor_parallel_size ${ETP}" "$dir/project/scripts/run_train_megatron.sh" || { echo "ETP insert did not apply" >&2; exit 2; }
+    fi
     # PERMUTE_FUSION=0 turns off TE's fused MoE permute (crashes on this TE/MUSA build with the alltoall dispatcher).
     if [[ "${PERMUTE_FUSION:-1}" == 0 ]]; then
         sed -i 's/--moe_permute_fusion true/--moe_permute_fusion false/' "$train"

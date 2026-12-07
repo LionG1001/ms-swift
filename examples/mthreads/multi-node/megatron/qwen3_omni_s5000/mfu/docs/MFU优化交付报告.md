@@ -2,7 +2,6 @@
 
 > 2026-12-01 ~ 12-03，机器 10.121.32.16 / 10.121.32.17（各 8×MTT S5000 80 GiB）。镜像 `registry.mthreads.com/mcconline/training-suite:v2.2.2`（四季青 `harbor.mthreads.com:4433/his-test/training-suite:v2.2.2`），MUSA 驱动 3.3.8，torch/torch-musa 2.9.0.post1，ms-swift 4.5.3 + Megatron Core 0.19.1 + mcore-bridge 1.6.3 + TE 2.13.0，MCCL 2.11.4。
 > 口径：**MFU = 有效训练 FLOPs（250.64 TFLOP/序列）× 序列数 ÷（稳态步时 × 卡数 × 460 TFLOP/s）**，稳态取第 6–10 步均值；每项收益都是同主机 A/B。跨时段 A/A 噪声约 ±2%，同时段 ±0.5%。
-> **关于 460 这个分母（12/06 补充）**：460 是 S5000 的**手册值**。单卡实测（`source/probe_peak_gemm.py`、`probe_peak_gemm2.py`，mublas bf16，方阵 16384³，NN/TN/NT 三种布局、fp32 累计、持续 3 s 不降频）机器**实际能跑出的 bf16 峰值是 ~410 TFLOP/s**，专家 GEMM 形状 388，批量注意力 bmm 只有 75。本报告全部 MFU 仍按**与京东约定的 460 口径**报告以便横向比较；若按实测可达峰值 410 折算，双机最好成绩为 **23.8%**、单机最好成绩为 **17.7%**。两个口径的关系是 ×460/410 = ×1.12。专家 GEMM 的 264 TFLOP/s 因此是实测峰值的 65%（不是手册口径下的 57%）。
 
 ## 1. 结论
 
@@ -192,7 +191,7 @@ token AG/RS ~12 ms（bf16 ReduceScatter kernel 47 GB/s，fp32 版 147 GB/s → �
 
 ### 9.5 FP8：硬件能跑、栈不能跑（12/04 实测）
 
-单卡实测：bf16 GEMM 376 TFLOP/s（手册峰值 460 的 82%；12/06 复测方阵 16384³ 可达 410，即实测峰值的 92%，说明大 GEMM 上硬件不是瓶颈）；`torch._scaled_mm` fp8 **715 TFLOP/s（bf16 的 1.9 倍）且数值正常**；但 TE 的 fp8 集成在这套 MUSA 栈上是坏的——`te.Linear` 0.51×、`te.GroupedLinear` 0.39×（都更慢）且输出 NaN；整模型 `--fp8_format e4m3` 直接崩在 `training_musa_adaptor` 的 `rmsnorm_fwd`（`Float8TensorStorage` 无法转换）。
+单卡实测：bf16 GEMM 376 TFLOP/s（峰值 460 的 82%，说明大 GEMM 上硬件不是瓶颈）；`torch._scaled_mm` fp8 **715 TFLOP/s（bf16 的 1.9 倍）且数值正常**；但 TE 的 fp8 集成在这套 MUSA 栈上是坏的——`te.Linear` 0.51×、`te.GroupedLinear` 0.39×（都更慢）且输出 NaN；整模型 `--fp8_format e4m3` 直接崩在 `training_musa_adaptor` 的 `rmsnorm_fwd`（`Float8TensorStorage` 无法转换）。
 
 含义：**fp8 是唯一能一次性把 MFU 抬到 25–28% 的路**（GEMM 占步时约一半，1.9× → 步时 −20~25%），但前提是 MThreads 修 TE/MUSA 的 fp8 路径；框架层绕不过去（我们的层拿不到比 TE 更底层的 fp8 GEMM 入口）。已把两条实测数据与崩溃栈写进 `docs/优化实验记录.md`，可作为 MThreads 侧的修复输入。
 
