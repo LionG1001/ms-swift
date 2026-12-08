@@ -27,9 +27,14 @@ def install():
     if n <= 0:
         return
     m = int(os.environ.get("QWEN_MICROBATCHES_PER_STEP", "0"))
+    # QWEN_MOE_RECOMPUTE_MAX_STAGE: only stages 0..max recompute. With one stage per node the
+    # in-flight count is pp - stage, so on PP4 the rule below would recompute 1/4 of the
+    # micro-batches on stage 0 (needed), 1/3 on stage 1 (borderline) and 1/2 on stage 2 (not
+    # needed at all: 2 in flight x 12 layers x 1.74 GiB is half the budget). Launcher: MOE_MAX_STAGE.
+    max_stage = int(os.environ.get("QWEN_MOE_RECOMPUTE_MAX_STAGE", "1000000"))
     # One pipeline stage per node: stage rank = RANK // ranks-per-node, window = pp - stage rank.
     # Resolved lazily because parallel_state is not initialised at install time.
-    state = {"window": None}
+    state = {"window": None, "stage": None}
     original = _tb.TransformerBlock.forward
     counter = [0]
 
@@ -39,8 +44,9 @@ def install():
             ranks_per_node = int(os.environ.get("QWEN_RANKS_PER_NODE", os.environ.get("NPROC_PER_NODE", "8")))
             rank = int(os.environ.get("RANK", "0")) // max(ranks_per_node, 1)
             state["window"] = pp - rank
+            state["stage"] = rank
             if int(os.environ.get("RANK", "0")) == 0:
-                print(f"QWEN_MOE_RECOMPUTE_WINDOW={n}: window={state['window']} (pp={pp}, stage={rank}), micro-batches/step={m}", flush=True)
+                print(f"QWEN_MOE_RECOMPUTE_WINDOW={n}: window={state['window']} (pp={pp}, stage={rank}), micro-batches/step={m}, max_stage={max_stage}", flush=True)
         window = state["window"]
         if m > 0 and torch.is_grad_enabled():
             k = counter[0] % m
@@ -48,7 +54,7 @@ def install():
             # Stages with a single in-flight micro-batch (the last stage) never need the
             # memory relief: force recompute off there instead of leaving the init value
             # (which is True whenever "moe" is in recompute_modules).
-            flag = window > 1 and (k % window) < n
+            flag = window > 1 and state["stage"] <= max_stage and (k % window) < n
             for layer in self.layers:
                 if getattr(layer, "recompute_moe", None) is not None:
                     layer.recompute_moe = flag

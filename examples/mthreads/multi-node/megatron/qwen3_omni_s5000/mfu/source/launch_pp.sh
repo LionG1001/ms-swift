@@ -466,6 +466,13 @@ fi
         sed -i "s/^export PYTHONUNBUFFERED=1$/export PYTHONUNBUFFERED=1\nexport QWEN_GLOO_STREAM_GROUPS=1/" "$dir/project/scripts/run_train_megatron.sh"
         grep -q "QWEN_GLOO_STREAM_GROUPS=1" "$dir/project/scripts/run_train_megatron.sh" || { echo "GLOO_STREAMS env did not apply" >&2; exit 2; }
     fi
+    # MOE_MAX_STAGE=N: with MOE_WINDOW, only pipeline stages 0..N recompute their oldest in-flight
+    # micro-batch. On PP4 the default rule would also recompute 1/3 of stage 1 and 1/2 of stage 2,
+    # which do not need the memory relief (2 in flight x 12 layers x 1.74 GiB is half the budget).
+    if [[ -n "${MOE_MAX_STAGE:-}" ]]; then
+        sed -i "s/^export PYTHONUNBUFFERED=1$/export PYTHONUNBUFFERED=1\nexport QWEN_MOE_RECOMPUTE_MAX_STAGE=${MOE_MAX_STAGE}/" "$dir/project/scripts/run_train_megatron.sh"
+        grep -q "export QWEN_MOE_RECOMPUTE_MAX_STAGE=${MOE_MAX_STAGE}\$" "$dir/project/scripts/run_train_megatron.sh" || { echo "MOE_MAX_STAGE env did not apply" >&2; exit 2; }
+    fi
     # FAULTHANDLER=1 at top level (it used to be injected only under P2P_DICT/OVERLAP_P2P, and
     # nothing ever called install_faulthandler, so SIGUSR1 killed the workers instead of dumping).
     if [[ "${FAULTHANDLER:-0}" == 1 ]]; then
