@@ -45,6 +45,45 @@ def _gloo_group():
     return _gloo
 
 
+_stream_groups = None
+_stream_split = os.environ.get("QWEN_GLOO_STREAM_GROUPS", "0") == "1"
+
+
+def _build_stream_groups():
+    """One 2-rank gloo group per (pipeline pair, direction); collective, call on every rank.
+
+    torch's gloo backend numbers point-to-point messages from a single counter per process
+    group that sends and receives share, so call k on one end must be the mirror of call k on
+    the other. The interleaved schedule with overlap_p2p_comm breaks that: during warm-up the
+    first stage sends vp*pp-rank*vp times before its first receive (7 for PP2xVP2) while the
+    last stage receives 3 times before its first send, so at some k both sides are sending and
+    both wait forever (r236: both nodes at 0% GPU in step 1). One group per direction gives
+    each direction its own counter, and within a direction both ends post in schedule order.
+    """
+    global _stream_groups
+    groups = {}
+    world = dist.get_world_size()
+    for a in range(world):
+        b = a + _ranks_per_node
+        if b >= world:
+            continue
+        for stream in ("fwd", "grad"):
+            groups[(a, b, stream)] = dist.new_group([a, b], backend="gloo")
+    _stream_groups = groups
+    if int(os.environ.get("RANK", "0")) == 0:
+        print(f"QWEN_GLOO_STREAM_GROUPS active: {len(groups)} two-rank groups (fwd/grad per pipeline pair)", flush=True)
+
+
+def _group_for(peer, stream):
+    if not _stream_split:
+        return _gloo_group()
+    if _stream_groups is None:
+        _build_stream_groups()
+    me = dist.get_rank()
+    group = _stream_groups.get((min(me, peer), max(me, peer), stream))
+    return group if group is not None else _gloo_group()
+
+
 def _cross_node(group):
     key = id(group)
     if key not in _cross_node_cache:
@@ -108,17 +147,17 @@ class _StagedReq:
         return self.work.is_completed()
 
 
-def _staged_isend(tensor, dst):
+def _staged_isend(tensor, dst, stream="fwd"):
     host = _host_buffer(_send_buf, tensor)
     host.copy_(tensor)
-    return _StagedReq(dist.isend(host, dst, group=_gloo_group()), host, None,
-                      f"isend {tuple(tensor.shape)} {tensor.dtype} -> rank {dst}")
+    return _StagedReq(dist.isend(host, dst, group=_group_for(dst, stream)), host, None,
+                      f"isend {tuple(tensor.shape)} {tensor.dtype} {stream} -> rank {dst}")
 
 
-def _staged_irecv(tensor, src):
+def _staged_irecv(tensor, src, stream="fwd"):
     host = _host_buffer(_recv_buf, tensor)
-    return _StagedReq(dist.irecv(host, src, group=_gloo_group()), host, tensor,
-                      f"irecv {tuple(tensor.shape)} {tensor.dtype} <- rank {src}")
+    return _StagedReq(dist.irecv(host, src, group=_group_for(src, stream)), host, tensor,
+                      f"irecv {tuple(tensor.shape)} {tensor.dtype} {stream} <- rank {src}")
 
 
 def install_faulthandler():
@@ -145,31 +184,36 @@ def _p2p_ops(*, tensor_send_prev, tensor_recv_prev, tensor_send_next, tensor_rec
     # (list -> extend, dict -> update). QWEN_P2P_DICT=1 selects the dict shape, which is
     # what --batch_p2p_comm false (and hence the interleaved schedule / --overlap_p2p_comm)
     # needs: {'prev': [...], 'next': [...]}.
-    prev_reqs, next_reqs = [], []
-    if tensor_send_prev is not None:
-        prev_reqs.append(_staged_isend(tensor_send_prev, prev_pipeline_rank))
-    if tensor_recv_prev is not None:
-        prev_reqs.append(_staged_irecv(tensor_recv_prev, prev_pipeline_rank))
-    if tensor_send_next is not None:
-        next_reqs.append(_staged_isend(tensor_send_next, next_pipeline_rank))
-    if tensor_recv_next is not None:
-        next_reqs.append(_staged_irecv(tensor_recv_next, next_pipeline_rank))
+    # Activations travel prev -> next, gradients next -> prev; the stream name only picks the
+    # group (and so the tag counter) under QWEN_GLOO_STREAM_GROUPS=1, it changes nothing else.
     if os.environ.get("QWEN_P2P_DICT", "0") == "1":
         # --batch_p2p_comm false (interleaved virtual pipeline / --overlap_p2p_comm) makes
         # Megatron's _communicate build `reqs = {}` and `reqs.update(p2p_reqs)`, and the
         # interleaved schedule then pops handles by operation name:
         # recv_prev / send_next in the forward path, send_prev / recv_next in the backward path
         # (schedules.py:1584-2018). Each value must be a single object with .wait().
+        # Built on its own: the earlier version also built the list-mode requests first and
+        # dropped them, which posted every send and receive twice (double traffic, and a second
+        # set of tag slots in the gloo counter).
         reqs = {}
         if tensor_send_next is not None:
-            reqs["send_next"] = _staged_isend(tensor_send_next, next_pipeline_rank)
+            reqs["send_next"] = _staged_isend(tensor_send_next, next_pipeline_rank, "fwd")
         if tensor_recv_prev is not None:
-            reqs["recv_prev"] = _staged_irecv(tensor_recv_prev, prev_pipeline_rank)
+            reqs["recv_prev"] = _staged_irecv(tensor_recv_prev, prev_pipeline_rank, "fwd")
         if tensor_send_prev is not None:
-            reqs["send_prev"] = _staged_isend(tensor_send_prev, prev_pipeline_rank)
+            reqs["send_prev"] = _staged_isend(tensor_send_prev, prev_pipeline_rank, "grad")
         if tensor_recv_next is not None:
-            reqs["recv_next"] = _staged_irecv(tensor_recv_next, next_pipeline_rank)
+            reqs["recv_next"] = _staged_irecv(tensor_recv_next, next_pipeline_rank, "grad")
         return reqs
+    prev_reqs, next_reqs = [], []
+    if tensor_send_prev is not None:
+        prev_reqs.append(_staged_isend(tensor_send_prev, prev_pipeline_rank, "grad"))
+    if tensor_recv_prev is not None:
+        prev_reqs.append(_staged_irecv(tensor_recv_prev, prev_pipeline_rank, "fwd"))
+    if tensor_send_next is not None:
+        next_reqs.append(_staged_isend(tensor_send_next, next_pipeline_rank, "fwd"))
+    if tensor_recv_next is not None:
+        next_reqs.append(_staged_irecv(tensor_recv_next, next_pipeline_rank, "grad"))
     return prev_reqs + next_reqs
 
 
@@ -308,9 +352,14 @@ def install():
     def init_process_group(*args, **kwargs):
         result = original_init(*args, **kwargs)
         _gloo_group()
+        if _stream_split:
+            _build_stream_groups()      # collective: every rank is here at the same point
         return result
 
     dist.init_process_group = init_process_group
     _pc._gloo_patched = True
+    # QWEN_FAULTHANDLER=1 only ever exported the variable; nothing called this, so SIGUSR1
+    # killed the workers with the default action (r236, exit 138) instead of dumping stacks.
+    install_faulthandler()
     if int(os.environ.get("RANK", "0")) == 0:
         print(f"QWEN_GLOO_P2P active: pipeline Send/Recv and <=1 MiB cross-node collectives via gloo ({_ranks_per_node} ranks/node)", flush=True)

@@ -456,6 +456,21 @@ fi
             grep -q "QWEN_P2P_TRANSPORT=${P2P_TRANSPORT}" "$dir/project/scripts/run_train_megatron.sh" || { echo "P2P_TRANSPORT env did not apply" >&2; exit 2; }
         fi
     fi
+    # GLOO_STREAMS=1: one 2-rank gloo group per (pipeline pair, direction), so sends and receives
+    # stop sharing one tag counter. The interleaved overlap schedule posts them in different
+    # orders on the two ends during warm-up and r236 froze in step 1 with both nodes idle.
+    if [[ "${GLOO_STREAMS:-0}" == 1 ]]; then
+        sed -i "s/^export PYTHONUNBUFFERED=1$/export PYTHONUNBUFFERED=1\nexport QWEN_GLOO_STREAM_GROUPS=1/" "$dir/project/scripts/run_train_megatron.sh"
+        grep -q "QWEN_GLOO_STREAM_GROUPS=1" "$dir/project/scripts/run_train_megatron.sh" || { echo "GLOO_STREAMS env did not apply" >&2; exit 2; }
+    fi
+    # FAULTHANDLER=1 at top level (it used to be injected only under P2P_DICT/OVERLAP_P2P, and
+    # nothing ever called install_faulthandler, so SIGUSR1 killed the workers instead of dumping).
+    if [[ "${FAULTHANDLER:-0}" == 1 ]]; then
+        if ! grep -q "QWEN_FAULTHANDLER=1" "$dir/project/scripts/run_train_megatron.sh"; then
+            sed -i "s/^export PYTHONUNBUFFERED=1$/export PYTHONUNBUFFERED=1\nexport QWEN_FAULTHANDLER=1/" "$dir/project/scripts/run_train_megatron.sh"
+        fi
+        grep -q "QWEN_FAULTHANDLER=1" "$dir/project/scripts/run_train_megatron.sh" || { echo "FAULTHANDLER env did not apply" >&2; exit 2; }
+    fi
     # HOST_LEAD=1: measure whether the GPU is busy or idle while the host blocks in counts.cpu()
     # (qwen_host_lead.py). Diagnostic only.
     if [[ "${HOST_LEAD:-0}" == 1 ]]; then
