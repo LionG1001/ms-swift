@@ -543,6 +543,21 @@ if "overlap_moe_expert_parallel_comm" not in text:
 PY
         grep -q "overlap_moe_expert_parallel_comm" "$dir/project/scripts/run_train_megatron.sh" || { echo "OVERLAP_MOE insert did not apply" >&2; exit 2; }
     fi
+    # COUNTS_DUMP=1: per-call per-expert counts to /tmp/counts.rank<R>.jsonl (rank 0 only).
+    if [[ "${COUNTS_DUMP:-0}" == 1 ]]; then
+        # the export value is expanded by run_train_megatron.sh itself ($root is not defined there
+        # the same way), so pass the literal path via the launcher variable in a python rewrite
+        python3 - "$dir/project/scripts/run_train_megatron.sh" "/repro/trials/$TRIAL" <<'PY'
+import sys
+path, dump_dir = sys.argv[1], sys.argv[2]
+text = open(path).read()
+if "QWEN_COUNTS_DUMP" not in text:
+    text = text.replace("export PYTHONUNBUFFERED=1",
+                        "export PYTHONUNBUFFERED=1\nexport QWEN_COUNTS_DUMP=1\nexport QWEN_COUNTS_DUMP_PATH=" + dump_dir, 1)
+    open(path, "w").write(text)
+PY
+        grep -q "QWEN_COUNTS_DUMP=1" "$dir/project/scripts/run_train_megatron.sh" || { echo "COUNTS_DUMP env did not apply" >&2; exit 2; }
+    fi
     # PERMUTE_FUSION=0 turns off TE's fused MoE permute (crashes on this TE/MUSA build with the alltoall dispatcher).
     if [[ "${PERMUTE_FUSION:-1}" == 0 ]]; then
         sed -i 's/--moe_permute_fusion true/--moe_permute_fusion false/' "$train"

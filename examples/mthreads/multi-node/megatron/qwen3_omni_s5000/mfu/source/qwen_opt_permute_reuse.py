@@ -11,6 +11,8 @@ _SYNC = {"t": 0.0, "n": 0, "max": 0.0}
 _IMB = {"max_ratio": 0.0, "sum_ratio": 0.0, "k": 0}
 _TOT = {"t": 0.0, "n": 0}
 _LOAD = {}
+import json as _json
+_DUMP = {"fh": open(os.environ.get("QWEN_COUNTS_DUMP_PATH", "/tmp") + "/counts.rank" + os.environ.get("RANK", "0") + ".jsonl", "w"), "n": 0}
 
 
 def dispatch_with_probs(self, hidden_states, probs, permute, fused=False):
@@ -31,6 +33,13 @@ def dispatch_with_probs(self, hidden_states, probs, permute, fused=False):
         _IMB["max_ratio"] = max(_IMB["max_ratio"], float(_cf.max() / _cf.mean()))
         _IMB["sum_ratio"] += float(_cf.sum() / (_cf.mean() * _cf.numel()))
         _IMB["k"] += 1
+    # QWEN_COUNTS_DUMP=1: write this call's per-expert counts so probe_routing_stability.py can
+    # measure the variance across micro-batches (if it is ~0, m_splits can be reused across the
+    # micro-batches of a step and the host sync happens once per layer per step, not per call).
+    if os.environ.get("QWEN_COUNTS_DUMP", "0") == "1" and os.environ.get("RANK", "0") == "0":
+        _DUMP["fh"].write(_json.dumps({"layer": id(self), "counts": [int(v) for v in counts.tolist()]}) + "\n")
+        _DUMP["fh"].flush()
+        _DUMP["n"] += 1
     # Per-rank load of the EP group: the node-internal collectives spend most of their time
     # waiting (8 MB AllGather: fastest call 105 us, p50 1165 us), which is ranks arriving at
     # different times. This prints each rank's own pair total so the spread can be read off.
