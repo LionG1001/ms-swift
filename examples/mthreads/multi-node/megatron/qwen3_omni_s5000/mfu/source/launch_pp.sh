@@ -325,6 +325,10 @@ PY
         grep -q "moe_flex_dispatcher_backend" "$dir/project/scripts/run_train_megatron.sh" || { echo "flex backend arg did not apply" >&2; exit 2; }
     fi
     cp "$src"/container_sft_pp.sh "$dir/container_sft.sh"   # start_sft_node.sh execs container_sft.sh by name
+    # The docker -e allowlist in start_sft_node.sh hardcodes the dispatcher default; make it take
+    # the launcher's value so DISPATCHER=alltoall actually reaches the container (r219: it did not,
+    # the staged script ran with SFT_QWEN_DISPATCHER empty and fell back to allgather).
+    sed -i 's/-e SFT_QWEN_DISPATCHER="\${SFT_QWEN_DISPATCHER:-alltoall}"/-e SFT_QWEN_DISPATCHER="\${SFT_QWEN_DISPATCHER:-allgather}"/' "$dir/start_sft_node.sh"
     # FIXTURE=<dir under fixtures/>: which dataset to train on. The default is the 8192-token
     # fixture; qwen16k is the same speech played twice (16384 tokens, 11.1% supervised), built by
     # source/make_fixture_16k.py for the longer-sequence experiment (Megatron forces
