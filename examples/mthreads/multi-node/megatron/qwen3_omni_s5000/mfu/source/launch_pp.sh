@@ -522,6 +522,23 @@ PY
         sed -i "s/^  --expert_tensor_parallel_size 1 \\\\$/  --expert_tensor_parallel_size ${ETP} \\\\/" "$dir/project/scripts/run_train_megatron.sh"
         grep -q -- "--expert_tensor_parallel_size ${ETP}" "$dir/project/scripts/run_train_megatron.sh" || { echo "ETP insert did not apply" >&2; exit 2; }
     fi
+    # OVERLAP_MOE=1: --overlap_moe_expert_parallel_comm (Megatron combined_1f1b schedule). Hides
+    # the MoE dispatch/combine communication behind the other micro-batch's compute. Only the
+    # alltoall dispatcher implements the fine-grained callables it needs, so use with
+    # DISPATCHER=alltoall. TP=1/CP=1 here, so the CUDA_DEVICE_MAX_CONNECTIONS warning does not apply.
+    if [[ "${OVERLAP_MOE:-0}" == 1 ]]; then
+        python3 - "$dir/project/scripts/run_train_megatron.sh" <<'PY'
+import re, sys
+path = sys.argv[1]
+text = open(path).read()
+if "--overlap_moe_expert_parallel_comm" not in text:
+    text, n = re.subn(r"^(\s*--moe_grouped_gemm \S+ \\)$",
+                      r"\1\n  --overlap_moe_expert_parallel_comm true \\", text, count=1, flags=re.M)
+    assert n == 1, "moe_grouped_gemm line not found"
+    open(path, "w").write(text)
+PY
+        grep -q -- "--overlap_moe_expert_parallel_comm true" "$dir/project/scripts/run_train_megatron.sh" || { echo "OVERLAP_MOE insert did not apply" >&2; exit 2; }
+    fi
     # PERMUTE_FUSION=0 turns off TE's fused MoE permute (crashes on this TE/MUSA build with the alltoall dispatcher).
     if [[ "${PERMUTE_FUSION:-1}" == 0 ]]; then
         sed -i 's/--moe_permute_fusion true/--moe_permute_fusion false/' "$train"
