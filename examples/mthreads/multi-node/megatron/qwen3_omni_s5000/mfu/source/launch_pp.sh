@@ -475,6 +475,14 @@ fi
         sed -i "s/^export PYTHONUNBUFFERED=1$/export PYTHONUNBUFFERED=1\nexport QWEN_MOE_RECOMPUTE_MAX_STAGE=${MOE_MAX_STAGE}/" "$dir/project/scripts/run_train_megatron.sh"
         grep -q "export QWEN_MOE_RECOMPUTE_MAX_STAGE=${MOE_MAX_STAGE}\$" "$dir/project/scripts/run_train_megatron.sh" || { echo "MOE_MAX_STAGE env did not apply" >&2; exit 2; }
     fi
+    # TCP_RAILS=if1,if2,...: one 400 GbE port per local rank for the pipeline transport (rank lr
+    # takes element lr mod n), used towards peers whose rail address is in the same /23 and
+    # falling back to bond0 otherwise. Evidence it is in use: "QWEN_TCP_MESH rank r: ... rail=..."
+    # and "peer:rail" in the same line. The eight ports are ens11np0..ens18np0 on every host.
+    if [[ -n "${TCP_RAILS:-}" ]]; then
+        sed -i "s/^export PYTHONUNBUFFERED=1$/export PYTHONUNBUFFERED=1\nexport QWEN_TCP_IFNAMES=${TCP_RAILS}/" "$dir/project/scripts/run_train_megatron.sh"
+        grep -q "export QWEN_TCP_IFNAMES=" "$dir/project/scripts/run_train_megatron.sh" || { echo "TCP_RAILS env did not apply" >&2; exit 2; }
+    fi
     # FAULTHANDLER=1 at top level (it used to be injected only under P2P_DICT/OVERLAP_P2P, and
     # nothing ever called install_faulthandler, so SIGUSR1 killed the workers instead of dumping).
     if [[ "${FAULTHANDLER:-0}" == 1 ]]; then

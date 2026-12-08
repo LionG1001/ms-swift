@@ -258,14 +258,64 @@ def _local_ip(master_addr):
         probe.close()
 
 
-def _connect(peer_ip, peer_port, deadline_s=240):
+def _if_ip(ifname):
+    """IPv4 address of one interface (SIOCGIFADDR), or None when it has none."""
+    import fcntl
+    probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    packed = struct.pack("256s", ifname[:15].encode())
+    try:
+        return socket.inet_ntoa(fcntl.ioctl(probe.fileno(), 0x8915, packed)[20:24])
+    except OSError:
+        return None
+    finally:
+        probe.close()
+
+
+def _rail_ip(local_rank):
+    """Address of this rank's own rail interface under QWEN_TCP_IFNAMES=a,b,c... (rank lr takes
+    element lr mod n), else None.
+
+    Each host has eight 400 GbE ports, each on its own /23. One port per rank means the eight
+    ranks of a node no longer share bond0's ~2.5-3 GB/s for their 32 MiB activations (256 MB
+    per micro-batch per hop, ~90 ms). A single TCP stream is not faster on these ports than on
+    bond0 (~2 GB/s either way, measured 2026-12-08); the gain is that the streams stop sharing.
+    Rails are only usable towards a peer whose rail address is in the same /23: 172.21.x (the
+    10.121.32.x hosts) and 172.31.x (the 10.121.33.x hosts) are not routed to each other (a
+    connect from one to the other hung for 30 s), so such a pair falls back to bond0."""
+    names = [n for n in os.environ.get("QWEN_TCP_IFNAMES", "").split(",") if n]
+    if not names:
+        return None
+    return _if_ip(names[local_rank % len(names)])
+
+
+def _same_23(a, b):
+    x, y = (socket.inet_aton(a), socket.inet_aton(b))
+    return struct.unpack(">I", x)[0] >> 9 == struct.unpack(">I", y)[0] >> 9
+
+
+def _path_for(peer_ip_base, peer_ip_rail, my_ip_base, my_ip_rail):
+    """(local address to bind and be reached on, peer address to connect to) for one peer."""
+    if my_ip_rail and peer_ip_rail and _same_23(my_ip_rail, peer_ip_rail):
+        return my_ip_rail, peer_ip_rail
+    return my_ip_base, peer_ip_base
+
+
+def _connect(peer_ip, peer_port, deadline_s=240, src_ip=None):
     deadline = time.time() + deadline_s
     while True:
         try:
-            sock = socket.create_connection((peer_ip, int(peer_port)), timeout=10)
+            sock = socket.socket()
+            if src_ip:
+                sock.bind((src_ip, 0))      # leave via the rail the peer expects us on
+            sock.settimeout(10)
+            sock.connect((peer_ip, int(peer_port)))
             sock.settimeout(None)
             return sock
         except OSError:
+            try:
+                sock.close()
+            except OSError:
+                pass
             if time.time() > deadline:
                 raise
             time.sleep(0.05)
@@ -296,10 +346,18 @@ def setup_tcp_mesh():
     master_addr = os.environ["MASTER_ADDR"]
     base_port = int(os.environ.get("MASTER_PORT", "29500")) + 200 + 2 * local_rank
     ip = _local_ip(master_addr)
+    rail = _rail_ip(local_rank)
     store = c10d._get_default_store()
-    store.set(f"qwen_tcp_p2p_addr_{rank}", f"{ip}:{base_port}".encode())
+    store.set(f"qwen_tcp_p2p_addr_{rank}", f"{ip}:{base_port}|{rail or ''}".encode())
     dist.barrier(group=_g._gloo_group())
     peers = _peers_of(rank, world, stride)
+    # Per peer: the local address this rank listens on for it, and the address to reach it on.
+    # Decided before the listeners are built; after the barrier every address is in the store.
+    paths = {}
+    for peer in peers:
+        peer_base, peer_rail = store.get(f"qwen_tcp_p2p_addr_{peer}").decode().split("|")
+        peer_ip, peer_port = peer_base.split(":")
+        paths[peer] = _path_for(peer_ip, peer_rail or None, ip, rail)
     listeners = []  # (peer rank, listener socket, queue)
     accepted = {}
 
@@ -328,15 +386,17 @@ def setup_tcp_mesh():
     for k, peer in enumerate(peers):
         lst = socket.socket()
         lst.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        lst.bind((ip, base_port + k))
+        lst.bind((paths[peer][0], base_port + k))
         lst.listen(16)
         q = queue.Queue()
         accepted[peer] = q
         threading.Thread(target=accept_loop, args=(peer, lst, q), name=f"tcp-p2p-accept-{peer}", daemon=True).start()
         listeners.append((peer, lst, q))
     for peer in peers:
-        peer_ip, peer_base = store.get(f"qwen_tcp_p2p_addr_{peer}").decode().split(":")
-        port = int(peer_base) + _peers_of(peer, world, stride).index(rank)
+        peer_ip = paths[peer][1]
+        peer_base = store.get(f"qwen_tcp_p2p_addr_{peer}").decode().split("|")[0]
+        my_ip = paths[peer][0]
+        port = int(peer_base.split(":")[1]) + _peers_of(peer, world, stride).index(rank)
         q = accepted[peer]
         # Each side connects data-then-control to the peer's dedicated listener; the two
         # connections land in that listener's queue in order. A missing connection is
@@ -353,7 +413,7 @@ def setup_tcp_mesh():
                         lst.close()
                 lst = socket.socket()
                 lst.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-                lst.bind((ip, base_port + peers.index(peer) + offset))
+                lst.bind((my_ip, base_port + peers.index(peer) + offset))
                 lst.listen(16)
                 for i, (lp, _, _) in enumerate(listeners):
                     if lp == peer:
@@ -361,16 +421,16 @@ def setup_tcp_mesh():
                 threading.Thread(target=accept_loop, args=(peer, lst, q), name=f"tcp-p2p-accept-{peer}-{attempt}", daemon=True).start()
                 # No barrier here: only the ranks that timed out take this path, and the peer's
                 # own retry connect waits for this listener through _connect's 240 s loop.
-            data_send = _connect(peer_ip, port + offset)
+            data_send = _connect(peer_ip, port + offset, src_ip=my_ip)
             try:
                 data_recv = q.get(timeout=180 if attempt < 2 else 240)
                 break
             except queue.Empty:
                 data_send.close()
-                _dbg(f"mesh timeout (attempt {attempt}): no data connection from peer {peer} on {ip}:{base_port + peers.index(peer) + offset}")
+                _dbg(f"mesh timeout (attempt {attempt}): no data connection from peer {peer} on {my_ip}:{base_port + peers.index(peer) + offset}")
                 if attempt == 2:
                     raise
-        ctrl_send = _connect(peer_ip, port + offset)
+        ctrl_send = _connect(peer_ip, port + offset, src_ip=my_ip)
         try:
             ctrl_recv = q.get(timeout=240)
         except queue.Empty:
@@ -379,7 +439,10 @@ def setup_tcp_mesh():
         for s in (data_send, data_recv, ctrl_send, ctrl_recv):
             _set_sock_opts(s)
         _peers[peer] = _Peer(peer, data_send, data_recv, ctrl_send, ctrl_recv)
-    _dbg(f"tcp mesh ready: {sorted(_peers)} from {ip}:{base_port}(+{len(peers) - 1})")
+    # Printed on every rank (each node log carries its eight): which path each peer took. With
+    # QWEN_TCP_IFNAMES this is the evidence that the rails are in use, "bond0" means fallback.
+    via = ", ".join(f"{p}:{'rail' if paths[p][0] != ip else 'bond0'}" for p in peers)
+    print(f"QWEN_TCP_MESH rank {rank}: ready; rail={rail or 'none'}; peers {via}", flush=True)
     return _peers
 
 
