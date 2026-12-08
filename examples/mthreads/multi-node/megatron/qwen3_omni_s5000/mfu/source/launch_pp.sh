@@ -70,6 +70,13 @@ train="$dir/project/scripts/run_train_megatron.sh"
         sed -i 's/^timeout --signal=INT --kill-after=30s 2400s docker run --rm \\$/timeout --signal=INT --kill-after=30s 2400s docker run --rm --security-opt seccomp=unconfined \\/' "$dir/start_sft_node.sh"
         grep -q "seccomp=unconfined" "$dir/start_sft_node.sh" || { echo "SECCOMP sed did not apply" >&2; exit 2; }
     fi
+    # SYS_NICE=1: give the container CAP_SYS_NICE. MThreads' MCCL troubleshooting guide: the
+    # muMem host allocations MCCL prefers for intra-node shared memory need working NUMA support,
+    # which Docker disables by default; without the capability MCCL falls back to /dev/shm.
+    if [[ "${SYS_NICE:-0}" == 1 ]]; then
+        sed -i 's/^\(timeout --signal=INT --kill-after=30s 2400s docker run --rm\) /\1 --cap-add SYS_NICE /' "$dir/start_sft_node.sh"
+        grep -q -- "--cap-add SYS_NICE" "$dir/start_sft_node.sh" || { echo "SYS_NICE sed did not apply" >&2; exit 2; }
+    fi
     # DL_WORKERS / DL_PREFETCH: dataloader parallelism. swift's megatron path encodes the
     # audio template on every epoch, and the 192-row fixture is cycled 2.67x per 512-sequence
     # step, so every micro-batch re-decodes the WAV and re-extracts mel features (~0.7 s of CPU
