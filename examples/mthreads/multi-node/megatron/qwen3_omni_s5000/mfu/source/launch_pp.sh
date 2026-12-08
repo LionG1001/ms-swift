@@ -374,6 +374,8 @@ PY
         uneven4) sed -i 's/^  --pipeline_model_parallel_size "\$PP" \\$/  --pipeline_model_parallel_size "$PP" \\\n  --decoder_first_pipeline_num_layers 21 \\\n  --decoder_last_pipeline_num_layers 27 \\/' "$train" ;;   # PP2: 21/27, stage 0 windowed MoE recompute (T0 ~ T1 when recompute costs ~12-18 ms/layer)
         uneven5) sed -i 's/^  --pipeline_model_parallel_size "\$PP" \\$/  --pipeline_model_parallel_size "$PP" \\\n  --decoder_first_pipeline_num_layers 19 \\\n  --decoder_last_pipeline_num_layers 29 \\/' "$train" ;;   # PP2: 19/29, no recompute on either stage (stage 0 ~72 GiB; 20/28 OOMs at step-2 compile)
         uneven6) sed -i 's/^  --pipeline_model_parallel_size "\$PP" \\$/  --pipeline_model_parallel_size "$PP" \\\n  --decoder_first_pipeline_num_layers 16 \\\n  --decoder_last_pipeline_num_layers 32 \\/' "$train" ;;   # PP2: 16/32, stage 0 without audio-tower checkpointing (VIT_CKPT=0) needs ~3 GiB more
+        pp4_8)   sed -i 's/^  --pipeline_model_parallel_size "\$PP" \\$/  --pipeline_model_parallel_size "$PP" \\\n  --decoder_first_pipeline_num_layers 8 \\\n  --decoder_last_pipeline_num_layers 12 \\/' "$train" ;;   # PP4: 8/14/14/12; in-flight is 4/3/2/1, so stage 0 (tower) and stage 1 recompute their oldest micro-batch (MOE_MAX_STAGE=1)
+        pp4_3)   sed -i 's/^  --pipeline_model_parallel_size "\$PP" \\$/  --pipeline_model_parallel_size "$PP" \\\n  --decoder_first_pipeline_num_layers 3 \\\n  --decoder_last_pipeline_num_layers 15 \\/' "$train" ;;   # PP4: 3/15/15/15; stage 0 is almost only the audio tower, stages 1 and 2 recompute
         *) echo "Unknown LAYOUT $LAYOUT" >&2; exit 2 ;;
     esac
     # moe_router_dtype none (= input dtype, bf16) makes the expert combine run in bf16 instead of
