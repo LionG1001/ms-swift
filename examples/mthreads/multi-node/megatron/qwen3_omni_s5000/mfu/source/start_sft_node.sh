@@ -91,6 +91,7 @@ timeout --signal=INT --kill-after=30s 2400s docker run --rm \
     -e NPROC_PER_NODE="${#ids[@]}" -e NODE_RANK="$node_rank" \
     -e MASTER_ADDR="$master" -e MASTER_PORT="$port" \
     -e MCCL_SOCKET_IFNAME=bond0 -e NCCL_SOCKET_IFNAME=bond0 \
+    ${MCCL_ACE_COLL_BACKEND:+-e MCCL_ACE_COLL_BACKEND="$MCCL_ACE_COLL_BACKEND"} \
     -e GLM_BATCH="${GLM_BATCH:-1}" -e TRIAL_STEPS="${TRIAL_STEPS:-10}" \
     -e GLM_DS_CONFIG="${GLM_DS_CONFIG:-zero3}" \
     -e S5000_PROFILE="${S5000_PROFILE:-1}" \
