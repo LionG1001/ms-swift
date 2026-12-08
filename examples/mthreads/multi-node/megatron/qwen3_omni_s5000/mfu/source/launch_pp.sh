@@ -527,17 +527,21 @@ PY
     # alltoall dispatcher implements the fine-grained callables it needs, so use with
     # DISPATCHER=alltoall. TP=1/CP=1 here, so the CUDA_DEVICE_MAX_CONNECTIONS warning does not apply.
     if [[ "${OVERLAP_MOE:-0}" == 1 ]]; then
+        # swift rejects unknown CLI flags (r223: remaining_argv), so pass it through
+        # --megatron_extra_kwargs, which the A2A dispatcher branch of the base script already sets.
         python3 - "$dir/project/scripts/run_train_megatron.sh" <<'PY'
-import re, sys
+import json, re, sys
 path = sys.argv[1]
 text = open(path).read()
-if "--overlap_moe_expert_parallel_comm" not in text:
-    text, n = re.subn(r"^(\s*--moe_grouped_gemm \S+ \\)$",
-                      r"\1\n  --overlap_moe_expert_parallel_comm true \\", text, count=1, flags=re.M)
-    assert n == 1, "moe_grouped_gemm line not found"
+if "overlap_moe_expert_parallel_comm" not in text:
+    # the alltoall branch has no megatron_extra_kwargs line yet; add one right after dispatcher type
+    text, n = re.subn(r'^(DISPATCHER_ARGS=\(--moe_token_dispatcher_type "\$\{SFT_QWEN_DISPATCHER:-alltoall\}"\))$',
+                      r"\1\n  DISPATCHER_ARGS+=(--megatron_extra_kwargs '{\"variable_seq_lengths\":false,\"overlap_moe_expert_parallel_comm\":true}')",
+                      text, count=1, flags=re.M)
+    assert n == 1, "dispatcher line not found"
     open(path, "w").write(text)
 PY
-        grep -q -- "--overlap_moe_expert_parallel_comm true" "$dir/project/scripts/run_train_megatron.sh" || { echo "OVERLAP_MOE insert did not apply" >&2; exit 2; }
+        grep -q "overlap_moe_expert_parallel_comm" "$dir/project/scripts/run_train_megatron.sh" || { echo "OVERLAP_MOE insert did not apply" >&2; exit 2; }
     fi
     # PERMUTE_FUSION=0 turns off TE's fused MoE permute (crashes on this TE/MUSA build with the alltoall dispatcher).
     if [[ "${PERMUTE_FUSION:-1}" == 0 ]]; then
