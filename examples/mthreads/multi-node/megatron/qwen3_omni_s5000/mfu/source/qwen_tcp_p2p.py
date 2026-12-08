@@ -395,7 +395,9 @@ class _TcpReq:
         return True
 
 
-def tcp_isend(tensor, dst):
+def tcp_isend(tensor, dst, stream="fwd"):
+    # `stream` (fwd/grad) is only read by the gloo path, which uses it to pick a per-direction
+    # process group; the TCP mesh has one ordered stream per peer and ignores it.
     peer = _peers[dst]
     if peer.async_mode:
         peer.post_send_tensor(tensor)
@@ -406,7 +408,7 @@ def tcp_isend(tensor, dst):
     return _TcpReq(lambda: None, None, f"tcp isend {tuple(tensor.shape)} {tensor.dtype} -> rank {dst}")
 
 
-def tcp_irecv(tensor, src):
+def tcp_irecv(tensor, src, stream="fwd"):
     peer = _peers[src]
     entry, expected = peer.post_recv()
     return _TcpReq(lambda: peer.wait_recv(entry, expected, tensor), tensor, f"tcp irecv {tuple(tensor.shape)} {tensor.dtype} <- rank {src}")

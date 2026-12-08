@@ -451,10 +451,13 @@ fi
             sed -i "s/^export PYTHONUNBUFFERED=1$/export PYTHONUNBUFFERED=1\nexport QWEN_FAULTHANDLER=1/" "$dir/project/scripts/run_train_megatron.sh"
             grep -q "QWEN_FAULTHANDLER=1" "$dir/project/scripts/run_train_megatron.sh" || { echo "FAULTHANDLER env did not apply" >&2; exit 2; }
         fi
-        if [[ -n "${P2P_TRANSPORT:-}" ]]; then
-            sed -i "s/^export PYTHONUNBUFFERED=1$/export PYTHONUNBUFFERED=1\nexport QWEN_P2P_TRANSPORT=${P2P_TRANSPORT}/" "$dir/project/scripts/run_train_megatron.sh"
-            grep -q "QWEN_P2P_TRANSPORT=${P2P_TRANSPORT}" "$dir/project/scripts/run_train_megatron.sh" || { echo "P2P_TRANSPORT env did not apply" >&2; exit 2; }
-        fi
+    fi
+    # P2P_TRANSPORT=tcp|gloo at top level. It used to sit inside the P2P_DICT block, so a run that
+    # asked for gloo without P2P_DICT silently ran on TCP (r234, r236, r238 all logged
+    # "QWEN_TCP_P2P v2 active"); the transport is not a property of the handle shape.
+    if [[ -n "${P2P_TRANSPORT:-}" ]]; then
+        sed -i "s/^export PYTHONUNBUFFERED=1$/export PYTHONUNBUFFERED=1\nexport QWEN_P2P_TRANSPORT=${P2P_TRANSPORT}/" "$dir/project/scripts/run_train_megatron.sh"
+        grep -q "export QWEN_P2P_TRANSPORT=${P2P_TRANSPORT}\$" "$dir/project/scripts/run_train_megatron.sh" || { echo "P2P_TRANSPORT env did not apply" >&2; exit 2; }
     fi
     # GLOO_STREAMS=1: one 2-rank gloo group per (pipeline pair, direction), so sends and receives
     # stop sharing one tag counter. The interleaved overlap schedule posts them in different

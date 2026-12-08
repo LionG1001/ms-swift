@@ -178,7 +178,27 @@ def install_faulthandler():
     except Exception as exc:  # noqa: BLE001
         print(f"QWEN_FAULTHANDLER not armed: {exc}", flush=True)
 
+_impl_logged = False
+
+
+def _log_impl_once():
+    """Print, at the first p2p call, which implementation actually handles the pipeline traffic.
+
+    "QWEN_GLOO_P2P active" is printed by install() under both transports, so it proves nothing;
+    r234/r236/r238 were labelled gloo and ran on TCP. This line is the evidence to grep for."""
+    global _impl_logged
+    if _impl_logged:
+        return
+    _impl_logged = True
+    if int(os.environ.get("RANK", "0")) in (0, _ranks_per_node):
+        s, r = _staged_isend, _staged_irecv
+        print(f"QWEN_P2P_IMPL rank {os.environ.get('RANK')}: isend={s.__module__}.{s.__name__} "
+              f"irecv={r.__module__}.{r.__name__} dict={os.environ.get('QWEN_P2P_DICT', '0')} "
+              f"stream_groups={_stream_split}", flush=True)
+
+
 def _p2p_ops(*, tensor_send_prev, tensor_recv_prev, tensor_send_next, tensor_recv_next, group, prev_pipeline_rank, next_pipeline_rank):
+    _log_impl_once()
     # Megatron 0.19's _communicate builds `reqs = []` when batch_p2p_comm is set and
     # `reqs = {}` otherwise, then requires the return value to have the same shape
     # (list -> extend, dict -> update). QWEN_P2P_DICT=1 selects the dict shape, which is

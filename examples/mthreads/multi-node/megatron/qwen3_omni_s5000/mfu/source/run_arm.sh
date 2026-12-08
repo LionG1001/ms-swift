@@ -1,9 +1,11 @@
 #!/bin/bash
 # Three-arm S13 (predictions locked in 78384bd before any of these ran; champion 82.5 s):
 #   A  18/30, no recompute, gloo transport, no overlap   -> cost of the gloo transport alone
-#   B  18/30, no recompute, gloo transport, overlap_p2p   -> what the overlap buys on top of A
 #   C  interleaved 9/15 x2, windowed MoE recompute, gloo, overlap_p2p  -> the original S13
-# Usage: ARM=A|B|C bash run_arm.sh <node_rank 0|1> [STEPS]
+# A, C and C2 (r234/r236/r238) were launched as gloo and ran on TCP: the launcher only exported
+# QWEN_P2P_TRANSPORT inside its P2P_DICT block. A2 and C3 are the same arms after that fix; the
+# evidence that they are on gloo is the log line "QWEN_P2P_IMPL ... isend=qwen_gloo_p2p".
+# Usage: ARM=A|A2|C|C3 bash run_arm.sh <node_rank 0|1> [STEPS]
 # Arm A must NOT get QWEN_P2P_DICT: without overlap Megatron's non-interleaved schedule takes the
 # list path (reqs.extend), a dict there fails with "'dict' object has no attribute 'extend'".
 set -u
@@ -13,10 +15,12 @@ STEPS="${2:-8}"
 ARM="${ARM:-A}"
 STREAMS=0
 case "$ARM" in
-  A)  TRIAL=r234_gloo_ctl;   PORT=30221; VP="";                     OVER=0; LAYOUT=uneven3; RECOMP=none; MOE_WINDOW=0 ;;
-  C)  TRIAL=r236_vp_gloo_ov; PORT=30225; VP='Et*9|t*15|t*9|t*15L'; OVER=1; LAYOUT=even;    RECOMP=moe;  MOE_WINDOW=1 ;;
-  C2) TRIAL=r238_vp_gloo_ov2; PORT=30229; VP='Et*9|t*15|t*9|t*15L'; OVER=1; LAYOUT=even;   RECOMP=moe;  MOE_WINDOW=1; STREAMS=1 ;;
-  *) echo "unknown ARM=$ARM (A, C, C2; B is not runnable: Megatron disables overlap_p2p_comm without a virtual pipeline)" >&2; exit 2 ;;
+  A)  TRIAL=r234_gloo_ctl;    PORT=30221; VP="";                     OVER=0; LAYOUT=uneven3; RECOMP=none; MOE_WINDOW=0 ;;
+  A2) TRIAL=r239_gloo_ctl2;   PORT=30231; VP="";                     OVER=0; LAYOUT=uneven3; RECOMP=none; MOE_WINDOW=0 ;;
+  C)  TRIAL=r236_vp_gloo_ov;  PORT=30225; VP='Et*9|t*15|t*9|t*15L'; OVER=1; LAYOUT=even;    RECOMP=moe;  MOE_WINDOW=1 ;;
+  C2) TRIAL=r238_vp_gloo_ov2; PORT=30229; VP='Et*9|t*15|t*9|t*15L'; OVER=1; LAYOUT=even;    RECOMP=moe;  MOE_WINDOW=1; STREAMS=1 ;;
+  C3) TRIAL=r240_vp_gloo_ov3; PORT=30233; VP='Et*9|t*15|t*9|t*15L'; OVER=1; LAYOUT=even;    RECOMP=moe;  MOE_WINDOW=1; STREAMS=1 ;;
+  *) echo "unknown ARM=$ARM (A, A2, C, C2, C3; B is not runnable: Megatron disables overlap_p2p_comm without a virtual pipeline)" >&2; exit 2 ;;
 esac
 export GLOO_STREAMS="$STREAMS"
 export IN_CONTAINER=0 VARIANT="$TRIAL" NNODE=2 PORT="$PORT" TRIAL="$TRIAL" \
