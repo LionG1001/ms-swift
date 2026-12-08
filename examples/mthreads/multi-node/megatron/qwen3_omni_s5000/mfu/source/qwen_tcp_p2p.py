@@ -281,7 +281,12 @@ def setup_tcp_mesh():
     One listening port per peer: rank r listens on base_r + k for its k-th peer, and
     when r connects to peer p it uses base_p + (index of r in p's peer list), so every
     listener serves exactly one peer and accepted sockets never have to be matched by
-    source address (that matching failed intermittently for the last ranks)."""
+    source address (that matching failed intermittently for the last ranks).
+
+    base_r leaves room for two peers per local rank. With one port per local rank the two
+    middle stages of a four-stage pipeline both have two peers, so local rank 0 bound
+    base+0 and base+1 and local rank 1 then failed on base+1 ("Address already in use",
+    r241); the two-stage pipeline never met this because every node is an end stage."""
     global _peers
     if _peers:
         return _peers
@@ -289,7 +294,7 @@ def setup_tcp_mesh():
     stride = int(os.environ.get("QWEN_RANKS_PER_NODE", os.environ.get("NPROC_PER_NODE", "8")))
     local_rank = int(os.environ.get("LOCAL_RANK", rank % stride))
     master_addr = os.environ["MASTER_ADDR"]
-    base_port = int(os.environ.get("MASTER_PORT", "29500")) + 200 + local_rank
+    base_port = int(os.environ.get("MASTER_PORT", "29500")) + 200 + 2 * local_rank
     ip = _local_ip(master_addr)
     store = c10d._get_default_store()
     store.set(f"qwen_tcp_p2p_addr_{rank}", f"{ip}:{base_port}".encode())
