@@ -353,6 +353,21 @@ PY
     sed -i '/patch_megatron_logits.install()/a\    from qwen_permute_reuse import install\n    install(fused=True)' "$dir/project/scripts/sft_main.py"
     sed -i 's/^    install(fused=True)$/    install(fused=True)\n    from qwen_gloo_p2p import install as install_gloo_p2p\n    from qwen_tcp_p2p import install as install_tcp_p2p\n    from qwen_windowed_moe import install as install_windowed_moe\n    from qwen_compile import install as install_compile\n    install_compile()\n    from qwen_no_core_attn_recompute import install as install_no_core_attn_recompute\n    from qwen_cpu_pin import install as install_cpu_pin\n    install_cpu_pin()\n    install_tcp_p2p()\n    install_gloo_p2p()\n    install_windowed_moe()\n    install_no_core_attn_recompute()\n    try:\n        from qwen_skip_rank1 import install as install_skip_rank1\n    except ImportError:\n        install_skip_rank1 = None\n    if install_skip_rank1 is not None:\n        install_skip_rank1()\n    if __import__("os").environ.get("QWEN_MEMPROFILE") == "1":\n        from qwen_memprofile import install as install_memprofile\n        install_memprofile()/' "$dir/project/scripts/sft_main.py"
     train="$dir/project/scripts/run_train_megatron.sh"
+    # DEEPGEMM=1: the MoE experts on DeepGEMM's grouped GEMMs, which take the per-expert row counts
+    # from device memory, with Triton kernels for permute / unpermute / SwiGLU: no counts.cpu() per
+    # layer (qwen_deepgemm_moe.py). DG_MARGIN sets the row-capacity margin (default 1.25). Evidence
+    # that it is in use: "QWEN_DEEPGEMM active" and one "QWEN_DEEPGEMM calls=..." line per step.
+    cp "$src"/qwen_deepgemm_moe.py "$dir/project/scripts/qwen_deepgemm_moe.py"
+    sed -i 's/^    install_no_core_attn_recompute()$/    install_no_core_attn_recompute()\n    if __import__("os").environ.get("QWEN_DEEPGEMM") == "1":\n        from qwen_deepgemm_moe import install as install_deepgemm_moe\n        install_deepgemm_moe()/' "$dir/project/scripts/sft_main.py"
+    grep -q "install_deepgemm_moe()" "$dir/project/scripts/sft_main.py" || { echo "DEEPGEMM install sed did not apply" >&2; exit 2; }
+    if [[ "${DEEPGEMM:-0}" == 1 ]]; then
+        sed -i "s/^export PYTHONUNBUFFERED=1$/export PYTHONUNBUFFERED=1\nexport QWEN_DEEPGEMM=1/" "$dir/project/scripts/run_train_megatron.sh"
+        grep -q "export QWEN_DEEPGEMM=1" "$dir/project/scripts/run_train_megatron.sh" || { echo "DEEPGEMM env did not apply" >&2; exit 2; }
+        if [[ -n "${DG_MARGIN:-}" ]]; then
+            sed -i "s/^export QWEN_DEEPGEMM=1$/export QWEN_DEEPGEMM=1\nexport QWEN_DEEPGEMM_CAP_MARGIN=${DG_MARGIN}/" "$dir/project/scripts/run_train_megatron.sh"
+            grep -q "export QWEN_DEEPGEMM_CAP_MARGIN=${DG_MARGIN}" "$dir/project/scripts/run_train_megatron.sh" || { echo "DG_MARGIN env did not apply" >&2; exit 2; }
+        fi
+    fi
     # OFFLOAD=1: optimizer states on CPU (Megatron --optimizer_cpu_offload, optional
     # --optimizer_offload-fraction OFFLOAD_FRACTION). Frees ~0.6 GB per expert layer per
     # rank on the GPU (fp32 master + moments) so stage 0 can hold more layers without
