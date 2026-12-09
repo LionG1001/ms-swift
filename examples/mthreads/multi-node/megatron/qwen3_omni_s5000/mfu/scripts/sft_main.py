@@ -192,6 +192,10 @@ def main():
         from qwen_mrope import install as install_qwen_mrope
 
         install_qwen_mrope()
+    if os.environ.get("QWEN_FLASH_DIRECT_BWD") == "1":
+        from qwen_flash_direct_bwd import install as install_qwen_flash_direct_bwd
+
+        install_qwen_flash_direct_bwd()
     install_layernorm_checkpoint()
     _enable_profiler()
     _cap_stdio()
