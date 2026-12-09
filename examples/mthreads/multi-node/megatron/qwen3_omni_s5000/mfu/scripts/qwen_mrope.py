@@ -70,6 +70,60 @@ class MRoPE(torch.autograd.Function):
         return rotate(upstream, cos, sin, backward=True), None, None
 
 
+@triton.jit
+def _rotate_pairs(source, cos, sin, output, size, batch: tl.constexpr, heads: tl.constexpr,
+                  half: tl.constexpr, ss: tl.constexpr, sb: tl.constexpr, sh: tl.constexpr,
+                  sd: tl.constexpr, backward: tl.constexpr, interpreter: tl.constexpr, block: tl.constexpr):
+    idx = tl.program_id(0) * block + tl.arange(0, block)
+    dim = idx % half
+    head = (idx // half) % heads
+    token = idx // (heads * half)
+    base = (token // batch) * ss + (token % batch) * sb + head * sh
+    active = idx < size
+    left = tl.load(source + base + dim * sd, active, 0).to(tl.float32)
+    right = tl.load(source + base + (dim + half) * sd, active, 0).to(tl.float32)
+    table = token * (2 * half) + dim
+    cos_left = tl.load(cos + table, active, 0).to(tl.float32)
+    cos_right = tl.load(cos + table + half, active, 0).to(tl.float32)
+    sin_left = tl.load(sin + table, active, 0).to(tl.float32)
+    sin_right = tl.load(sin + table + half, active, 0).to(tl.float32)
+    direct_left = _bf16(left * cos_left, interpreter).to(tl.float32)
+    direct_right = _bf16(right * cos_right, interpreter).to(tl.float32)
+    if backward:
+        rotated_left = _bf16(right * sin_right, interpreter).to(tl.float32)
+        rotated_right = _bf16(-left * sin_left, interpreter).to(tl.float32)
+    else:
+        rotated_left = _bf16(-right * sin_left, interpreter).to(tl.float32)
+        rotated_right = _bf16(left * sin_right, interpreter).to(tl.float32)
+    target = (idx // half) * (2 * half) + dim
+    tl.store(output + target, _bf16(direct_left + rotated_left, interpreter), active)
+    tl.store(output + target + half, _bf16(direct_right + rotated_right, interpreter), active)
+
+
+def rotate_pairs(source, cos, sin, block, *, backward=False):
+    _, batch, heads, width = source.shape
+    output = source.new_empty(source.shape)
+    size = source.numel() // 2
+    _rotate_pairs[(triton.cdiv(size, block),)](
+        source, cos, sin, output, size, batch, heads, width // 2, *source.stride(), backward,
+        source.device.type == "cpu", block, enable_fp_fusion=False,
+    )
+    return output
+
+
+class PairedMRoPE(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, source, cos, sin, block):
+        ctx.save_for_backward(cos, sin)
+        ctx.block = block
+        return rotate_pairs(source, cos, sin, block)
+
+    @staticmethod
+    def backward(ctx, upstream):
+        cos, sin = ctx.saved_tensors
+        return rotate_pairs(upstream, cos, sin, ctx.block, backward=True), None, None, None
+
+
 def coefficients(freqs):
     return tuple(op(freqs).to(torch.bfloat16).contiguous() for op in (torch.cos, torch.sin))
 
@@ -82,6 +136,7 @@ def install():
     if getattr(original_context, "_qwen_mrope", False):
         return
     counts = Counter()
+    paired = os.environ.get("QWEN_MROPE_PAIRED", "0") == "1"
     rank = os.environ.get("RANK", "?")
 
     @wraps(original_context)
@@ -123,6 +178,9 @@ def install():
                 counts["fused"] += 1
                 if counts["fused"] == 1:
                     print(f"QWEN_MROPE active rank={rank} shape={tuple(t.shape)}", flush=True)
+                if paired:
+                    counts["paired"] += 1
+                    return PairedMRoPE.apply(t, *tables, 1024)
                 return MRoPE.apply(t, *tables)
 
             rope_utils._apply_rotary_pos_emb_bshd = apply
