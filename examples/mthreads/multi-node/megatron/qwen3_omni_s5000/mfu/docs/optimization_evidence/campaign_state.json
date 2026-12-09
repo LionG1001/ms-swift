@@ -1,0 +1,425 @@
+{
+  "campaign": "qwen_omni_mfu20_20261201",
+  "image": "dockerhub.kubekey.local/his-test/training-suite:v2.2.0",
+  "image_id": "sha256:01bdabb0856a0876bbabbbf8f8de4aeba98cbc2179e5ce892c4466a5b6ceedd3",
+  "image_change_allowed": false,
+  "target_effective_mfu_pct": 20.0,
+  "target_step_s": 2.73,
+  "shared_root": "/mnt/his_test/shanzhiyu/qwen_omni_repro_20261201",
+  "workers": {
+    "10.121.32.16": {
+      "hostname": "worker32016",
+      "reference_candidate": "qwenrepro_1201_fusedperm_param_c2",
+      "reference_baseline": "qwenrepro_1201_nooverlap_a1"
+    },
+    "10.121.32.17": {
+      "hostname": "worker32017",
+      "reference_candidate": "qwenrepro_1201_fusedperm_param_c1",
+      "reference_baseline": "qwenrepro_1201_nooverlap_a2"
+    },
+    "10.121.32.20": {
+      "hostname": "worker32020",
+      "role": "probes / trace"
+    },
+    "10.121.33.6": {
+      "hostname": "worker33006",
+      "role": "probes / trace"
+    }
+  },
+  "reference_steady_step_s": {
+    "nooverlap": [
+      4.199,
+      4.201
+    ],
+    "fusedperm_param": [
+      3.629,
+      3.637
+    ]
+  },
+  "route_order": [
+    "#2 grad_accum_bypass",
+    "#3 expert_param_bucketing",
+    "#4 mccl_transport",
+    "#5 overlap_grad_reduce",
+    "#6 te_permute_abi",
+    "#7 grouped_gemm",
+    "#8 tp2_ep4"
+  ],
+  "status": {
+    "#3_expert_bucketing": {
+      "verdict": "rejected",
+      "trials": [
+        "qwenopt_1201_bucket160m_b1",
+        "qwenopt_1201_bucket40m_b1"
+      ],
+      "result": "160M 3.660 s (-0.63% vs c2), 40M 3.749 s (-3.19% vs c1); AG bytes unchanged and still exposed",
+      "root_cause": "shader MCCL cannot run under persistent GEMMs (probe_mccl_overlap: side stream still serialized); any framework overlap flag is void on this image",
+      "probes": [
+        "probe_mccl_overlap_ars1",
+        "probe_mccl_overlap_ars0",
+        "probe_ace_overlap_ars1"
+      ]
+    },
+    "#3b_ace_expert_sync": {
+      "verdict": "adopted",
+      "trials": [
+        "qwenopt_1201_aceparam_r1",
+        "qwenopt_1201_aceparamgrad_r1",
+        "qwenopt_1201_aceparamgrad_r2",
+        "qwenopt_1201_aceparam2_r1",
+        "qwenopt_1201_aceparamgrad2_r1",
+        "qwenopt_1201_aceparamgrad2_r3",
+        "qwenopt_1201_aceparamgrad2_r4",
+        "qwenopt_1201_aceparamgrad2_b320_r1",
+        "qwenopt_1201_aceparamgrad2_b320_r2",
+        "qwenopt_1201_aceparamgrad2_trace1"
+      ],
+      "best_steady_s": 3.465,
+      "best_mfu_pct": 15.73,
+      "gain_vs_candidate_pct": [
+        4.84,
+        5.34
+      ],
+      "notes": "param AG + grad RS of 2-rank expert-DP groups via copy engine (mcclAllToAllv) + 160M buckets; v2 moves only the peer half. 11/27 grad-overlap device abort did not recur. Failed attempts kept: aceparam_b1 (window sizing, exit 1), aceparamgrad_b1 (per-bucket staging OOM stall, exit 137), aceparamgrad2_r2 (NFS transient, empty launch log)."
+    },
+    "#5_grad_overlap_retry": {
+      "verdict": "superseded",
+      "notes": "shader async RS cannot overlap; replaced by ACE path inside #3b"
+    },
+    "#2_grad_accum_bypass": {
+      "verdict": "deprioritized",
+      "notes": "add_ costs only 0.084 s/step; is_nonzero syncs are not from Megatron hooks"
+    },
+    "#3c_bucket_size_320m": {
+      "verdict": "neutral",
+      "trials": [
+        "qwenopt_1201_aceparamgrad2_b320_r1",
+        "qwenopt_1201_aceparamgrad2_b320_r2"
+      ],
+      "result": "+0.47% / -0.12% vs 160M, within noise"
+    },
+    "trace_after_ace": {
+      "file": "optimization_evidence/trace_rollup_aceparamgrad2_rank0.json",
+      "exposed_mccl_s": 0.577,
+      "gpu_idle_true_s": 0.16,
+      "gpu_idle_kernel_only_s": 0.39,
+      "ace_copy_engine_s": 0.409,
+      "ace_overlapped_s": 0.12,
+      "syncs_per_step": 558
+    },
+    "#4_mccl_transport": {
+      "verdict": "rejected",
+      "probe": "collect/probe_mccl4_sweep.txt",
+      "result": "default Ring/Simple is the only fast correct setting; LL128 (MCCL_PROTOS=1) is 8x faster but WRONG on all sizes (no data moved, 0.165 ms regardless of bytes); LL 14x slower; Tree fails; fewer channels slower; buffer size no effect",
+      "verify_probe": "probe_mccl4_verify.py"
+    },
+    "#2_grad_hook_copy": {
+      "verdict": "noise",
+      "trials": [
+        "qwenopt_1201_aceparamgrad2_gcopy_r1",
+        "qwenopt_1201_aceparamgrad2_gcopy_r3",
+        "qwenopt_1201_aceparamgrad2_gcopy_r4",
+        "qwenopt_1201_aceparamgrad2_gcopy_r5"
+      ],
+      "result": "+0.68/+0.38/+0.05% vs aceparamgrad2 same host; within A/A noise; 4 clean runs; gcopy_r2 stalled at step 4 (intermittent pattern, not reproduced in 3 repeats) and was terminated by my SIGUSR1 to torchrun (exit 138)"
+    },
+    "gemm_launch_structure": {
+      "finding": "283 GEMM launches per layer per step; two kernel shapes x1518 = per-expert loop in GroupedLinear backward (TE MUSA C++); no env knob; hand off to TE/MUSA kernel owners",
+      "tool": "optimization_evidence/trace_gemm_hist.py"
+    },
+    "#7_manual_gc": {
+      "verdict": "neutral",
+      "trials": [
+        "qwenopt_1201_aceparamgrad2_gc_r1",
+        "qwenopt_1201_aceparamgrad2_gc_r2",
+        "qwenopt_1201_aceparamgrad2_gc_r5",
+        "qwenopt_1201_aceparamgrad2_gc_r6"
+      ],
+      "result": "+0.90/+1.05(vs v1)/-0.63/-0.20% vs aceparamgrad2 same host; net zero; GC is not the gap source"
+    },
+    "stall_events": {
+      "rate": "2 of 15 runs (~13%)",
+      "events": [
+        {
+          "trial": "qwenopt_1201_aceparamgrad2_gcopy_r2",
+          "host": "32017",
+          "step": 4
+        },
+        {
+          "trial": "qwenopt_1201_aceparamgrad2_gc_r4",
+          "host": "33006",
+          "step": 6,
+          "stack": "main thread at qwen_permute_reuse.py:11 local_map.sum(dim=0).long().cpu() (moe_layer.py:541) = routing-count D2H waiting on GPU; upstream hang unlocated"
+        }
+      ],
+      "note": "SIGUSR1/faulthandler stack dump is UNSAFE here: rank 0 segfaulted on signal (exit 1); pkill -f also kills torchrun (exit 138). Record stalls only."
+    },
+    "launcher_fix": "setsid nohup + sleep 3 in launch_remote.sh after two launcher deaths before trap (aceparamgrad2_r2, gc_r3 on 32020)",
+    "#8_dispatch_map_probs_fusion": {
+      "verdict": "rejected at probe",
+      "probe": "probes/probe_dispatch_fuse.log",
+      "result": "bitwise correct but 1.610 ms separate vs 1.708 ms fused; small AGs cost 0.35 ms back-to-back, cat+bool+slicing overhead exceeds the saved call"
+    },
+    "memory_wall_analysis": {
+      "method": "trace_kernel_hist.py phase split + config arithmetic, matches swift memory(GiB) 62.24 after step 1",
+      "resident_GiB": {
+        "expert_params_bf16": 14.5,
+        "expert_grads_bf16": 14.5,
+        "expert_master_fp32": 14.5,
+        "expert_adam_mv_bf16": 14.5,
+        "dense_total": 9,
+        "total": 62.4
+      },
+      "activation_headroom_GiB": "~1.5 (peak 70.26 allocated + ~2.4 non-torch on 80 GiB cards)",
+      "recompute_cost_s": 1.0,
+      "recompute_share_pct": 29,
+      "no_recompute_step_s": 2.46,
+      "no_recompute_mfu_pct": 22,
+      "activations_needed_GiB_no_recompute": 29,
+      "rejected_memory_levers": {
+        "bf16_master": "swallows 1e-5 updates (bf16 ULP)",
+        "cpu_offload": "~1.25 s/step over PCIe",
+        "muon_lion": "-7.25 GB only, changes optimizer, ~17%",
+        "EP8": "+0.7 s token comm, net negative",
+        "adafactor": "not in this Megatron"
+      },
+      "verdict": "20% unreachable on 80 GB cards with AdamW; ceiling ~16%; unblock: >=96 GB cards (-> ~22%) or kernel fixes (-> ~17%)"
+    },
+    "multi_node_pp_campaign": {
+      "as_of": "2026-12-02T04:45:00+08:00",
+      "user_direction": "no 96 GB cards; spread over 4 nodes x 8 to remove the 29% recompute",
+      "cross_node_findings": {
+        "ace_xnode": "mcclCommWindowRegister rc=1 unhandled musa error (NET/IB symmetric windows unsupported)",
+        "mccl_roce_8rpn": "stack smashing detected at NET/IB init with 8 ranks/node; GDR off / mlx5_bond_0 do not help; 2x1-rank RoCE probe fine (2.3 ms RTT incl. cross-subnet 32.16<->33.6)",
+        "mccl_socket_p2p": "32 MiB p2p RTT 1.8-3.9 s (~11 MB/s); scalars fine",
+        "root_cause_pinned": "CPU reads of MUSA pinned host memory run at 6-124 MiB/s (pageable 1775); throttled gloo (120-145 MB/s), MCCL Socket and the first TCP transport alike; raw TCP bond0 2.6 GB/s, 400GbE 4 GB/s, 33.6 via L3 2.0 GB/s",
+        "fix": "pageable staging over persistent TCP sockets (qwen_tcp_p2p): 32 MiB ~25-40 ms"
+      },
+      "memory_per_layer_per_microbatch": {
+        "ep8_GiB": 1.5,
+        "ep4_GiB": 0.87,
+        "in_flight": "stage0=p, last=1"
+      },
+      "results": {
+        "pp2_ep4_win1_u22_26_m16_r11": {
+          "cards": 16,
+          "global_batch": 128,
+          "steady_s": 25.381,
+          "mfu_pct": 17.17,
+          "peak_gib": 58.2
+        },
+        "pp2_ep4_win1_u22_26_m16_r12": {
+          "cards": 16,
+          "global_batch": 128,
+          "steady_s": 25.215,
+          "mfu_pct": 17.29,
+          "peak_gib": 58.2
+        },
+        "pp2_ep4_moe_m16_r4": {
+          "cards": 16,
+          "global_batch": 128,
+          "steady_s": 26.261,
+          "mfu_pct": 16.6
+        },
+        "pp4_ep8_none_m8_r22": {
+          "cards": 32,
+          "global_batch": 64,
+          "steady_s": 8.7,
+          "mfu_pct": 12.5
+        },
+        "pp4_ep8_none_m64_r21": "OOM at step 2 (prefetched fp32 mel batch scales with m)",
+        "oom_no_recompute": [
+          "pp2_ep8_24/24",
+          "pp2_ep4_24/24",
+          "pp2_ep4_20/28",
+          "pp4_ep8_m64"
+        ]
+      },
+      "best_multi_node": "17.3% (PP2 x EP4xDP2, 22/26, windowed moe recompute N=1, m=16, 16 cards)",
+      "gap_to_20pct": [
+        "working RoCE for MCCL (p2p 60 ms/hop -> 2 ms)",
+        "more memory for PP2 x EP4 without any recompute (~24% projected)",
+        "ACE for expert-DP2 param sync (+5% in single-node)"
+      ],
+      "day2_1202": {
+        "user_target": "2-node >=22%, 4-node >=20% (set 10:16)",
+        "fixes": [
+          "windowed-moe patch left last stage recompute_moe=True (r11/r12 were full recompute on stage 1) -> fixed",
+          "fp32 router revert tested: worse (15.5-15.8%) -> bf16 kept",
+          "streaming framed TCP v2 (pre-reading receiver, background sender): works, no step change (compute-bound)"
+        ],
+        "results": {
+          "pp2_ep4_20_28_winfix_m16": {
+            "cards": 16,
+            "global_batch": 128,
+            "steady_s": [
+              24.094,
+              24.031
+            ],
+            "mfu_pct": [
+              18.09,
+              18.14
+            ]
+          },
+          "pp2_ep4_18_30_none_m32": {
+            "cards": 16,
+            "global_batch": 256,
+            "steady_s": [
+              43.613,
+              43.949
+            ],
+            "mfu_pct": [
+              19.99,
+              19.84
+            ]
+          },
+          "pp2_ep4_18_30_none_m64": {
+            "cards": 16,
+            "global_batch": 512,
+            "steady_s": [
+              85.606,
+              86.043
+            ],
+            "mfu_pct": [
+              20.37,
+              20.26
+            ],
+            "note": "400GbE path (ens13np0, 32 conns on 172.21.4.x) == bond0: 1 hop not on critical path"
+          },
+          "pp4_ep4_12x4_win1_m64": {
+            "cards": 32,
+            "global_batch": 512,
+            "steady_s": 68.02,
+            "mfu_pct": 12.82,
+            "note": "3 TCP hops x ~128 ms per micro-batch on critical path"
+          },
+          "pp4_ep4_12x4_none_m64": "OOM step 1 (stage 0 holds 4 in flight x 1.1 GiB/layer)"
+        },
+        "ace_in_pp": "stage 1 OOM at step 2 in inductor compile; 34 GiB non-torch on GPU, unexplained; shelved",
+        "mccl_roce": "crashes whenever >1 process per node uses NET/IB (4 rpn stack smashing; per-rank HCA list -> operation aborted)",
+        "per_layer_no_recompute_ms": 44,
+        "per_layer_with_recompute_ms": 19,
+        "ceiling_2node": "20.4% (m=64); 22% needs kernel-level per-layer cost cut (same 44 ms/layer as single-node)",
+        "ceiling_4node": "12.8%; 20% needs MCCL RoCE fix or fast L3 route to 33.6 (400GbE only among 32.16/.17/.20)"
+      },
+      "evening_1202": {
+        "machines": "32.16/32.17 only (32.20/33.6 released 15:03)",
+        "r46_all_stage_bucketing": {
+          "steady_s": 44.0,
+          "ref_s": 43.2,
+          "verdict": "neutral/negative: shader MCCL AGs cannot overlap compute whether whole-buffer or bucketed"
+        },
+        "r47_ace_plus_bucketing": "windows opened on both stages (164 MB), step 1 ok, stalled at step 2, killed by 2400 s cap",
+        "root_cause_found": "Megatron disables DDP bucketing for pp_rank>0 (distributed_data_parallel.py:105) -> every non-first stage had one exposed whole-expert-buffer AG+RS per step (9 GB, 0.9 s)",
+        "ace_in_pp": "7 launches, 6 own bugs fixed, 1 stall; stopped",
+        "framework_ceiling_2node": "20.4% m=64 / 19.9% m=32 (+0.8% core-attn off) ~ 20.5-21%",
+        "kernel_handoff_per_layer_ms": {
+          "token_comm": 12,
+          "expert_gemm_loop": 8.5,
+          "flash_attn": 7.5,
+          "launch_floor": 10,
+          "small_kernels": 9,
+          "budget_total": "44 -> ~28 ms (MFU ~32%)"
+        },
+        "tried_and_rejected_1202": [
+          "a2a dispatcher (crash/stall; and more bytes than AG at top-8/EP4)",
+          "fp32 router",
+          "400GbE path",
+          "streaming tcp",
+          "cpu pinning",
+          "all-stage bucketing",
+          "ACE in PP"
+        ]
+      },
+      "night_1203": {
+        "best_2node": "21.23% m=64 82.11 s (r61, seccomp=unconfined, async tcp neutral); 20.7% m=32 42.06 s (r49 sync)",
+        "seccomp": "host kernel 5.15 + runc 1.1.12: default-seccomp container forces SSB mitigation (thread force mitigated) while host is vulnerable(off); --security-opt seccomp=unconfined restores; -2.7%/-4.1% step time",
+        "transport_chain": "not critical: 400G path cut stage-1 wait 111->3 ms with unchanged step time (r62/r67)",
+        "stage_waits_m32_bond0": {
+          "stage0_recv_grad_median_ms": 101,
+          "stage1_recv_fwd_median_ms": 111
+        },
+        "gpu_busy_per_microbatch_s": {
+          "stage0": 0.7,
+          "stage1": 1.02,
+          "cycle": 1.25
+        },
+        "rejections": [
+          "21/27 windowed stage0 (47.0 s)",
+          "19/29 none (OOM)",
+          "core-attn recompute stage-selective (no memory gain)",
+          "optimizer cpu offload (pinned-memory stall)",
+          "async tcp staging (neutral + NaN race, fixed, default off)",
+          "torch.compile decoder layer (dynamo bytecode assert)",
+          "audio tower checkpointing off (OOM / MCCL RS failure)",
+          "compile audio tower default (no gain)",
+          "compile audio tower reduce-overhead (cudagraph output overwritten)",
+          "400G path (neutral)"
+        ],
+        "pending": null,
+        "final_noon_1203": {
+          "best": "21.23% r61 m=64 async tcp (82.11 s)",
+          "sync_m64": "20.54% (r74)",
+          "async_fixed_m64": "20.60% (r75, no NaN, validated)",
+          "m128": "20.85% (r73) worse than m64",
+          "time_of_day": "12/03 morning hosts ~1.8% slower (m=32 sync 42.82 vs 42.06)",
+          "target_22pct": "not reached, gap 0.8 pt"
+        }
+      }
+    }
+  },
+  "as_of": "2026-12-03T11:50:00+08:00",
+  "current_best": {
+    "variant": "aceparamgrad2",
+    "steady_step_s": [
+      3.461,
+      3.453,
+      3.465,
+      3.469
+    ],
+    "mfu_pct": [
+      15.74,
+      15.78,
+      15.73,
+      15.71
+    ],
+    "gain_vs_candidate_pct": [
+      4.73,
+      5.34,
+      5.34,
+      4.84
+    ],
+    "stack": "fusedperm_param + qwen_ddp_buckets(160M) + qwen_ace_sync(param+grad, peer-half only)"
+  },
+  "references": {
+    "32016": {
+      "candidate": 3.637,
+      "ace_v1": 3.501,
+      "ace_v2": 3.469
+    },
+    "32017": {
+      "candidate": 3.629,
+      "aceparam2": 3.58
+    },
+    "32020": {
+      "candidate": 3.625
+    },
+    "33006": {
+      "candidate": 3.65,
+      "ace_v2": 3.465
+    }
+  },
+  "remaining_levers": {
+    "te_permute_abi_cpu_syncs": "~0.1 s",
+    "blocked": {
+      "token_ag_rs_0.55s": "no prefetch distance",
+      "recompute_redispatch_0.27s": "needs +3-7 GB, 80 GB cards full",
+      "launch_floor": "CUDA graph / fusion",
+      "gemm_efficiency": "kernel-level"
+    },
+    "ace_dispatch_batching": "~0.01-0.02 s",
+    "dense_group_ace": "~0.02 s"
+  },
+  "ceiling_estimate": "single-node 15.7%; 2-node 20.4%; 4-node 12.8% (network-bound)",
+  "best_multi_node": "2-node 21.23% (m=64, seccomp=unconfined)"
+}

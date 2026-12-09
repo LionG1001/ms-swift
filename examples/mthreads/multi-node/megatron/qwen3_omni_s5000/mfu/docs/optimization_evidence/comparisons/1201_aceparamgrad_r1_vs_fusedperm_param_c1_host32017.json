@@ -1,0 +1,418 @@
+{
+  "reference": {
+    "run": "qwenrepro_1201_fusedperm_param_c1",
+    "config": {
+      "model": "qwen",
+      "variant": "fusedperm_param",
+      "host": "worker32017",
+      "image": "dockerhub.kubekey.local/his-test/training-suite:v2.2.0",
+      "steps": "10",
+      "profile": "0",
+      "port": "29632",
+      "staged_at": "2026-12-01T17:09:49+08:00"
+    },
+    "seq_len": 8192,
+    "tokens_per_step": 65536,
+    "timing_scope": "slowest_rank",
+    "window": [
+      6,
+      10
+    ],
+    "step_times": [
+      32.01155029598158,
+      3.7632354259258136,
+      3.623742594034411,
+      3.624738089973107,
+      3.645368933910504,
+      3.633592163096182,
+      3.6204367919126526,
+      3.633586394949816,
+      3.636939965072088,
+      3.620453025912866
+    ],
+    "all_step_mean_s": 6.4813643680769015,
+    "steady_step_mean_s": 3.629001668188721,
+    "steady_median_s": 3.633586394949816,
+    "steady_min_s": 3.6204367919126526,
+    "steady_max_s": 3.636939965072088,
+    "tokens_per_s": 18058.96111166844,
+    "effective_mfu": 15.014165338083203,
+    "gpu_overall_pct": 95.63214285714285,
+    "dram_active_pct": 97.0,
+    "mbu_pct": 4.8438790122365525,
+    "device_peak_mib": 79894.0,
+    "rank_peaks": {
+      "0": {
+        "peak_alloc_gib": 70.22076797485352,
+        "peak_reserved_gib": 72.53515625
+      },
+      "1": {
+        "peak_alloc_gib": 70.22021293640137,
+        "peak_reserved_gib": 72.498046875
+      },
+      "2": {
+        "peak_alloc_gib": 70.22081470489502,
+        "peak_reserved_gib": 72.458984375
+      },
+      "3": {
+        "peak_alloc_gib": 70.22164869308472,
+        "peak_reserved_gib": 72.48828125
+      },
+      "4": {
+        "peak_alloc_gib": 70.22067165374756,
+        "peak_reserved_gib": 72.515625
+      },
+      "5": {
+        "peak_alloc_gib": 70.22011661529541,
+        "peak_reserved_gib": 72.4375
+      },
+      "6": {
+        "peak_alloc_gib": 70.22083377838135,
+        "peak_reserved_gib": 72.513671875
+      },
+      "7": {
+        "peak_alloc_gib": 70.22158479690552,
+        "peak_reserved_gib": 72.53515625
+      }
+    },
+    "loss_and_grad_norm": {
+      "1": [
+        0.4353193,
+        6.37834263
+      ],
+      "2": [
+        0.29787576,
+        4.6216259
+      ],
+      "3": [
+        0.16812825,
+        3.22139263
+      ],
+      "4": [
+        0.12303479,
+        2.2743938
+      ],
+      "5": [
+        0.04784921,
+        1.36897516
+      ],
+      "6": [
+        0.02792084,
+        1.77873397
+      ],
+      "7": [
+        0.02055212,
+        0.66820449
+      ],
+      "8": [
+        0.01539364,
+        0.65493989
+      ],
+      "9": [
+        0.01255421,
+        0.55768865
+      ],
+      "10": [
+        0.01096602,
+        0.39700344
+      ]
+    }
+  },
+  "candidate": {
+    "run": "qwenopt_1201_aceparamgrad_r1",
+    "config": {
+      "model": "qwen",
+      "variant": "aceparamgrad",
+      "host": "worker32017",
+      "image": "dockerhub.kubekey.local/his-test/training-suite:v2.2.0",
+      "steps": "10",
+      "profile": "0",
+      "port": "29640",
+      "staged_at": "2026-12-01T19:41:49+08:00"
+    },
+    "seq_len": 8192,
+    "tokens_per_step": 65536,
+    "timing_scope": "slowest_rank",
+    "window": [
+      6,
+      10
+    ],
+    "step_times": [
+      32.43572983297054,
+      3.6488003550330177,
+      3.5068948400439695,
+      3.5176485860720277,
+      3.5129454359412193,
+      3.5492323680082336,
+      3.4984381480608135,
+      3.4760564889293164,
+      3.456971063045785,
+      3.47588966100011
+    ],
+    "all_step_mean_s": 6.407860677910503,
+    "steady_step_mean_s": 3.491317545808852,
+    "steady_median_s": 3.4760564889293164,
+    "steady_min_s": 3.456971063045785,
+    "steady_max_s": 3.5492323680082336,
+    "tokens_per_s": 18771.13701063159,
+    "effective_mfu": 15.606266214247222,
+    "gpu_overall_pct": 94.98571428571428,
+    "dram_active_pct": 97.22142857142858,
+    "mbu_pct": 5.041320101048682,
+    "device_peak_mib": 80364.0,
+    "rank_peaks": {
+      "0": {
+        "peak_alloc_gib": 70.25882148742676,
+        "peak_reserved_gib": 72.537109375
+      },
+      "1": {
+        "peak_alloc_gib": 70.25825548171997,
+        "peak_reserved_gib": 72.61328125
+      },
+      "2": {
+        "peak_alloc_gib": 70.25900793075562,
+        "peak_reserved_gib": 72.5
+      },
+      "3": {
+        "peak_alloc_gib": 70.25998163223267,
+        "peak_reserved_gib": 72.533203125
+      },
+      "4": {
+        "peak_alloc_gib": 70.25883436203003,
+        "peak_reserved_gib": 72.55078125
+      },
+      "5": {
+        "peak_alloc_gib": 70.25819444656372,
+        "peak_reserved_gib": 72.537109375
+      },
+      "6": {
+        "peak_alloc_gib": 70.25908613204956,
+        "peak_reserved_gib": 72.537109375
+      },
+      "7": {
+        "peak_alloc_gib": 70.25987195968628,
+        "peak_reserved_gib": 72.46484375
+      }
+    },
+    "loss_and_grad_norm": {
+      "1": [
+        0.4353193,
+        6.37730551
+      ],
+      "2": [
+        0.29438823,
+        4.2937417
+      ],
+      "3": [
+        0.15975705,
+        2.87819505
+      ],
+      "4": [
+        0.11786883,
+        2.04251099
+      ],
+      "5": [
+        0.0494566,
+        1.51638496
+      ],
+      "6": [
+        0.02816275,
+        2.46349192
+      ],
+      "7": [
+        0.01919392,
+        0.65955698
+      ],
+      "8": [
+        0.01493568,
+        0.55761087
+      ],
+      "9": [
+        0.01221604,
+        0.5362606
+      ],
+      "10": [
+        0.01128086,
+        0.39614382
+      ]
+    }
+  },
+  "gate": {
+    "loss": {
+      "passed": false,
+      "first_failed_step": 2,
+      "failed_steps": [
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10
+      ],
+      "max_abs_difference": 0.008371199999999995,
+      "rows": [
+        {
+          "step": 1,
+          "reference": 0.4353193,
+          "actual": 0.4353193,
+          "difference": 0.0,
+          "limit": 0.0008706386000000001
+        },
+        {
+          "step": 2,
+          "reference": 0.29787576,
+          "actual": 0.29438823,
+          "difference": 0.0034875300000000165,
+          "limit": 0.00059575152
+        },
+        {
+          "step": 3,
+          "reference": 0.16812825,
+          "actual": 0.15975705,
+          "difference": 0.008371199999999995,
+          "limit": 0.0003362565
+        },
+        {
+          "step": 4,
+          "reference": 0.12303479,
+          "actual": 0.11786883,
+          "difference": 0.005165960000000011,
+          "limit": 0.00024606958000000003
+        },
+        {
+          "step": 5,
+          "reference": 0.04784921,
+          "actual": 0.0494566,
+          "difference": 0.0016073900000000002,
+          "limit": 9.569842e-05
+        },
+        {
+          "step": 6,
+          "reference": 0.02792084,
+          "actual": 0.02816275,
+          "difference": 0.00024191000000000143,
+          "limit": 5.5841679999999996e-05
+        },
+        {
+          "step": 7,
+          "reference": 0.02055212,
+          "actual": 0.01919392,
+          "difference": 0.0013582000000000004,
+          "limit": 4.110424e-05
+        },
+        {
+          "step": 8,
+          "reference": 0.01539364,
+          "actual": 0.01493568,
+          "difference": 0.0004579600000000003,
+          "limit": 3.078728e-05
+        },
+        {
+          "step": 9,
+          "reference": 0.01255421,
+          "actual": 0.01221604,
+          "difference": 0.0003381700000000005,
+          "limit": 2.510842e-05
+        },
+        {
+          "step": 10,
+          "reference": 0.01096602,
+          "actual": 0.01128086,
+          "difference": 0.00031484000000000026,
+          "limit": 2.193204e-05
+        }
+      ]
+    },
+    "grad_norm": {
+      "passed": false,
+      "first_failed_step": 2,
+      "failed_steps": [
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9
+      ],
+      "max_abs_difference": 0.6847579500000001,
+      "rows": [
+        {
+          "step": 1,
+          "reference": 6.37834263,
+          "actual": 6.37730551,
+          "difference": 0.0010371199999994474,
+          "limit": 0.03189171315
+        },
+        {
+          "step": 2,
+          "reference": 4.6216259,
+          "actual": 4.2937417,
+          "difference": 0.32788419999999974,
+          "limit": 0.023108129499999998
+        },
+        {
+          "step": 3,
+          "reference": 3.22139263,
+          "actual": 2.87819505,
+          "difference": 0.34319758,
+          "limit": 0.01610696315
+        },
+        {
+          "step": 4,
+          "reference": 2.2743938,
+          "actual": 2.04251099,
+          "difference": 0.2318828100000001,
+          "limit": 0.011371969
+        },
+        {
+          "step": 5,
+          "reference": 1.36897516,
+          "actual": 1.51638496,
+          "difference": 0.14740979999999992,
+          "limit": 0.0068448758
+        },
+        {
+          "step": 6,
+          "reference": 1.77873397,
+          "actual": 2.46349192,
+          "difference": 0.6847579500000001,
+          "limit": 0.00889366985
+        },
+        {
+          "step": 7,
+          "reference": 0.66820449,
+          "actual": 0.65955698,
+          "difference": 0.00864751000000008,
+          "limit": 0.0033410224500000003
+        },
+        {
+          "step": 8,
+          "reference": 0.65493989,
+          "actual": 0.55761087,
+          "difference": 0.09732901999999999,
+          "limit": 0.0032746994499999998
+        },
+        {
+          "step": 9,
+          "reference": 0.55768865,
+          "actual": 0.5362606,
+          "difference": 0.021428050000000032,
+          "limit": 0.00278844325
+        },
+        {
+          "step": 10,
+          "reference": 0.39700344,
+          "actual": 0.39614382,
+          "difference": 0.0008596200000000054,
+          "limit": 0.0019850172
+        }
+      ]
+    },
+    "throughput_gain_pct": 3.943614998445266
+  }
+}

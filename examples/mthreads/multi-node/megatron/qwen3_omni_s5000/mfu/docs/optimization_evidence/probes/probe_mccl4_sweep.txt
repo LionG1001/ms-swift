@@ -1,0 +1,11 @@
+default rc=0 {"rank": 0, "algos": null, "protos": null, "max_nchannels": null, "buffsize": null, "ag_hidden_32MiB_ms": 1.31, "rs_hidden_32MiB_ms": 1.28, "ag_probs_4MiB_ms": 0.352}
+protos_ll rc=0 {"rank": 0, "algos": null, "protos": "0", "max_nchannels": null, "buffsize": null, "ag_hidden_32MiB_ms": 18.047, "rs_hidden_32MiB_ms": 17.898, "ag_probs_4MiB_ms": 2.289}
+protos_ll128 rc=0 {"rank": 0, "algos": null, "protos": "1", "max_nchannels": null, "buffsize": null, "ag_hidden_32MiB_ms": 0.157, "rs_hidden_32MiB_ms": 0.139, "ag_probs_4MiB_ms": 0.133}
+protos_simple rc=0 {"rank": 0, "algos": null, "protos": "2", "max_nchannels": null, "buffsize": null, "ag_hidden_32MiB_ms": 1.31, "rs_hidden_32MiB_ms": 1.284, "ag_probs_4MiB_ms": 0.356}
+algos_tree rc=1 FAILED 
+algos_ring rc=0 {"rank": 0, "algos": "1", "protos": null, "max_nchannels": null, "buffsize": null, "ag_hidden_32MiB_ms": 1.306, "rs_hidden_32MiB_ms": 1.285, "ag_probs_4MiB_ms": 0.344}
+nch4 rc=0 {"rank": 0, "algos": null, "protos": null, "max_nchannels": "4", "buffsize": null, "ag_hidden_32MiB_ms": 2.722, "rs_hidden_32MiB_ms": 3.061, "ag_probs_4MiB_ms": 0.507}
+nch32 rc=0 {"rank": 0, "algos": null, "protos": null, "max_nchannels": "32", "buffsize": null, "ag_hidden_32MiB_ms": 1.303, "rs_hidden_32MiB_ms": 1.274, "ag_probs_4MiB_ms": 0.348}
+buff4m rc=0 {"rank": 0, "algos": null, "protos": null, "max_nchannels": null, "buffsize": "4194304", "ag_hidden_32MiB_ms": 1.383, "rs_hidden_32MiB_ms": 1.359, "ag_probs_4MiB_ms": 0.37}
+buff64m rc=0 {"rank": 0, "algos": null, "protos": null, "max_nchannels": null, "buffsize": "67108864", "ag_hidden_32MiB_ms": 1.32, "rs_hidden_32MiB_ms": 1.283, "ag_probs_4MiB_ms": 0.356}
+tree_ll128 rc=1 FAILED 

@@ -1,0 +1,137 @@
+{
+  "file": "trace_rank0.json",
+  "kernel_span_s": 3.53475610546875,
+  "gpu_active_union_s": 3.14425303125,
+  "gpu_idle_in_span_s": 0.3905030742187501,
+  "communication_without_other_gpu_activity_s": 0.577240869140625,
+  "gpu_groups": {
+    "layout_and_fill": {
+      "count": 4332,
+      "cumulative_s": 0.30368899099999996,
+      "excludes_other_gpu_activity_s": 0.26126468359374977
+    },
+    "device_copy": {
+      "count": 2805,
+      "cumulative_s": 0.466834532,
+      "excludes_other_gpu_activity_s": 0.2824029677734372
+    },
+    "collective:allgather_into_tensor_coalesced": {
+      "count": 36,
+      "cumulative_s": 0.032177548,
+      "excludes_other_gpu_activity_s": 0.0050505068359374405
+    },
+    "other": {
+      "count": 6408,
+      "cumulative_s": 0.5213028780000001,
+      "excludes_other_gpu_activity_s": 0.3805792890624997
+    },
+    "gemm": {
+      "count": 13580,
+      "cumulative_s": 0.92232248,
+      "excludes_other_gpu_activity_s": 0.7686302919921872
+    },
+    "norm_softmax_rope": {
+      "count": 1677,
+      "cumulative_s": 0.096933358,
+      "excludes_other_gpu_activity_s": 0.09093915039062495
+    },
+    "attention": {
+      "count": 267,
+      "cumulative_s": 0.360748799,
+      "excludes_other_gpu_activity_s": 0.3591745576171874
+    },
+    "collective:_allgather_base": {
+      "count": 336,
+      "cumulative_s": 0.288683199,
+      "excludes_other_gpu_activity_s": 0.2886831835937498
+    },
+    "collective:_reduce_scatter_base": {
+      "count": 192,
+      "cumulative_s": 0.34131192,
+      "excludes_other_gpu_activity_s": 0.26103221582031244
+    },
+    "collective:reduce_scatter_tensor_coalesced": {
+      "count": 36,
+      "cumulative_s": 0.028952672999999998,
+      "excludes_other_gpu_activity_s": 0.022213684570312253
+    },
+    "collective:allreduce": {
+      "count": 2,
+      "cumulative_s": 0.000261279,
+      "excludes_other_gpu_activity_s": 0.0002612783203121971
+    },
+    "optimizer": {
+      "count": 379,
+      "cumulative_s": 0.109595499,
+      "excludes_other_gpu_activity_s": 0.10959550097656257
+    }
+  },
+  "top_gpu_s": [
+    [
+      "MemTransfer(d2d)",
+      0.4097390000000003
+    ],
+    [
+      "mcclKernel_AllGather_RING_SIMPLE_Sum_int8_t(mcclWorkElem)",
+      0.320860747
+    ],
+    [
+      "mcclKernel_ReduceScatter_RING_SIMPLE_Sum_float(mcclWorkElem)",
+      0.2509598169999999
+    ],
+    [
+      "musa_asm_bf16tce_flash_atten_bwd_512_64x128x128_ws_causal_dkdv_fp32_persistence",
+      0.17651892800000002
+    ],
+    [
+      "void musa::dnn::binary::kernel_binary<__mt_bfloat16, musa::dnn::binary::AddOp, float, __mt_bfloat16, __mt_bfloat16, 128>(__mt_bfloat16*, __mt_bfloat16 const*, __mt_bfloat16 const*, long, float, float, void const*, void const*, musa::dnn::ParamType, musa::dnn::ParamType, float, float, float)",
+      0.1704889250000003
+    ],
+    [
+      "musa_asm_bf16tce_flash_atten_512_256x128x128_causal_persistence",
+      0.158335148
+    ],
+    [
+      "musa_asm_bf16bf16bf16bf16ssgemm_nt_tce_512_256x256B128_epilogue_persis_stage2",
+      0.15122929300000007
+    ],
+    [
+      "mcclKernel_ReduceScatter_RING_SIMPLE_Sum___mt_bfloat16(mcclWorkElem)",
+      0.11930477599999997
+    ],
+    [
+      "musa_asm_bf16bf16bf16bf16ssgemm_tn_tce_512_256x256B128_epilogue_mldz_persis_stage2",
+      0.09055342000000009
+    ],
+    [
+      "void multi_tensor_apply_kernel<TensorListMetadata<5, false>, transformer_engine::multi_tensor_adam::AdamFunctorMasterParamRemainder<__mt_bfloat16, float, __mt_bfloat16, long>, float, float, float, float, float, float, transformer_engine::multi_tensor_adam::adamMode_t, float>(long, int volatile*, TensorListMetadata<5, false>, transformer_engine::multi_tensor_adam::AdamFunctorMasterParamRemainder<__mt_bfloat16, float, __mt_bfloat16, long>, float, float, float, float, float, float, transformer_engine::multi_tensor_adam::adamMode_t, float)",
+      0.08785485500000001
+    ],
+    [
+      "musa_asm_bf16bf16bf16bf16ssgemm_nt_tce_768_384x256B128_epilogue_persis_stage2",
+      0.07407865800000009
+    ],
+    [
+      "musa_asm_bf16bf16bf16bf16ssgemm_tn_tce_256_256x128B128_epilogue_mldz_persis_stage4",
+      0.06201874700000004
+    ],
+    [
+      "musa_asm_bf16bf16bf16bf16ssgemm_nt_tce_512_256x160B128_epilogue_persis_stage2",
+      0.05747566599999995
+    ],
+    [
+      "musa_asm_bf16bf16bf16bf16ssgemm_nn_tce_512_256x256B128_epilogue_persis_stage2",
+      0.056512908
+    ]
+  ],
+  "runtime_sync": {
+    "musaStreamSynchronize": {
+      "count": 558,
+      "total_s": 0.772225861
+    },
+    "musaDeviceSynchronize": {
+      "count": 1,
+      "total_s": 1.7395e-05
+    }
+  }
+}

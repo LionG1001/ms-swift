@@ -1,0 +1,10 @@
+{
+  "scope": "Same host, same model and dataset, same optimizer-step schedule and batch, every logged step",
+  "loss_atol": 0.00001,
+  "loss_rtol": 0.002,
+  "grad_norm_atol": 0.0001,
+  "grad_norm_rtol": 0.005,
+  "comparison": "Absolute difference must be at most max(atol, rtol * abs(reference)); all values must be finite.",
+  "adoption": "Require matching step numbers, a repeated baseline that passes the same gate, end-to-end speed beyond timing noise, and no observed memory or stability regression. Compare early and steady steps; preserve rejected evidence.",
+  "long_run": "Short-run gate covers the fixed benchmark input only. Any longer paired run uses the same step schedule across the pair."
+}
