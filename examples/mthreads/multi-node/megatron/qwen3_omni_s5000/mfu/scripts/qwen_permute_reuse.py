@@ -23,13 +23,24 @@ def dispatch_with_probs(dispatcher, hidden_states, probs, permute, use_fused):
     counts = dispatcher.local_map.sum(dim=0).cpu()
     count = counts.sum().item()
     dispatcher.s5000_fused_mapping = use_fused and count > 0
-    hidden, local_probs, mapping, _, _ = permute(
-        hidden_states,
-        dispatcher.local_map,
-        probs=local_probs,
-        num_out_tokens=count,
-        fused=dispatcher.s5000_fused_mapping,
-    )
+    if (dispatcher.s5000_fused_mapping and getattr(dispatcher, '_qwen_compact_permutation', False)
+            and dispatcher.local_map.shape[1] == 32 and dispatcher.local_map.dtype == torch.bool
+            and dispatcher.local_map.is_contiguous() and local_probs.is_contiguous()
+            and local_probs.dtype == torch.bfloat16 and hidden_states.shape[0] <= 262144):
+        from qwen_compact_permutation import CompactDispatch
+
+        hidden, mapping, local_probs = CompactDispatch.apply(hidden_states, dispatcher.local_map, local_probs, count)
+        if not getattr(dispatcher, '_qwen_compact_reported', False):
+            print(f"QWEN_COMPACT_PERMUTATION rank={os.environ.get('RANK', '?')} active", flush=True)
+            dispatcher._qwen_compact_reported = True
+    else:
+        hidden, local_probs, mapping, _, _ = permute(
+            hidden_states,
+            dispatcher.local_map,
+            probs=local_probs,
+            num_out_tokens=count,
+            fused=dispatcher.s5000_fused_mapping,
+        )
     dispatcher.local_probs = local_probs
     dispatcher.reversed_local_input_permutation_mapping = mapping
     dispatcher.routing_map = None
@@ -42,6 +53,10 @@ def install(*, fused=False):
     cls = token_dispatcher.MoEAllGatherTokenDispatcher
     original_dispatch = cls.dispatch_postprocess
     original_combine = cls.combine_preprocess
+    compact = os.environ.get('QWEN_COMPACT_PERMUTATION') == '1'
+    if compact:
+        from transformer_engine.pytorch import permutation as te_permutation
+
     reported = False
 
     def dispatch(self, hidden_states, probs):
@@ -51,6 +66,15 @@ def install(*, fused=False):
             if getattr(self, '_qwen_logical_experts', None) is not None:
                 raise RuntimeError('Omni expert placement requires the MUSA AllGather permutation')
             return original_dispatch(self, hidden_states, probs)
+        if compact:
+            # A local row is a subset of the global top-k mask; padding can add more entries.
+            self._qwen_compact_permutation = (
+                # TE chooses its map ABI on the first native permutation in each process.
+                getattr(te_permutation, 'use_musa_kernel', None) is True
+                and self.config.moe_router_topk <= 8
+                and not getattr(self.config, 'moe_router_padding_for_fp8', False)
+                and not getattr(self.config, 'moe_pad_expert_input_to_capacity', False)
+            )
         use_fused = (
             fused and hidden_states.dtype == torch.bfloat16 and hidden_states.is_contiguous()
             and probs.dtype in (torch.float32, torch.bfloat16) and len(self.local_expert_indices) % 4 == 0
