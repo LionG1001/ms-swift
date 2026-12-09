@@ -200,6 +200,10 @@ def main():
         from qwen_flash_direct_output import install as install_qwen_flash_direct_output
 
         install_qwen_flash_direct_output()
+    if os.environ.get("QWEN_WEIGHTED_SWIGLU") == "1":
+        from qwen_weighted_swiglu import install as install_qwen_weighted_swiglu
+
+        install_qwen_weighted_swiglu()
     install_layernorm_checkpoint()
     _enable_profiler()
     _cap_stdio()
