@@ -196,6 +196,10 @@ def main():
         from qwen_flash_direct_bwd import install as install_qwen_flash_direct_bwd
 
         install_qwen_flash_direct_bwd()
+    if os.environ.get("QWEN_FLASH_DIRECT_OUTPUT") == "1":
+        from qwen_flash_direct_output import install as install_qwen_flash_direct_output
+
+        install_qwen_flash_direct_output()
     install_layernorm_checkpoint()
     _enable_profiler()
     _cap_stdio()
