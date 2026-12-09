@@ -99,6 +99,7 @@ def main():
 
     import patch_megatron_logits
     from qwen_gloo_p2p import install as install_gloo_p2p
+    from qwen_no_core_attn_recompute import install as install_no_core_attn_recompute
     from qwen_permute_reuse import install as install_permute_reuse
     from qwen_skip_rank1 import install as install_skip_rank1
     from qwen_tcp_p2p import install as install_tcp_p2p
@@ -107,6 +108,7 @@ def main():
     install_permute_reuse(fused=True)
     install_tcp_p2p()
     install_gloo_p2p()
+    install_no_core_attn_recompute()
     install_skip_rank1()
     _enable_profiler()
     _cap_stdio()
