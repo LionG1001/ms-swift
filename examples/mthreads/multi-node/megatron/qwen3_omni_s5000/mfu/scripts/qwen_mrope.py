@@ -1,0 +1,136 @@
+"""Fuse the exact BF16 eager mRoPE arithmetic for Omni Q/K tensors."""
+
+import atexit
+from collections import Counter
+from contextlib import contextmanager
+from functools import wraps
+import os
+
+import torch
+import triton
+import triton.language as tl
+
+
+@triton.jit
+def _bf16(value, interpreter: tl.constexpr):
+    if interpreter:
+        # The CPU interpreter's BF16 RTNE implementation does not handle ties.
+        bits = value.to(tl.uint32, bitcast=True)
+        rounded = (bits + 0x7FFF + ((bits >> 16) & 1)) & 0xFFFF0000
+        value = rounded.to(tl.float32, bitcast=True)
+    return value.to(tl.bfloat16, fp_downcast_rounding="rtne")
+
+
+@triton.jit
+def _rotate(source, cos, sin, output, size, batch: tl.constexpr, heads: tl.constexpr,
+            width: tl.constexpr, ss: tl.constexpr, sb: tl.constexpr, sh: tl.constexpr,
+            sd: tl.constexpr, backward: tl.constexpr, interpreter: tl.constexpr, block: tl.constexpr):
+    idx = tl.program_id(0) * block + tl.arange(0, block)
+    dim = idx % width
+    head = (idx // width) % heads
+    token = idx // (heads * width)
+    base = (token // batch) * ss + (token % batch) * sb + head * sh
+    other = (dim + width // 2) % width
+    active = idx < size
+    x = tl.load(source + base + dim * sd, active, 0).to(tl.float32)
+    pair = tl.load(source + base + other * sd, active, 0).to(tl.float32)
+    c = tl.load(cos + token * width + dim, active, 0).to(tl.float32)
+    if backward:
+        s = tl.load(sin + token * width + other, active, 0).to(tl.float32)
+        pair = tl.where(dim < width // 2, pair, -pair)
+    else:
+        s = tl.load(sin + token * width + dim, active, 0).to(tl.float32)
+        pair = tl.where(dim < width // 2, -pair, pair)
+    # Megatron rounds both products to BF16 before summing them.
+    direct = _bf16(x * c, interpreter).to(tl.float32)
+    rotated = _bf16(pair * s, interpreter).to(tl.float32)
+    tl.store(output + idx, _bf16(direct + rotated, interpreter), active)
+
+
+def rotate(source, cos, sin, *, backward=False):
+    _, batch, heads, width = source.shape
+    output = source.new_empty(source.shape)
+    block = 1024
+    _rotate[(triton.cdiv(source.numel(), block),)](
+        source, cos, sin, output, source.numel(), batch, heads, width,
+        *source.stride(), backward, source.device.type == "cpu", block, enable_fp_fusion=False,
+    )
+    return output
+
+
+class MRoPE(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, source, cos, sin):
+        ctx.save_for_backward(cos, sin)
+        return rotate(source, cos, sin)
+
+    @staticmethod
+    def backward(ctx, upstream):
+        cos, sin = ctx.saved_tensors
+        return rotate(upstream, cos, sin, backward=True), None, None
+
+
+def coefficients(freqs):
+    return tuple(op(freqs).to(torch.bfloat16).contiguous() for op in (torch.cos, torch.sin))
+
+
+def install():
+    from megatron.core.models.common.embeddings import rope_utils
+    from mcore_bridge.model.modules.transformer_layer import TransformerLayer
+
+    original_context = TransformerLayer._patch_apply_rotary_pos_emb
+    if getattr(original_context, "_qwen_mrope", False):
+        return
+    counts = Counter()
+    rank = os.environ.get("RANK", "?")
+
+    @wraps(original_context)
+    @contextmanager
+    def patch(layer):
+        with original_context(layer):
+            if (layer.config.apply_rope_fusion or layer.config.multi_latent_attention
+                    or layer.config.attention_scaling != 1.0):
+                yield
+                return
+            original = rope_utils._apply_rotary_pos_emb_bshd
+
+            @wraps(original)
+            def apply(t, freqs, rotary_interleaved=False, mla_rotary_interleaved=None,
+                      multi_latent_attention=None, mscale=1.0, inverse=False,
+                      mla_output_remove_interleaving=False, **kwargs):
+                if (t.device.type != "musa" or t.dtype != torch.bfloat16 or t.ndim != 4
+                        or not t.numel() or t.shape[-1] != 128
+                        or freqs.shape != (*t.shape[:2], 1, t.shape[-1])
+                        or freqs.device != t.device or freqs.requires_grad
+                        or rotary_interleaved or mla_rotary_interleaved or multi_latent_attention
+                        or inverse or mla_output_remove_interleaving or kwargs):
+                    counts["fallback"] += 1
+                    if counts["fallback"] == 1:
+                        print(f"QWEN_MROPE fallback rank={rank} input={tuple(t.shape)} "
+                              f"freqs={tuple(freqs.shape)} dtype={t.dtype}", flush=True)
+                    return original(t, freqs, rotary_interleaved, mla_rotary_interleaved,
+                                    multi_latent_attention, mscale, inverse,
+                                    mla_output_remove_interleaving, **kwargs)
+                version = None if freqs.is_inference() else freqs._version
+                saved = getattr(freqs, "_qwen_mrope_tables", None)
+                if saved is None or saved[0] != version or version is None:
+                    tables = coefficients(freqs)
+                    if version is not None:
+                        freqs._qwen_mrope_tables = (version, tables)
+                    counts["table_builds"] += 1
+                else:
+                    tables = saved[1]
+                counts["fused"] += 1
+                if counts["fused"] == 1:
+                    print(f"QWEN_MROPE active rank={rank} shape={tuple(t.shape)}", flush=True)
+                return MRoPE.apply(t, *tables)
+
+            rope_utils._apply_rotary_pos_emb_bshd = apply
+            try:
+                yield
+            finally:
+                rope_utils._apply_rotary_pos_emb_bshd = original
+
+    patch._qwen_mrope = True
+    TransformerLayer._patch_apply_rotary_pos_emb = patch
+    atexit.register(lambda: print(f"QWEN_MROPE rank={rank} counts={dict(counts)}", flush=True))

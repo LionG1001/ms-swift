@@ -188,6 +188,10 @@ def main():
     install_no_core_attn_recompute()
     install_skip_rank1()
     _enable_continuous_batch_prefetch()
+    if os.environ.get("QWEN_MROPE") == "1":
+        from qwen_mrope import install as install_qwen_mrope
+
+        install_qwen_mrope()
     install_layernorm_checkpoint()
     _enable_profiler()
     _cap_stdio()
