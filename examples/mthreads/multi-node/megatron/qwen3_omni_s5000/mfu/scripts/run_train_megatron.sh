@@ -3,7 +3,6 @@
 # Audio input and text output, using a fixture with 8192 packed tokens.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-# One node keeps the measured recipe. Two nodes shard expert Adam across machines.
 export NNODES="${NNODES:-1}"
 export NODE_RANK="${NODE_RANK:-0}"
 export NPROC_PER_NODE="${NPROC_PER_NODE:-${NPROC:-8}}"
@@ -12,7 +11,6 @@ export MASTER_ADDR="${MASTER_ADDR:-127.0.0.1}"
 export MASTER_PORT="${MASTER_PORT:-29583}"
 WORLD=$((NNODES * NPROC_PER_NODE))
 MICRO_BATCH="${MICRO_BATCH:-1}"
-# swift DP = world / (TP * PP * CP). One micro-batch keeps one 9216 sequence per GPU.
 GLOBAL_BATCH="${GLOBAL_BATCH:-$((MICRO_BATCH * WORLD))}"
 export MUSA_VISIBLE_DEVICES="${MUSA_VISIBLE_DEVICES:-0,1,2,3,4,5,6,7}"
 export MTHREADS_VISIBLE_DEVICES="${MTHREADS_VISIBLE_DEVICES:-$MUSA_VISIBLE_DEVICES}"
@@ -27,10 +25,6 @@ export S5000_TRAIN_AUDIO=1
 export S5000_EP="${S5000_EP:?Required from run manifest}"
 export S5000_TP=1
 export S5000_PP="${PP:-1}"
-# Rank order is Megatron's default tp-cp-ep-dp-pp. With EP=8 and 8 GPUs per node,
-# ranks 0-7 and 8-15 are the two expert-parallel groups, one per machine.
-# The extra cards are expert data parallel, so fp32 Adam state is split across nodes.
-# micro=2 reached about 10% MFU but the MoE permute buffer OOMs by step 6 (peak ~71 GiB).
 export S5000_RECOMPUTE=selective
 export S5000_N_GPU="$NPROC_PER_NODE"
 export S5000_NNODES="$NNODES"

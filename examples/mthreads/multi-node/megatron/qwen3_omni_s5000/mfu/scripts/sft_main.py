@@ -17,7 +17,7 @@ def _configure_runtime():
 
         if inductor_config.max_autotune or inductor_config.max_autotune_pointwise:
             raise RuntimeError('Pointwise autotune stage override requires the default max autotune settings')
-        # MUSA clears a 256 MB workspace when benchmarking each candidate.
+        # Skip the temporary workspace used to benchmark pointwise kernels.
         inductor_config.triton.autotune_pointwise = False
         print(
             f"QWEN_NO_POINTWISE_AUTOTUNE stage={pointwise_autotune_stage} rank={os.environ.get('RANK', '?')} active",

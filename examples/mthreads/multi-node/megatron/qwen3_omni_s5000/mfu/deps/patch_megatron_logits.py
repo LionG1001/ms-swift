@@ -1,9 +1,8 @@
 """Project lm_head only on tokens that carry loss.
 
-A full fp32 logit tensor for two 9216 sequences is 2 * 9216 * 152064 * 4
-bytes, about 10.44 GiB. Masked positions have zero logit gradient, so the
-language-model loss and the decoder gradients stay the same when those
-positions are left out of the vocabulary GEMM.
+The full logit tensor scales with batch size, sequence length, and vocabulary
+size. Ignored positions contribute zero logit gradient, so projecting only the
+supervised positions preserves the language-model loss and decoder gradients.
 """
 from __future__ import annotations
 

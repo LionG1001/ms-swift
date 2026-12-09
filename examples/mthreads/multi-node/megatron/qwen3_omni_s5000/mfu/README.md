@@ -21,9 +21,9 @@ Rank 0 stages the scripts, dependency adapters, input hashes, and effective sett
 
 ## Read the results
 
-The primary benchmark is the mean duration of steps 6–10 with `PROFILE=0`. Use the fixed per-card denominator of 500 TFLOP/s for comparisons on these hosts. Calculate throughput from the total packed tokens divided by the total duration in the same window. Set `PROFILE=1` to collect a Trace separately.
+Use the mean duration of steps 6–10 with `PROFILE=0` for short runs. Compare runs with the same `DEVICE_TFLOPS` reference. Its default is in `configs/recipe.sh`. Calculate throughput from the total packed tokens divided by the total duration in the comparison window. Use a separate run with `PROFILE=1` to collect a Trace.
 
-The R74 evidence on the archived recipe reports 53.434 seconds per step, 78,495 packed tokens per second, and 30.0201% MFU. The December 4 delivery replay was 83.606 seconds per step under the same batch and device denominator. This benchmark suppresses checkpoint saves and evaluation.
+Use the generated metrics under `WORK/trials/TRIAL/project/results/` for step times and MFU. This benchmark skips checkpoint saves and evaluation.
 
 ## Local checks
 
@@ -38,4 +38,4 @@ The local tests substitute Docker, device discovery, and torchrun. They verify t
 
 ## 中文使用说明
 
-双机各用 8 张 S5000，先在两端准备同一代码版本、固定镜像、模型和 8192 token 数据。设置共享 `WORK`，指定 `MODEL_DIR`、`DATA_DIR`、`MASTER_ADDR`、`IMAGE` 和同名 `TRIAL`。先启动 rank 1，再启动 rank 0。实测 RoCE 配方需提供按本机 GPU 顺序排列的 8 对 `QWEN_ROCE_RAILS`。留空时走 TCP，相关网络接口由本机环境设置。关闭 profiler 后用第 6–10 步均值和每卡 500 TFLOP/s 统计，换更长的稳定性窗口时同时记录窗口起止步。
+双机各用 8 张 S5000，先在两端准备同一代码版本、固定镜像、模型和 8192 token 数据。设置共享 `WORK`，指定 `MODEL_DIR`、`DATA_DIR`、`MASTER_ADDR`、`IMAGE` 和同名 `TRIAL`。先启动 rank 1，再启动 rank 0。实测 RoCE 配方需提供按本机 GPU 顺序排列的 8 对 `QWEN_ROCE_RAILS`。留空时走 TCP，相关网络接口由本机环境设置。关闭 profiler 后使用相同的统计窗口和 `DEVICE_TFLOPS` 口径，默认值见 `configs/recipe.sh`。步时和 MFU 读本次生成的 `WORK/trials/TRIAL/project/results/`。

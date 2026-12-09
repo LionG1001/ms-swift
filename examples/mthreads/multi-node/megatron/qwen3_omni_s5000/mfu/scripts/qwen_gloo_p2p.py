@@ -1,26 +1,12 @@
-"""Route cross-node traffic away from MCCL's Socket transport in the PP4 run.
+"""Route pipeline P2P and small cross-node collectives through alternate transports.
 
-On this MCCL 2.11.4 build the RoCE (NET/IB) transport crashes at init with 8
-ranks per node ("stack smashing detected"), and the Socket transport moves a
-32 MiB point-to-point message in 1.8-3.9 s (probe_p2p: should be ~15 ms), while
-small collectives on it are fine. Megatron's pipeline Send/Recv carries one
-32 MiB activation tensor per micro-batch between stages, i.e. every stage
-boundary; over Socket that alone made a step take 13.6 s (m=2) to 59 s (m=8).
+Gloo stages transfers through pageable host memory and copies received tensors
+back to their device in wait(). Configured RoCE rails handle the batched
+pipeline exchange. Intra-node collectives and larger cross-node tensor
+collectives keep their original backend.
 
-This patch keeps MCCL for everything inside a node (EP All-Gather/ReduceScatter,
-dense DP groups, P2P transport) and sends inter-node traffic over gloo:
-
-* `_p2p_ops` / `_p2p_buf_ops` (megatron.core.pipeline_parallel.p2p_communication):
-  staged copies through pinned host memory, gloo isend/irecv between the
-  pipeline-neighbour global ranks, copy back to the device in wait().
-* `torch.distributed.all_reduce / broadcast / all_gather` on a group whose ranks
-  span more than one node, for tensors up to 1 MiB: the same staging through
-  gloo. Larger cross-node collectives still go to MCCL (none are expected with
-  untied embeddings and per-node DP/EP groups).
-
-A single gloo group over all ranks is created right after init_process_group
-(collective, same point on every rank). Ranks are grouped into nodes by
-QWEN_RANKS_PER_NODE (default 8).
+The Gloo group includes every rank and is created collectively after
+init_process_group. QWEN_RANKS_PER_NODE defines the node boundaries.
 """
 
 import os
@@ -62,10 +48,7 @@ def _cross_node(group):
 
 
 def _host_like(tensor):
-    # Pageable host memory on purpose: on this MUSA stack the CPU reads MUSA-pinned
-    # memory at 6-124 MiB/s (probe_pinned_send), which throttled every userspace
-    # transport (gloo, MCCL Socket, this TCP path) to ~1/15 of raw TCP. A pageable
-    # buffer costs ~10 ms per 32 MiB D2H and then sends at ~2 GB/s.
+    # Use pageable host buffers for the CPU reads performed by socket transports.
     return torch.empty(tensor.shape, dtype=tensor.dtype)
 
 

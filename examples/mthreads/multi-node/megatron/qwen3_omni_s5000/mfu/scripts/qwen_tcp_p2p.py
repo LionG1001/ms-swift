@@ -1,28 +1,12 @@
-"""Pipeline point-to-point over plain TCP sockets for the multi-node PP run (v2: streaming).
+"""Pipeline point-to-point over persistent TCP connections.
 
-Measured on this cluster (probes in collect/probe_*): MCCL's RoCE transport crashes at
-init with 8 ranks/node, its Socket transport and gloo crawl because the CPU reads MUSA
-pinned memory at 6-124 MiB/s, while raw TCP over bond0 does 2.6 GB/s (400 GbE ports
-4 GB/s). Megatron's non-interleaved 1F1B schedule also forces overlap_p2p_comm=False:
-send_forward_recv_backward posts both and waits, and a blocking 32 MiB sendall stalls
-until the receiver posts its receive (kernel socket buffers hold a few MB), so every
-micro-batch paid the transfer (~100-150 ms for 8 ranks) on the critical path.
+Background threads send and receive framed tensors on a data socket per
+direction. They use pageable host buffers and stage receives into device
+buffers when asynchronous mode is enabled. Separate control sockets carry
+small pipeline-group collectives. Intra-node collectives stay on MCCL.
 
-This module keeps MCCL inside the node and sends inter-node pipeline traffic over
-persistent TCP connections between each rank and its prev/next-stage peers:
-
-* data socket per direction, framed (8-byte length + body); the receiver thread
-  pre-reads continuously into a ring of pageable host buffers, so the transfer
-  runs as soon as the sender produces it; irecv() hands out the next ring slot
-  and wait() only copies host -> device;
-* isend() copies device -> pageable host ring (10 ms per 32 MiB) and returns; the
-  sender thread writes header + body in the background; wait() is a no-op unless
-  the ring is exhausted;
-* a separate control socket per peer carries the small chain collectives
-  (all_reduce / broadcast of the 4-rank PP group) with blocking framed I/O.
-
-QWEN_P2P_TRANSPORT=tcp (default) selects this path; qwen_gloo_p2p.py keeps the
-hook that re-points Megatron's _batched_p2p_ops/_p2p_ops after swift's own patch.
+QWEN_P2P_TRANSPORT=tcp selects this path. The Gloo module retains the hook
+that repoints Megatron's pipeline operations after Swift installs its patch.
 """
 
 import os
@@ -80,8 +64,7 @@ class _Peer:
     QWEN_TCP_ASYNC=1 (default) keeps the main thread off the staging path: the send
     thread does the device->host copy into the send ring itself (the pageable copy
     releases the GIL), and the receive thread lands every message in a device-side
-    ring so the main thread only pays a fast device-to-device copy in wait_recv.
-    Per micro-batch that used to block the bottleneck stage for ~30-40 ms."""
+    ring so wait_recv copies the result from the device ring into the target."""
 
     def __init__(self, rank, send_sock, recv_sock, ctrl_send_sock, ctrl_recv_sock, ring=None, dev_ring=None):
         ring = ring or int(os.environ.get('QWEN_TCP_RING', '4'))
