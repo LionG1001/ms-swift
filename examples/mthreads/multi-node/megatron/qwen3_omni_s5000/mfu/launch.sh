@@ -12,11 +12,18 @@ if [[ "$PROFILE" == 1 ]]; then
     [[ "$S5000_PROFILE_STEP" =~ ^[1-9][0-9]*$ ]] && (( S5000_PROFILE_STEP <= STEPS ))
 fi
 
-root=/repro
+root="${QWEN_ROOT:-/repro}"
 run="$root/trials/$TRIAL"
-export MODEL="$root/model" DATA="$root/data/train.jsonl" DATA_MANIFEST="$root/data/manifest.json"
+export MODEL="$root/models/Qwen3-Omni-30B-A3B-Instruct"
+export DATA="$root/fixtures/qwen/train.jsonl" DATA_MANIFEST="$root/fixtures/qwen/manifest.json"
+for path in "$MODEL/model.safetensors.index.json" "$DATA" "$DATA_MANIFEST"; do
+    [[ -s "$path" ]] || { printf 'Missing input: %s\n' "$path" >&2; exit 2; }
+done
 settings() {
     printf '%s\n' "master_addr=$MASTER_ADDR" "master_port=$MASTER_PORT"
+    printf 'model_index_sha256=%s\n' "$(sha256sum < "$MODEL/model.safetensors.index.json" | cut -d ' ' -f 1)"
+    printf 'fixture_manifest_sha256=%s\n' "$(sha256sum < "$DATA_MANIFEST" | cut -d ' ' -f 1)"
+    printf 'fixture_rows_sha256=%s\n' "$(sha256sum < "$DATA" | cut -d ' ' -f 1)"
     if [[ -n "$QWEN_ROCE_RAILS" ]]; then
         printf '%s\n' 'pipeline_transport=roce'
     else

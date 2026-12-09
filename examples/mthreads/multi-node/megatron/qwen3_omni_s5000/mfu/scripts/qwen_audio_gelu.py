@@ -1,17 +1,16 @@
 """Fuse first-convolution GELU with the NCHW-to-NHWC layout change."""
 
 import os
-from functools import cache
-
 import torch
-from torch.nn import functional as F
 import triton
 import triton.language as tl
+from functools import cache
+from torch.nn import functional as F
 
 
 @triton.jit
-def _gelu_layout(x, upstream, table, output, channels: tl.constexpr, spatial: tl.constexpr,
-                 backward: tl.constexpr, grad_nhwc: tl.constexpr, lookup: tl.constexpr):
+def _gelu_layout(x, upstream, table, output, channels: tl.constexpr, spatial: tl.constexpr, backward: tl.constexpr,
+                 grad_nhwc: tl.constexpr, lookup: tl.constexpr):
     batch = tl.program_id(2)
     channel = tl.program_id(0) * 32 + tl.arange(0, 32)
     pixel = tl.program_id(1) * 64 + tl.arange(0, 64)
@@ -47,6 +46,7 @@ def _lookup_tables(device):
 
 
 class GeluToNhwc(torch.autograd.Function):
+
     @staticmethod
     def forward(ctx, x, lookup):
         table, derivative = _lookup_tables(x.device) if lookup else (x, x)
@@ -54,8 +54,8 @@ class GeluToNhwc(torch.autograd.Function):
         ctx.lookup = lookup
         output = torch.empty_like(x, memory_format=torch.channels_last)
         n, c, h, w = x.shape
-        _gelu_layout[(triton.cdiv(c, 32), triton.cdiv(h * w, 64), n)](
-            x, x, table, output, c, h * w, False, False, lookup)
+        _gelu_layout[(triton.cdiv(c, 32), triton.cdiv(h * w, 64), n)](x, x, table, output, c, h * w, False, False,
+                                                                      lookup)
         return output
 
     @staticmethod
@@ -66,8 +66,8 @@ class GeluToNhwc(torch.autograd.Function):
             upstream = upstream.contiguous()
         output = torch.empty_like(x)
         n, c, h, w = x.shape
-        _gelu_layout[(triton.cdiv(c, 32), triton.cdiv(h * w, 64), n)](
-            x, upstream, derivative, output, c, h * w, True, channels_last, ctx.lookup)
+        _gelu_layout[(triton.cdiv(c, 32), triton.cdiv(h * w, 64), n)](x, upstream, derivative, output, c, h * w, True,
+                                                                      channels_last, ctx.lookup)
         return output, None
 
 
@@ -76,7 +76,7 @@ _reported = False
 
 def gelu_to_nhwc(x, *, lookup=False):
     global _reported
-    if x.device.type != "musa" or x.dtype != torch.bfloat16 or x.ndim != 4 or not x.is_contiguous():
+    if x.device.type != 'musa' or x.dtype != torch.bfloat16 or x.ndim != 4 or not x.is_contiguous():
         return F.gelu(x)
     if not _reported:
         print(f"QWEN_AUDIO_FIRST_GELU_NHWC rank={os.environ.get('RANK', '?')} active", flush=True)

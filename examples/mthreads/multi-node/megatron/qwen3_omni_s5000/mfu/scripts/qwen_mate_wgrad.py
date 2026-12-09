@@ -3,15 +3,13 @@
 import atexit
 import ctypes
 import os
-from collections import Counter
-from functools import cache, wraps
-
 import torch
 import triton
 import triton.language as tl
+from collections import Counter
+from functools import cache, wraps
 
-
-_PROJECTIONS = {(1536, 2048): "fc1", (2048, 768): "fc2"}
+_PROJECTIONS = {(1536, 2048): 'fc1', (2048, 768): 'fc2'}
 _EXPERTS = 32
 
 
@@ -43,7 +41,10 @@ def _swap_expert_pairs(buffer, size: tl.constexpr, experts: tl.constexpr, block:
 def _reverse_experts_inplace(storage):
     size = storage.shape[1] * storage.shape[2]
     _swap_expert_pairs[(triton.cdiv(size, 1024), storage.shape[0] // 2)](
-        storage, size, storage.shape[0], 1024,
+        storage,
+        size,
+        storage.shape[0],
+        1024,
     )
 
 
@@ -60,14 +61,14 @@ class _DeferredExpertOrder:
         self.pending.clear()
         self.disabled.clear()
         self.active = (not ddp.ddp_config.overlap_grad_reduce
-                       and getattr(ddp.config, "virtual_pipeline_model_parallel_size", None) is None
-                       and getattr(ddp.config, "cuda_graph_impl", "none") == "none")
+                       and getattr(ddp.config, 'virtual_pipeline_model_parallel_size', None) is None
+                       and getattr(ddp.config, 'cuda_graph_impl', 'none') == 'none')
 
     def restore_one(self, key):
         pending = self.pending.pop(key, None)
         if pending is not None:
             _reverse_experts_inplace(pending)
-            self.counts["restored_expert_buffers"] += 1
+            self.counts['restored_expert_buffers'] += 1
 
     def fallback(self, key):
         if self.active:
@@ -100,10 +101,12 @@ def _defer_expert_order(counts):
         return result
 
     def restore_before_sync(sync):
+
         @wraps(sync)
         def run(self, *args, **kwargs):
             order.finish()
             return sync(self, *args, **kwargs)
+
         return run
 
     ddp.zero_grad_buffer = zero
@@ -117,10 +120,8 @@ def _adjacent(shards):
     storage = first.untyped_storage().data_ptr()
     offset = first.storage_offset()
     for shard in shards:
-        if (
-            not shard.is_contiguous() or shard.dtype != first.dtype or shard.device != first.device
-            or shard.untyped_storage().data_ptr() != storage or shard.storage_offset() != offset
-        ):
+        if (not shard.is_contiguous() or shard.dtype != first.dtype or shard.device != first.device
+                or shard.untyped_storage().data_ptr() != storage or shard.storage_offset() != offset):
             return False
         offset += shard.numel()
     return True
@@ -128,7 +129,7 @@ def _adjacent(shards):
 
 @cache
 def musa_driver():
-    driver = ctypes.CDLL("libmusa.so.1")
+    driver = ctypes.CDLL('libmusa.so.1')
     driver.muCtxGetCurrent.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
     driver.muCtxSetCurrent.argtypes = [ctypes.c_void_p]
     return driver
@@ -149,7 +150,7 @@ def attach_context(context):
     if active == context:
         return
     if active is not None:
-        raise RuntimeError("MATE autograd worker already has a different MUSA context")
+        raise RuntimeError('MATE autograd worker already has a different MUSA context')
     status = musa_driver().muCtxSetCurrent(context)
     if status:
         raise RuntimeError(f"muCtxSetCurrent failed with status {status}")
@@ -159,7 +160,7 @@ def install(*, wgrad=True, dgrad=False):
     counts = Counter()
     if not (wgrad or dgrad):
         return counts
-    label = "QWEN_MATE_GRADS" if dgrad else "QWEN_MATE_WGRAD"
+    label = 'QWEN_MATE_GRADS' if dgrad else 'QWEN_MATE_WGRAD'
     atexit.register(lambda: print(f"{label} rank={os.environ['RANK']} counts={dict(counts)}", flush=True))
 
     from mate.gemm import ragged_k_moe_gemm_16bit, ragged_m_moe_gemm_16bit
@@ -167,20 +168,17 @@ def install(*, wgrad=True, dgrad=False):
     from transformer_engine.pytorch.module import grouped_linear
 
     original_gemm = grouped_linear.general_grouped_gemm
-    deferred = _defer_expert_order(counts) if wgrad and os.environ.get("QWEN_MATE_DEFER_WGRAD_ORDER") == "1" else None
+    deferred = _defer_expert_order(counts) if wgrad and os.environ.get('QWEN_MATE_DEFER_WGRAD_ORDER') == '1' else None
     context = None
 
     def project_input_gradient(weights, activations, out, args, options):
-        rows = options.get("m_splits")
-        if (
-            len(args) != 2 or args[1] != torch.bfloat16 or any(q is not None for q in (args[0] or ()))
-            or not options.get("single_output")
-            or any(options.get(name) for name in ("use_bias", "gelu", "D_dtype", "accumulate"))
-            or not isinstance(out, (tuple, list)) or len(out) != 1
-            or len(weights) != _EXPERTS or len(activations) != _EXPERTS
-            or not isinstance(rows, (tuple, list)) or len(rows) != _EXPERTS or not any(rows)
-            or context is None
-        ):
+        rows = options.get('m_splits')
+        if (len(args) != 2 or args[1] != torch.bfloat16 or any(q is not None for q in (args[0] or ()))
+                or not options.get('single_output')
+                or any(options.get(name)
+                       for name in ('use_bias', 'gelu', 'D_dtype', 'accumulate')) or not isinstance(out, (tuple, list))
+                or len(out) != 1 or len(weights) != _EXPERTS or len(activations) != _EXPERTS
+                or not isinstance(rows, (tuple, list)) or len(rows) != _EXPERTS or not any(rows) or context is None):
             return False
         shape = tuple(weights[0].shape)
         projection = _PROJECTIONS.get(shape)
@@ -190,15 +188,12 @@ def install(*, wgrad=True, dgrad=False):
         destination = out[0]
         reverse = weights[0].storage_offset() > weights[-1].storage_offset()
         slots = weights[::-1] if reverse else weights
-        if (
-            destination.device.type != "musa"
-            or any(t.device != destination.device or t.dtype != torch.bfloat16
-                   for t in (weights[0], activations[0], destination))
-            or destination.shape != (sum(rows), width) or not destination.is_contiguous()
-            or any(tuple(p.shape) != shape for p in weights) or not _adjacent(slots)
-            or any(t.shape != (n, input_width) for t, n in zip(activations, rows, strict=True))
-            or not _adjacent(activations)
-        ):
+        if (destination.device.type != 'musa' or any(t.device != destination.device or t.dtype != torch.bfloat16
+                                                     for t in (weights[0], activations[0], destination))
+                or destination.shape != (sum(rows), width) or not destination.is_contiguous()
+                or any(tuple(p.shape) != shape for p in weights) or not _adjacent(slots)
+                or any(t.shape != (n, input_width)
+                       for t, n in zip(activations, rows, strict=True)) or not _adjacent(activations)):
             return False
         attach_context(context)
         storage = slots[0].detach().as_strided((_EXPERTS, *shape), (slots[0].numel(), shape[1], 1))
@@ -208,54 +203,48 @@ def install(*, wgrad=True, dgrad=False):
             counts[f"mate_dgrad_reverse_copy_{projection}"] += 1
         tokens = activations[0].as_strided((destination.shape[0], input_width), (input_width, 1))
         splits = torch.tensor(rows, dtype=torch.int32, device=tokens.device)
-        ragged_m_moe_gemm_16bit(tokens, packed, splits, destination, gemm_mode="per_expert",
-                              major_b_mode="N", backend="mubin")
+        ragged_m_moe_gemm_16bit(
+            tokens, packed, splits, destination, gemm_mode='per_expert', major_b_mode='N', backend='mubin')
         if not counts[f"mate_dgrad_{projection}"]:
-            print(f"QWEN_MATE_PROJECT rank={os.environ['RANK']} direction=dgrad projection={projection}",
-                  flush=True)
+            print(f"QWEN_MATE_PROJECT rank={os.environ['RANK']} direction=dgrad projection={projection}", flush=True)
         counts[f"mate_dgrad_{projection}"] += 1
         return True
 
     @wraps(original_gemm)
     def expert_gemm(hidden, dy, out, *args, **kwargs):
         nonlocal context
-        layout = kwargs.get("layout")
-        if not kwargs.get("grad"):
+        layout = kwargs.get('layout')
+        if not kwargs.get('grad'):
             result = original_gemm(hidden, dy, out, *args, **kwargs)
-            if dgrad and context is None and len(hidden) == _EXPERTS and hidden[0].device.type == "musa":
+            if dgrad and context is None and len(hidden) == _EXPERTS and hidden[0].device.type == 'musa':
                 context = current_context()
             return result
-        if dgrad and layout == "NN":
+        if dgrad and layout == 'NN':
             if not project_input_gradient(hidden, dy, out, args, kwargs):
-                counts["te_dgrad_fallback"] += 1
+                counts['te_dgrad_fallback'] += 1
                 return original_gemm(hidden, dy, out, *args, **kwargs)
             empty = gemm._empty_tensor()
             return out, [empty] * _EXPERTS, [empty] * _EXPERTS
 
-        if (
-            not wgrad or args or layout != "NT"
-            or not isinstance(out, (tuple, list)) or len(out) != _EXPERTS
-        ):
+        if (not wgrad or args or layout != 'NT' or not isinstance(out, (tuple, list)) or len(out) != _EXPERTS):
             return original_gemm(hidden, dy, out, *args, **kwargs)
         shape = tuple(out[0].shape)
         projection = _PROJECTIONS.get(shape)
-        rows = kwargs.get("m_splits")
+        rows = kwargs.get('m_splits')
         key = out[0].data_ptr() if deferred is not None else None
         reverse = out[0].storage_offset() > out[-1].storage_offset()
         slots = out[::-1] if reverse else out
-        if (
-            projection is None or not isinstance(rows, (tuple, list)) or len(rows) != _EXPERTS
-            or len(hidden) != _EXPERTS or len(dy) != _EXPERTS or not any(rows)
-            or any(kwargs.get(name) for name in ("use_bias", "gelu", "single_output", "D_dtype"))
-            or out[0].dtype not in (torch.bfloat16, torch.float32) or out[0].device.type != "musa"
-            or any(tuple(p.shape) != shape for p in out) or not _adjacent(slots)
-            or hidden[0].dtype != torch.bfloat16 or dy[0].dtype != torch.bfloat16
-            or hidden[0].device != out[0].device or dy[0].device != out[0].device
-            or any(x.shape != (n, shape[1]) or y.shape != (n, shape[0])
-                   for x, y, n in zip(hidden, dy, rows, strict=True))
-            or not _adjacent(hidden) or not _adjacent(dy)
-        ):
-            counts["te_fallback"] += 1
+        if (projection is None or not isinstance(rows, (tuple, list)) or len(rows) != _EXPERTS
+                or len(hidden) != _EXPERTS or len(dy) != _EXPERTS or not any(rows)
+                or any(kwargs.get(name) for name in ('use_bias', 'gelu', 'single_output', 'D_dtype'))
+                or out[0].dtype not in (torch.bfloat16, torch.float32) or out[0].device.type != 'musa'
+                or any(tuple(p.shape) != shape
+                       for p in out) or not _adjacent(slots) or hidden[0].dtype != torch.bfloat16
+                or dy[0].dtype != torch.bfloat16 or hidden[0].device != out[0].device or dy[0].device != out[0].device
+                or any(x.shape != (n, shape[1]) or y.shape != (n, shape[0])
+                       for x, y, n in zip(hidden, dy, rows, strict=True)) or not _adjacent(hidden)
+                or not _adjacent(dy)):
+            counts['te_fallback'] += 1
             if deferred is not None:
                 deferred.fallback(key)
             return original_gemm(hidden, dy, out, *args, **kwargs)
@@ -268,7 +257,7 @@ def install(*, wgrad=True, dgrad=False):
         deferred_copy = reverse and deferred is not None and deferred.use(key, storage)
         copy_order = reverse and not deferred_copy
         destination = torch.empty_like(storage) if copy_order else storage
-        if kwargs.get("accumulate", False):
+        if kwargs.get('accumulate', False):
             if copy_order:
                 reverse_expert_copy(destination, storage)
         else:
@@ -277,10 +266,10 @@ def install(*, wgrad=True, dgrad=False):
         ragged_k_moe_gemm_16bit(y, x, splits, destination)
         if copy_order:
             reverse_expert_copy(storage, destination)
-            counts["mate_reverse_copy_" + projection] += 1
+            counts['mate_reverse_copy_' + projection] += 1
         if deferred_copy:
-            counts["mate_deferred_order_" + projection] += 1
-        counts["mate_" + projection] += 1
+            counts['mate_deferred_order_' + projection] += 1
+        counts['mate_' + projection] += 1
         empty = gemm._empty_tensor()
         return out, [empty] * _EXPERTS, [empty] * _EXPERTS
 

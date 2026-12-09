@@ -7,9 +7,10 @@ from time import perf_counter_ns, thread_time_ns
 
 
 class GcTiming:
+
     def __init__(self, grouped_linear, *, freeze_heap=False):
         self.grouped_linear = grouped_linear
-        self.original_forward = vars(grouped_linear)["forward"]
+        self.original_forward = vars(grouped_linear)['forward']
         self.started = None
         self.active_collection = None
 
@@ -26,7 +27,10 @@ class GcTiming:
             elapsed = perf_counter_ns() - start
             if elapsed >= 20_000_000 and self.started == step_start:
                 self.slow_forwards.append((
-                    get_native_id(), start - step_start, elapsed, thread_time_ns() - cpu_start,
+                    get_native_id(),
+                    start - step_start,
+                    elapsed,
+                    thread_time_ns() - cpu_start,
                 ))
             return output
 
@@ -50,14 +54,14 @@ class GcTiming:
     def end_step(self):
         self.started = None
         return {
-            "frozen_objects": self.frozen_objects,
-            "count_and_total_ns_by_generation": self.totals,
-            "slow_collections_ns": self.collections,
-            "slow_te_forwards_ns": self.slow_forwards,
+            'frozen_objects': self.frozen_objects,
+            'count_and_total_ns_by_generation': self.totals,
+            'slow_collections_ns': self.collections,
+            'slow_te_forwards_ns': self.slow_forwards,
         }
 
     def record_collection(self, phase, info):
-        if phase == "start":
+        if phase == 'start':
             if self.started is not None:
                 self.active_collection = (perf_counter_ns(), thread_time_ns())
             return
@@ -66,14 +70,19 @@ class GcTiming:
             return
         start, cpu_start = active
         elapsed = perf_counter_ns() - start
-        generation = info["generation"]
+        generation = info['generation']
         totals = self.totals[generation]
         totals[0] += 1
         totals[1] += elapsed
         if elapsed >= 2_000_000:
             self.collections.append((
-                get_native_id(), generation, start - self.started, elapsed,
-                thread_time_ns() - cpu_start, info["collected"], info["uncollectable"],
+                get_native_id(),
+                generation,
+                start - self.started,
+                elapsed,
+                thread_time_ns() - cpu_start,
+                info['collected'],
+                info['uncollectable'],
             ))
 
     def close(self):

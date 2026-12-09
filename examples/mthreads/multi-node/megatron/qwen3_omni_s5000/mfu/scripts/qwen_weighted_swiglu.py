@@ -1,12 +1,11 @@
 """Use one program per expert row and the native fused FP32 SwiGLU arithmetic."""
 
 import atexit
-from functools import wraps
 import os
-
 import torch
 import triton
 import triton.language as tl
+from functools import wraps
 
 
 @triton.jit
@@ -42,11 +41,12 @@ def _backward(source, weights, upstream, dx, dw, width: tl.constexpr, block: tl.
 
 
 class FusedWeightedSwiGLU(torch.autograd.Function):
+
     @staticmethod
     def forward(ctx, source, weights):
         rows, _ = source.shape
         output = source.new_empty((rows, 768))
-        _forward[(rows,)](source, weights, output, 768, 1024, num_warps=4)
+        _forward[(rows, )](source, weights, output, 768, 1024, num_warps=4)
         ctx.save_for_backward(source, weights)
         return output
 
@@ -55,27 +55,23 @@ class FusedWeightedSwiGLU(torch.autograd.Function):
         source, weights = ctx.saved_tensors
         dx = torch.empty_like(source)
         dw = torch.empty_like(weights)
-        _backward[(source.shape[0],)](source, weights, upstream.contiguous(), dx, dw, 768, 1024, num_warps=4)
+        _backward[(source.shape[0], )](source, weights, upstream.contiguous(), dx, dw, 768, 1024, num_warps=4)
         return dx, dw
 
 
 def _supported(source, bias, weights, fp8_input_store):
-    return (
-        bias is None and not fp8_input_store and weights is not None
-        and source.device.type == "musa" and source.dtype == torch.bfloat16
-        and source.ndim == 2 and source.shape[1] == 1536 and source.shape[0] > 0
-        and weights.device == source.device and weights.dtype == source.dtype
-        and weights.shape == (source.shape[0], 1)
-        and source.is_contiguous() and weights.is_contiguous()
-    )
+    return (bias is None and not fp8_input_store and weights is not None and source.device.type == 'musa'
+            and source.dtype == torch.bfloat16 and source.ndim == 2 and source.shape[1] == 1536 and source.shape[0] > 0
+            and weights.device == source.device and weights.dtype == source.dtype
+            and weights.shape == (source.shape[0], 1) and source.is_contiguous() and weights.is_contiguous())
 
 
 def install():
     from megatron.core.transformer.moe import experts
 
-    rank = os.environ.get("RANK", "?")
+    rank = os.environ.get('RANK', '?')
     original = experts.weighted_bias_swiglu_impl
-    if getattr(original, "_qwen_weighted_swiglu", False):
+    if getattr(original, '_qwen_weighted_swiglu', False):
         return
     hits = 0
 

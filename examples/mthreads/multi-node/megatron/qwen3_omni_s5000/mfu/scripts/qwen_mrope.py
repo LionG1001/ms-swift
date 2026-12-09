@@ -1,14 +1,13 @@
 """Fuse the exact BF16 eager mRoPE arithmetic for Omni Q/K tensors."""
 
 import atexit
-from collections import Counter
-from contextlib import contextmanager
-from functools import wraps
 import os
-
 import torch
 import triton
 import triton.language as tl
+from collections import Counter
+from contextlib import contextmanager
+from functools import wraps
 
 
 @triton.jit
@@ -18,13 +17,13 @@ def _bf16(value, interpreter: tl.constexpr):
         bits = value.to(tl.uint32, bitcast=True)
         rounded = (bits + 0x7FFF + ((bits >> 16) & 1)) & 0xFFFF0000
         value = rounded.to(tl.float32, bitcast=True)
-    return value.to(tl.bfloat16, fp_downcast_rounding="rtne")
+    return value.to(tl.bfloat16, fp_downcast_rounding='rtne')
 
 
 @triton.jit
-def _rotate(source, cos, sin, output, size, batch: tl.constexpr, heads: tl.constexpr,
-            width: tl.constexpr, ss: tl.constexpr, sb: tl.constexpr, sh: tl.constexpr,
-            sd: tl.constexpr, backward: tl.constexpr, interpreter: tl.constexpr, block: tl.constexpr):
+def _rotate(source, cos, sin, output, size, batch: tl.constexpr, heads: tl.constexpr, width: tl.constexpr,
+            ss: tl.constexpr, sb: tl.constexpr, sh: tl.constexpr, sd: tl.constexpr, backward: tl.constexpr,
+            interpreter: tl.constexpr, block: tl.constexpr):
     idx = tl.program_id(0) * block + tl.arange(0, block)
     dim = idx % width
     head = (idx // width) % heads
@@ -51,14 +50,26 @@ def rotate(source, cos, sin, *, backward=False):
     _, batch, heads, width = source.shape
     output = source.new_empty(source.shape)
     block = 1024
-    _rotate[(triton.cdiv(source.numel(), block),)](
-        source, cos, sin, output, source.numel(), batch, heads, width,
-        *source.stride(), backward, source.device.type == "cpu", block, enable_fp_fusion=False,
+    _rotate[(triton.cdiv(source.numel(), block), )](
+        source,
+        cos,
+        sin,
+        output,
+        source.numel(),
+        batch,
+        heads,
+        width,
+        *source.stride(),
+        backward,
+        source.device.type == 'cpu',
+        block,
+        enable_fp_fusion=False,
     )
     return output
 
 
 class MRoPE(torch.autograd.Function):
+
     @staticmethod
     def forward(ctx, source, cos, sin):
         ctx.save_for_backward(cos, sin)
@@ -71,8 +82,8 @@ class MRoPE(torch.autograd.Function):
 
 
 @triton.jit
-def _paired_results(left, right, cos_left, cos_right, sin_left, sin_right,
-                    backward: tl.constexpr, interpreter: tl.constexpr):
+def _paired_results(left, right, cos_left, cos_right, sin_left, sin_right, backward: tl.constexpr,
+                    interpreter: tl.constexpr):
     direct_left = _bf16(left * cos_left, interpreter).to(tl.float32)
     direct_right = _bf16(right * cos_right, interpreter).to(tl.float32)
     if backward:
@@ -85,9 +96,9 @@ def _paired_results(left, right, cos_left, cos_right, sin_left, sin_right,
 
 
 @triton.jit
-def _rotate_pairs(source, cos, sin, output, size, batch: tl.constexpr, heads: tl.constexpr,
-                  half: tl.constexpr, ss: tl.constexpr, sb: tl.constexpr, sh: tl.constexpr,
-                  sd: tl.constexpr, backward: tl.constexpr, interpreter: tl.constexpr, block: tl.constexpr):
+def _rotate_pairs(source, cos, sin, output, size, batch: tl.constexpr, heads: tl.constexpr, half: tl.constexpr,
+                  ss: tl.constexpr, sb: tl.constexpr, sh: tl.constexpr, sd: tl.constexpr, backward: tl.constexpr,
+                  interpreter: tl.constexpr, block: tl.constexpr):
     idx = tl.program_id(0) * block + tl.arange(0, block)
     dim = idx % half
     head = (idx // half) % heads
@@ -102,7 +113,14 @@ def _rotate_pairs(source, cos, sin, output, size, batch: tl.constexpr, heads: tl
     sin_left = tl.load(sin + table, active, 0).to(tl.float32)
     sin_right = tl.load(sin + table + half, active, 0).to(tl.float32)
     result_left, result_right = _paired_results(
-        left, right, cos_left, cos_right, sin_left, sin_right, backward, interpreter,
+        left,
+        right,
+        cos_left,
+        cos_right,
+        sin_left,
+        sin_right,
+        backward,
+        interpreter,
     )
     target = (idx // half) * (2 * half) + dim
     tl.store(output + target, result_left, active)
@@ -111,9 +129,22 @@ def _rotate_pairs(source, cos, sin, output, size, batch: tl.constexpr, heads: tl
 
 @triton.jit
 def _rotate_grouped_heads(
-    source, cos, sin, output, tokens, batch: tl.constexpr, heads: tl.constexpr,
-    half: tl.constexpr, ss: tl.constexpr, sb: tl.constexpr, sh: tl.constexpr, sd: tl.constexpr,
-    token_tile: tl.constexpr, head_tile: tl.constexpr, backward: tl.constexpr, interpreter: tl.constexpr,
+    source,
+    cos,
+    sin,
+    output,
+    tokens,
+    batch: tl.constexpr,
+    heads: tl.constexpr,
+    half: tl.constexpr,
+    ss: tl.constexpr,
+    sb: tl.constexpr,
+    sh: tl.constexpr,
+    sd: tl.constexpr,
+    token_tile: tl.constexpr,
+    head_tile: tl.constexpr,
+    backward: tl.constexpr,
+    interpreter: tl.constexpr,
 ):
     token = tl.program_id(0) * token_tile + tl.arange(0, token_tile)
     head = tl.program_id(1) * head_tile + tl.arange(0, head_tile)
@@ -132,8 +163,14 @@ def _rotate_grouped_heads(
     sin_right = tl.load(sin + table + half, token_mask[:, None], 0).to(tl.float32)
 
     result_left, result_right = _paired_results(
-        left, right, cos_left[:, None, :], cos_right[:, None, :],
-        sin_left[:, None, :], sin_right[:, None, :], backward, interpreter,
+        left,
+        right,
+        cos_left[:, None, :],
+        cos_right[:, None, :],
+        sin_left[:, None, :],
+        sin_right[:, None, :],
+        backward,
+        interpreter,
     )
     target = (token[:, None, None] * heads + head[None, :, None]) * (2 * half) + dim[None, None, :]
     tl.store(output + target, result_left, mask)
@@ -143,23 +180,48 @@ def _rotate_grouped_heads(
 def rotate_pairs(source, cos, sin, block, *, backward=False):
     _, batch, heads, width = source.shape
     output = source.new_empty(source.shape)
-    if block == 2048 and width == 128 and heads in (4, 32) and source.device.type == "musa":
+    if block == 2048 and width == 128 and heads in (4, 32) and source.device.type == 'musa':
         tokens = source.shape[0] * batch
         token_tile, head_tile = (4, 8) if heads == 32 else (8, 4)
         _rotate_grouped_heads[(triton.cdiv(tokens, token_tile), triton.cdiv(heads, head_tile))](
-            source, cos, sin, output, tokens, batch, heads, width // 2, *source.stride(),
-            token_tile, head_tile, backward, False, num_warps=8, enable_fp_fusion=False,
+            source,
+            cos,
+            sin,
+            output,
+            tokens,
+            batch,
+            heads,
+            width // 2,
+            *source.stride(),
+            token_tile,
+            head_tile,
+            backward,
+            False,
+            num_warps=8,
+            enable_fp_fusion=False,
         )
         return output
     size = source.numel() // 2
-    _rotate_pairs[(triton.cdiv(size, block),)](
-        source, cos, sin, output, size, batch, heads, width // 2, *source.stride(), backward,
-        source.device.type == "cpu", block, enable_fp_fusion=False,
+    _rotate_pairs[(triton.cdiv(size, block), )](
+        source,
+        cos,
+        sin,
+        output,
+        size,
+        batch,
+        heads,
+        width // 2,
+        *source.stride(),
+        backward,
+        source.device.type == 'cpu',
+        block,
+        enable_fp_fusion=False,
     )
     return output
 
 
 class PairedMRoPE(torch.autograd.Function):
+
     @staticmethod
     def forward(ctx, source, cos, sin, block):
         ctx.save_for_backward(cos, sin)
@@ -177,20 +239,20 @@ def coefficients(freqs):
 
 
 def install():
-    from megatron.core.models.common.embeddings import rope_utils
     from mcore_bridge.model.modules.transformer_layer import TransformerLayer
+    from megatron.core.models.common.embeddings import rope_utils
 
     original_context = TransformerLayer._patch_apply_rotary_pos_emb
-    if getattr(original_context, "_qwen_mrope", False):
+    if getattr(original_context, '_qwen_mrope', False):
         return
     counts = Counter()
-    paired = os.environ.get("QWEN_MROPE_PAIRED", "0") == "1"
-    paired_block = int(os.environ.get("QWEN_MROPE_PAIRED_BLOCK", "1024"))
+    paired = os.environ.get('QWEN_MROPE_PAIRED', '0') == '1'
+    paired_block = int(os.environ.get('QWEN_MROPE_PAIRED_BLOCK', '1024'))
     if paired and paired_block not in (1024, 2048):
-        raise ValueError("Paired mRoPE supports tile sizes 1024 and 2048")
+        raise ValueError('Paired mRoPE supports tile sizes 1024 and 2048')
     if paired:
-        counts["paired_block"] = paired_block
-    rank = os.environ.get("RANK", "?")
+        counts['paired_block'] = paired_block
+    rank = os.environ.get('RANK', '?')
 
     @wraps(original_context)
     @contextmanager
@@ -203,38 +265,44 @@ def install():
             original = rope_utils._apply_rotary_pos_emb_bshd
 
             @wraps(original)
-            def apply(t, freqs, rotary_interleaved=False, mla_rotary_interleaved=None,
-                      multi_latent_attention=None, mscale=1.0, inverse=False,
-                      mla_output_remove_interleaving=False, **kwargs):
-                if (t.device.type != "musa" or t.dtype != torch.bfloat16 or t.ndim != 4
-                        or not t.numel() or t.shape[-1] != 128
-                        or freqs.shape != (*t.shape[:2], 1, t.shape[-1])
-                        or freqs.device != t.device or freqs.requires_grad
-                        or rotary_interleaved or mla_rotary_interleaved or multi_latent_attention
-                        or inverse or mla_output_remove_interleaving or kwargs):
-                    counts["fallback"] += 1
-                    if counts["fallback"] == 1:
-                        print(f"QWEN_MROPE fallback rank={rank} input={tuple(t.shape)} "
-                              f"freqs={tuple(freqs.shape)} dtype={t.dtype}", flush=True)
-                    return original(t, freqs, rotary_interleaved, mla_rotary_interleaved,
-                                    multi_latent_attention, mscale, inverse,
-                                    mla_output_remove_interleaving, **kwargs)
+            def apply(t,
+                      freqs,
+                      rotary_interleaved=False,
+                      mla_rotary_interleaved=None,
+                      multi_latent_attention=None,
+                      mscale=1.0,
+                      inverse=False,
+                      mla_output_remove_interleaving=False,
+                      **kwargs):
+                if (t.device.type != 'musa' or t.dtype != torch.bfloat16 or t.ndim != 4 or not t.numel()
+                        or t.shape[-1] != 128 or freqs.shape != (*t.shape[:2], 1, t.shape[-1])
+                        or freqs.device != t.device or freqs.requires_grad or rotary_interleaved
+                        or mla_rotary_interleaved or multi_latent_attention or inverse or mla_output_remove_interleaving
+                        or kwargs):
+                    counts['fallback'] += 1
+                    if counts['fallback'] == 1:
+                        print(
+                            f"QWEN_MROPE fallback rank={rank} input={tuple(t.shape)} "
+                            f"freqs={tuple(freqs.shape)} dtype={t.dtype}",
+                            flush=True)
+                    return original(t, freqs, rotary_interleaved, mla_rotary_interleaved, multi_latent_attention,
+                                    mscale, inverse, mla_output_remove_interleaving, **kwargs)
                 version = None if freqs.is_inference() else freqs._version
-                saved = getattr(freqs, "_qwen_mrope_tables", None)
+                saved = getattr(freqs, '_qwen_mrope_tables', None)
                 if saved is None or saved[0] != version or version is None:
                     tables = coefficients(freqs)
                     if version is not None:
                         freqs._qwen_mrope_tables = (version, tables)
-                    counts["table_builds"] += 1
+                    counts['table_builds'] += 1
                 else:
                     tables = saved[1]
-                counts["fused"] += 1
-                if counts["fused"] == 1:
+                counts['fused'] += 1
+                if counts['fused'] == 1:
                     print(f"QWEN_MROPE active rank={rank} shape={tuple(t.shape)}", flush=True)
                 if paired:
-                    counts["paired"] += 1
+                    counts['paired'] += 1
                     if paired_block == 2048 and t.shape[2] in (4, 32):
-                        counts["grouped_heads"] += 1
+                        counts['grouped_heads'] += 1
                     return PairedMRoPE.apply(t, *tables, paired_block)
                 return MRoPE.apply(t, *tables)
 

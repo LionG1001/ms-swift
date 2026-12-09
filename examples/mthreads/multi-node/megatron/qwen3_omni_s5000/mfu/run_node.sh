@@ -27,12 +27,13 @@ if ! mthreads-gmi | awk '
     printf 'Expected eight idle S5000 devices on rank %s\n' "$NODE_RANK" >&2
     exit 4
 fi
-if ss -ltnH | awk -v port="$port" '
+listeners=$(ss -ltnH)
+if awk -v port="$port" '
     { sub(/^.*:/, "", $4); current = $4 + 0 }
     current == port || (current >= port + 200 && current < port + 208) ||
         (current >= port + 300 && current < port + 308) { busy = 1 }
     END { exit !busy }
-'; then
+' <<< "$listeners"; then
     printf 'Rendezvous or pipeline transport ports are already in use\n' >&2
     exit 5
 fi
@@ -60,6 +61,7 @@ exec docker run --pull=never --detach --name "$name" \
     --security-opt seccomp=unconfined --tmpfs /tmp:rw,exec,nosuid,size=4g,mode=1777 \
     --env TRIAL --env NODE_RANK --env MASTER_ADDR --env "MASTER_PORT=$port" \
     --env MTHREADS_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 --env MUSA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 \
-    "${extra[@]}" -v "$WORK:/repro" -v "$MODEL_DIR:/repro/model:ro" -v "$DATA_DIR:/repro/data:ro" \
+    "${extra[@]}" -v "$WORK:/repro" \
+    -v "$MODEL_DIR:/repro/models/Qwen3-Omni-30B-A3B-Instruct:ro" -v "$DATA_DIR:/repro/fixtures/qwen:ro" \
     -v "$package:/opt/qwen-omni-mfu:ro" --workdir /repro --entrypoint timeout "$IMAGE" \
     --signal=INT --kill-after=30s "$limit" bash /opt/qwen-omni-mfu/launch.sh

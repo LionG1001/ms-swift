@@ -2,39 +2,42 @@
 """Register the S5000 callback and run Megatron full-parameter SFT."""
 import atexit
 import faulthandler
-from functools import wraps
 import os
 import signal
 import sys
-
-faulthandler.register(signal.SIGUSR1, all_threads=True)
-
-pointwise_autotune_stage = os.environ.get("QWEN_NO_POINTWISE_AUTOTUNE_STAGE")
-if pointwise_autotune_stage and pointwise_autotune_stage == os.environ.get("NODE_RANK"):
-    from torch._inductor import config as inductor_config
-
-    if inductor_config.max_autotune or inductor_config.max_autotune_pointwise:
-        raise RuntimeError("Pointwise autotune stage override requires the default max autotune settings")
-    # The MUSA benchmark allocates 256 MB to clear the device cache for each candidate.
-    inductor_config.triton.autotune_pointwise = False
-    print(f"QWEN_NO_POINTWISE_AUTOTUNE stage={pointwise_autotune_stage} rank={os.environ.get('RANK', '?')} active",
-          flush=True)
-
-import s5000_megatron_callback  # noqa: F401
-from swift.megatron.callbacks.default_flow import DefaultFlowCallback
-
-_orig_on_step_end = DefaultFlowCallback.on_step_end
+from functools import wraps
 
 
-def _on_step_end(self):
-    _orig_on_step_end(self)
-    # Benchmarks measure training without checkpoint writes or evaluation.
-    if os.environ.get("S5000_SKIP_SAVE", "1") == "1":
-        self.state.should_save = False
-        self.state.should_eval = False
+def _configure_runtime():
+    faulthandler.register(signal.SIGUSR1, all_threads=True)
 
+    pointwise_autotune_stage = os.environ.get('QWEN_NO_POINTWISE_AUTOTUNE_STAGE')
+    if pointwise_autotune_stage and pointwise_autotune_stage == os.environ.get('NODE_RANK'):
+        from torch._inductor import config as inductor_config
 
-DefaultFlowCallback.on_step_end = _on_step_end
+        if inductor_config.max_autotune or inductor_config.max_autotune_pointwise:
+            raise RuntimeError('Pointwise autotune stage override requires the default max autotune settings')
+        # MUSA clears a 256 MB workspace when benchmarking each candidate.
+        inductor_config.triton.autotune_pointwise = False
+        print(
+            f"QWEN_NO_POINTWISE_AUTOTUNE stage={pointwise_autotune_stage} rank={os.environ.get('RANK', '?')} active",
+            flush=True)
+
+    import s5000_megatron_callback  # noqa: F401
+
+    from swift.megatron.callbacks.default_flow import DefaultFlowCallback
+
+    original_step_end = DefaultFlowCallback.on_step_end
+
+    @wraps(original_step_end)
+    def on_step_end(self):
+        original_step_end(self)
+        # Benchmarks measure training without checkpoint writes or evaluation.
+        if os.environ.get('S5000_SKIP_SAVE', '1') == '1':
+            self.state.should_save = False
+            self.state.should_eval = False
+
+    DefaultFlowCallback.on_step_end = on_step_end
 
 
 class _BoundedLine:
@@ -53,14 +56,14 @@ class _BoundedLine:
 
     def write(self, data):
         if isinstance(data, (bytes, bytearray)):
-            data = data.decode("utf-8", "replace")
+            data = data.decode('utf-8', 'replace')
         out = []
         for ch in data:
-            if ch in "\n\r":
+            if ch in '\n\r':
                 if self.dropping:
                     out.append(f" ... <line truncated>{ch}")
                 else:
-                    out.append("".join(self.buf) + ch)
+                    out.append(''.join(self.buf) + ch)
                 self.buf = []
                 self.size = 0
                 self.dropping = False
@@ -70,12 +73,12 @@ class _BoundedLine:
                 self.buf.append(ch)
                 self.size += 1
                 if self.size >= self.limit:
-                    out.append("".join(self.buf))
+                    out.append(''.join(self.buf))
                     self.buf = []
                     self.size = 0
                     self.dropping = True
         if out:
-            self.stream.write("".join(out))
+            self.stream.write(''.join(out))
             self.stream.flush()
         return len(data)
 
@@ -95,6 +98,7 @@ def _cap_stdio():
 
 
 class _ContinuousBatchSampler:
+
     def __init__(self, sampler):
         self.sampler = sampler
 
@@ -107,13 +111,13 @@ class _ContinuousBatchSampler:
             try:
                 next_batch = next(batches)
             except StopIteration as exc:
-                raise RuntimeError("The training sampler has no complete microbatch") from exc
+                raise RuntimeError('The training sampler has no complete microbatch') from exc
             yield next_batch
             yield from batches
 
 
 def _enable_continuous_batch_prefetch():
-    if os.environ.get("QWEN_CONTINUOUS_BATCH_PREFETCH") != "1":
+    if os.environ.get('QWEN_CONTINUOUS_BATCH_PREFETCH') != '1':
         return
     from swift.megatron.trainers.base import BaseMegatronTrainer
     from swift.megatron.trainers.batch_sampler import MegatronPretrainingRandomSampler
@@ -137,19 +141,18 @@ def _enable_continuous_batch_prefetch():
 def _enable_profiler():
     import s5000_profiler_callback  # noqa: F401
 
-    if os.environ.get("S5000_PROFILE", "0") != "1":
+    if os.environ.get('S5000_PROFILE', '0') != '1':
         return
-    if "s5000_profiler" in sys.argv:
+    if 's5000_profiler' in sys.argv:
         return
-    if "--callbacks" in sys.argv:
-        sys.argv.insert(sys.argv.index("--callbacks") + 1, "s5000_profiler")
+    if '--callbacks' in sys.argv:
+        sys.argv.insert(sys.argv.index('--callbacks') + 1, 's5000_profiler')
     else:
-        sys.argv.extend(["--callbacks", "s5000_profiler"])
+        sys.argv.extend(['--callbacks', 's5000_profiler'])
 
 
 def main():
-    from swift.megatron.pipelines.train.sft import megatron_sft_main
-
+    _configure_runtime()
     import patch_megatron_logits
     from qwen_cpu_pin import install as install_cpu_pin
     from qwen_gloo_p2p import install as install_gloo_p2p
@@ -160,23 +163,24 @@ def main():
     from qwen_tcp_p2p import install as install_tcp_p2p
     from qwen_windowed_moe import install as install_windowed_moe
 
+    from swift.megatron.pipelines.train.sft import megatron_sft_main
+
     patch_megatron_logits.install()
-    if os.environ.get("QWEN_EXPERT_PLACEMENT") == "1":
+    if os.environ.get('QWEN_EXPERT_PLACEMENT') == '1':
         from qwen_expert_placement import install as install_expert_placement
 
         install_expert_placement()
-    if os.environ.get("QWEN_PERMUTE_PREFIX") == "1":
+    if os.environ.get('QWEN_PERMUTE_PREFIX') == '1':
         from qwen_te_permutation_prefix import enable_te_permutation_prefix
 
         prefix_counts = enable_te_permutation_prefix(verify_first_call=True)
-        if prefix_counts["unavailable"]:
-            raise RuntimeError("The MUSA Transformer Engine row-map ABI is unavailable")
-        atexit.register(lambda: print(
-            f"QWEN_PERMUTE_PREFIX rank={os.environ['RANK']} counts={dict(prefix_counts)}", flush=True
-        ))
+        if prefix_counts['unavailable']:
+            raise RuntimeError('The MUSA Transformer Engine row-map ABI is unavailable')
+        atexit.register(
+            lambda: print(f"QWEN_PERMUTE_PREFIX rank={os.environ['RANK']} counts={dict(prefix_counts)}", flush=True))
     install_permute_reuse(fused=True)
-    mate_wgrad = os.environ.get("QWEN_MATE_WGRAD") == "1"
-    mate_dgrad = os.environ.get("QWEN_MATE_DGRAD") == "1"
+    mate_wgrad = os.environ.get('QWEN_MATE_WGRAD') == '1'
+    mate_dgrad = os.environ.get('QWEN_MATE_DGRAD') == '1'
     if mate_wgrad or mate_dgrad:
         from qwen_mate_wgrad import install as install_mate_gradients
 
@@ -188,28 +192,28 @@ def main():
     install_no_core_attn_recompute()
     install_skip_rank1()
     _enable_continuous_batch_prefetch()
-    if os.environ.get("QWEN_MROPE") == "1":
+    if os.environ.get('QWEN_MROPE') == '1':
         from qwen_mrope import install as install_qwen_mrope
 
         install_qwen_mrope()
-    if os.environ.get("QWEN_FLASH_DIRECT_BWD") == "1":
+    if os.environ.get('QWEN_FLASH_DIRECT_BWD') == '1':
         from qwen_flash_direct_bwd import install as install_qwen_flash_direct_bwd
 
         install_qwen_flash_direct_bwd()
-    if os.environ.get("QWEN_FLASH_DIRECT_OUTPUT") == "1":
+    if os.environ.get('QWEN_FLASH_DIRECT_OUTPUT') == '1':
         from qwen_flash_direct_output import install as install_qwen_flash_direct_output
 
         install_qwen_flash_direct_output()
-    if os.environ.get("QWEN_WEIGHTED_SWIGLU") == "1":
+    if os.environ.get('QWEN_WEIGHTED_SWIGLU') == '1':
         from qwen_weighted_swiglu import install as install_qwen_weighted_swiglu
 
         install_qwen_weighted_swiglu()
     install_layernorm_checkpoint()
     _enable_profiler()
     _cap_stdio()
-    sys.argv[0] = "megatron-sft"
+    sys.argv[0] = 'megatron-sft'
     megatron_sft_main()
 
 
-if __name__ == "__main__":
+if __name__ == '__main__':
     main()

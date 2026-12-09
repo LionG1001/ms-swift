@@ -41,31 +41,24 @@ def _audio_weights(shape):
 
 
 def forward_flops(batch, seq, audio_frames, audio_tokens, shape):
-    supervised = int(os.environ.get("S5000_SUPERVISED_TOKENS", seq))
-    decoder = (
-        2 * seq * _decoder_weights(shape, shape.num_experts_per_tok)
-        + 4 * shape.num_hidden_layers * shape.query_width * (seq * (seq + 1) // 2)
-        + 2 * supervised * shape.hidden_size * shape.vocab_size
-    )
+    supervised = int(os.environ.get('S5000_SUPERVISED_TOKENS', seq))
+    decoder = (2 * seq * _decoder_weights(shape, shape.num_experts_per_tok)
+               + 4 * shape.num_hidden_layers * shape.query_width *
+               (seq * (seq + 1) // 2) + 2 * supervised * shape.hidden_size * shape.vocab_size)
     chunks = math.ceil(audio_frames / 100)
     c = shape.audio_channels
     d = shape.audio_width
     conv = 18 * chunks * (50 * 64 * c + (25 * 32 + 13 * 16) * c * c)
     conv_projection = 2 * chunks * 13 * 16 * c * d
     windows, tail = divmod(audio_tokens, 104)
-    encoder = shape.audio_layers * (
-        2 * audio_tokens * (4 * d * d + 2 * d * shape.audio_ffn)
-        + 4 * (windows * 104**2 + tail**2) * d
-    )
+    encoder = shape.audio_layers * (2 * audio_tokens * (4 * d * d + 2 * d * shape.audio_ffn) + 4 *
+                                    (windows * 104**2 + tail**2) * d)
     audio_projection = 2 * audio_tokens * d * (d + shape.hidden_size)
     return batch * (decoder + conv + conv_projection + encoder + audio_projection)
 
 
 def llm_weight_bytes(shape):
-    return DTYPE_BYTES * (
-        _decoder_weights(shape, shape.num_experts)
-        + 2 * shape.hidden_size * shape.vocab_size
-    )
+    return DTYPE_BYTES * (_decoder_weights(shape, shape.num_experts) + 2 * shape.hidden_size * shape.vocab_size)
 
 
 def audio_weight_bytes(shape):
@@ -87,12 +80,9 @@ def audio_activation_bytes(audio_frames, audio_tokens, shape):
 
 def compulsory_bytes(batch, seq, audio_frames, audio_tokens, shape, *, train_audio):
     audio_passes = 2 if train_audio else 1
-    return (
-        2 * llm_weight_bytes(shape)
-        + audio_passes * audio_weight_bytes(shape)
-        + 2 * llm_activation_bytes(batch, seq, shape)
-        + audio_passes * audio_activation_bytes(audio_frames, audio_tokens, shape)
-    )
+    return (2 * llm_weight_bytes(shape) + audio_passes * audio_weight_bytes(shape)
+            + 2 * llm_activation_bytes(batch, seq, shape)
+            + audio_passes * audio_activation_bytes(audio_frames, audio_tokens, shape))
 
 
 def mfu_pct(forward, step_s, peak_tflops):

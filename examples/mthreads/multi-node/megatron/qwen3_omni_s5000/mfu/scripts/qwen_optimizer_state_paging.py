@@ -1,18 +1,17 @@
 """Keep BF16 Adam moments and master remainders off device during forward/backward."""
 
+import torch
 from functools import wraps
 
-import torch
-
-
 _STATE_DTYPES = {
-    "exp_avg": torch.bfloat16,
-    "exp_avg_sq": torch.bfloat16,
-    "master_param": torch.int16,
+    'exp_avg': torch.bfloat16,
+    'exp_avg_sq': torch.bfloat16,
+    'master_param': torch.int16,
 }
 
 
 class OptimizerStatePager:
+
     def __init__(self, optimizers):
         self.optimizers = tuple(optimizers)
         self.host = {}
@@ -26,12 +25,12 @@ class OptimizerStatePager:
             for parameter, state in optimizer.state.items():
                 for name, dtype in _STATE_DTYPES.items():
                     value = state.get(name)
-                    if value is None or value.dtype != dtype or value.device.type not in ("musa", "cuda"):
+                    if value is None or value.dtype != dtype or value.device.type not in ('musa', 'cuda'):
                         continue
                     key = (parameter, name)
                     host = self.host.get(key)
                     if host is None or host.shape != value.shape:
-                        host = torch.empty_like(value, device="cpu", pin_memory=True)
+                        host = torch.empty_like(value, device='cpu', pin_memory=True)
                     buffers[key] = host
                     copies.append((state, name, value, host))
         if not copies:
@@ -54,10 +53,7 @@ class OptimizerStatePager:
             return
         # Stage all allocations before publishing them so a failed restore leaves
         # the original CPU state available. Adam follows these copies on the stream.
-        restored = [
-            (state, name, host.to(device, non_blocking=True))
-            for state, name, device, host in self.paged
-        ]
+        restored = [(state, name, host.to(device, non_blocking=True)) for state, name, device, host in self.paged]
         for state, name, value in restored:
             state[name] = value
         self.paged.clear()
@@ -67,15 +63,15 @@ def install(trainer, rank):
     from transformer_engine.pytorch.optimizers import FusedAdam
 
     optimizer = trainer.optimizer
-    if getattr(optimizer.step, "_qwen_state_paging", False):
+    if getattr(optimizer.step, '_qwen_state_paging', False):
         return
-    chain = getattr(optimizer, "chained_optimizers", (optimizer,))
+    chain = getattr(optimizer, 'chained_optimizers', (optimizer, ))
     fused = [
         inner.optimizer for inner in chain
-        if isinstance(getattr(inner, "optimizer", None), FusedAdam) and not inner.optimizer.capturable
+        if isinstance(getattr(inner, 'optimizer', None), FusedAdam) and not inner.optimizer.capturable
     ]
     if not fused:
-        raise RuntimeError("Optimizer state paging requires a non-capturable TE FusedAdam shard")
+        raise RuntimeError('Optimizer state paging requires a non-capturable TE FusedAdam shard')
     pager = OptimizerStatePager(fused)
     original_train = trainer.train_step
     original_update = optimizer.step

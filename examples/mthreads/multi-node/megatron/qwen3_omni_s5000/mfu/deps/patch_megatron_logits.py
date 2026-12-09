@@ -13,32 +13,26 @@ import os
 from collections import Counter
 from functools import wraps
 
-_log = logging.getLogger("patch_megatron_logits")
+_log = logging.getLogger('patch_megatron_logits')
 _logged = False
 _orig = None
-_positions_attr = "_qwen_supervised_positions"
+_positions_attr = '_qwen_supervised_positions'
 _counts = None
 
 
 def _batch_with_cpu_positions(original):
+
     @wraps(original)
     def prepare(args, data, vp_stage=None):
-        prior_labels = data.get("labels")
+        prior_labels = data.get('labels')
         batch = original(args, data, vp_stage=vp_stage)
-        labels = batch.get("labels")
+        labels = batch.get('labels')
         # Swift shifts the CPU labels in data before creating its device batch.
-        cpu_labels = data.get("labels")
-        if (
-            args.task_type == "causal_lm"
-            and args.tensor_model_parallel_size == args.context_parallel_size == 1
-            and not args.padding_free
-            and labels is not None
-            and cpu_labels is not None
-            and cpu_labels is not prior_labels
-            and cpu_labels.device.type == "cpu"
-            and cpu_labels.ndim == 2
-            and cpu_labels.shape == labels.shape
-        ):
+        cpu_labels = data.get('labels')
+        if (args.task_type == 'causal_lm' and args.tensor_model_parallel_size == args.context_parallel_size == 1
+                and not args.padding_free and labels is not None and cpu_labels is not None
+                and cpu_labels is not prior_labels and cpu_labels.device.type == 'cpu' and cpu_labels.ndim == 2
+                and cpu_labels.shape == labels.shape):
             positions = cpu_labels.transpose(0, 1).reshape(-1).ne(-100).nonzero(as_tuple=False).flatten()
             setattr(labels, _positions_attr, positions.to(labels.device, non_blocking=True))
         return batch
@@ -48,14 +42,8 @@ def _batch_with_cpu_positions(original):
 
 def _postprocess(self, hidden_states, input_ids, position_ids, labels, *args, **kwargs):
     global _logged
-    if (
-        not self.training
-        or labels is None
-        or hidden_states is None
-        or hidden_states.dim() != 3
-        or labels.dim() != 2
-        or getattr(self, "mtp_process", False)
-    ):
+    if (not self.training or labels is None or hidden_states is None or hidden_states.dim() != 3 or labels.dim() != 2
+            or getattr(self, 'mtp_process', False)):
         return _orig(self, hidden_states, input_ids, position_ids, labels, *args, **kwargs)
 
     seq, batch, _ = hidden_states.shape
@@ -69,11 +57,11 @@ def _postprocess(self, hidden_states, input_ids, position_ids, labels, *args, **
         if not bool(keep.any()) or bool(keep.all()):
             return _orig(self, hidden_states, input_ids, position_ids, labels, *args, **kwargs)
         index = keep.transpose(0, 1).reshape(-1).nonzero(as_tuple=False).squeeze(-1)
-        kind = "device"
+        kind = 'device'
     else:
         if index.numel() in (0, seq * batch):
             return _orig(self, hidden_states, input_ids, position_ids, labels, *args, **kwargs)
-        kind = "cpu"
+        kind = 'cpu'
     if _counts is not None:
         _counts[kind] += 1
     sliced_h = hidden_states.reshape(seq * batch, -1).index_select(0, index)
@@ -82,7 +70,7 @@ def _postprocess(self, hidden_states, input_ids, position_ids, labels, *args, **
     sliced_labels = labels.transpose(0, 1).reshape(-1).index_select(0, index).view(1, n)
     if not _logged:
         _logged = True
-        _log.info("lm_head positions=%s of seq=%s batch=%s", n, seq, batch)
+        _log.info('lm_head positions=%s of seq=%s batch=%s', n, seq, batch)
     loss_small = _orig(self, sliced_h, input_ids, position_ids, sliced_labels, *args, **kwargs)
     full = loss_small.new_zeros(batch, seq)
     full[index % batch, index // batch] = loss_small.view(-1)
@@ -95,7 +83,7 @@ def install() -> None:
 
     _orig = GPTModel._postprocess
     GPTModel._postprocess = _postprocess
-    if os.environ.get("QWEN_LM_HEAD_CPU_POSITIONS") == "1":
+    if os.environ.get('QWEN_LM_HEAD_CPU_POSITIONS') == '1':
         from swift.megatron.trainers import utils
 
         _counts = Counter()

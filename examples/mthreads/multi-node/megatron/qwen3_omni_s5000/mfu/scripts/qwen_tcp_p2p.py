@@ -27,18 +27,16 @@ hook that re-points Megatron's _batched_p2p_ops/_p2p_ops after swift's own patch
 
 import os
 import queue
+import qwen_gloo_p2p as _g
 import socket
 import struct
 import threading
 import time
-
 import torch
 import torch.distributed as dist
 import torch.distributed.distributed_c10d as c10d
 
-import qwen_gloo_p2p as _g
-
-_transport = os.environ.get("QWEN_P2P_TRANSPORT", "tcp")
+_transport = os.environ.get('QWEN_P2P_TRANSPORT', 'tcp')
 _dbg = _g._dbg
 _peers = {}  # peer global rank -> _Peer
 
@@ -52,7 +50,9 @@ def _pin_tcp_thread():
             os.sched_setaffinity(0, cpus)
     except Exception:
         pass
-_HEADER = struct.Struct("<Q")
+
+
+_HEADER = struct.Struct('<Q')
 
 
 def _set_sock_opts(sock):
@@ -83,17 +83,16 @@ class _Peer:
     ring so the main thread only pays a fast device-to-device copy in wait_recv.
     Per micro-batch that used to block the bottleneck stage for ~30-40 ms."""
 
-    def __init__(self, rank, send_sock, recv_sock, ctrl_send_sock, ctrl_recv_sock,
-                 ring=None, dev_ring=None):
-        ring = ring or int(os.environ.get("QWEN_TCP_RING", "4"))
-        dev_ring = dev_ring or int(os.environ.get("QWEN_TCP_DEV_RING", "2"))
+    def __init__(self, rank, send_sock, recv_sock, ctrl_send_sock, ctrl_recv_sock, ring=None, dev_ring=None):
+        ring = ring or int(os.environ.get('QWEN_TCP_RING', '4'))
+        dev_ring = dev_ring or int(os.environ.get('QWEN_TCP_DEV_RING', '2'))
         self.rank = rank
         self.send_sock = send_sock
         self.recv_sock = recv_sock
         self.ctrl_send_sock = ctrl_send_sock
         self.ctrl_recv_sock = ctrl_recv_sock
         self.ring = ring
-        self.async_mode = os.environ.get("QWEN_TCP_ASYNC", "1") == "1"
+        self.async_mode = os.environ.get('QWEN_TCP_ASYNC', '1') == '1'
         self.dev = torch.musa.current_device()
         self.send_q = queue.Queue()
         self.send_slots = [None] * ring  # host buffers in flight to the sender thread
@@ -132,7 +131,7 @@ class _Peer:
                     idx = item[0]
                     buf = self.send_slots[idx]
                 self.send_sock.sendall(_HEADER.pack(nbytes))
-                self.send_sock.sendall(memoryview(buf).cast("B")[:nbytes])
+                self.send_sock.sendall(memoryview(buf).cast('B')[:nbytes])
             except Exception as exc:
                 _dbg(f"send to rank {self.rank} failed: {exc!r}")
             finally:
@@ -165,7 +164,7 @@ class _Peer:
                         self.dev_busy[dslot] = True
                     dev = self.dev_ring[dslot]
                     if dev is None or dev.numel() < nbytes:
-                        dev = torch.empty(max(nbytes, 1), dtype=torch.uint8, device="musa")
+                        dev = torch.empty(max(nbytes, 1), dtype=torch.uint8, device='musa')
                         self.dev_ring[dslot] = dev
                     host_u8 = torch.frombuffer(memoryview(entry[0]), dtype=torch.uint8)[:nbytes]
                     dev[:nbytes].copy_(host_u8)  # pageable H2D on this thread; stream-ordered
@@ -188,7 +187,7 @@ class _Peer:
         if buf is None or len(buf) < nbytes:
             buf = bytearray(max(nbytes, 1))
             self.send_slots[idx] = buf
-        memoryview(buf)[:nbytes] = memoryview(host.numpy()).cast("B")[:nbytes]
+        memoryview(buf)[:nbytes] = memoryview(host.numpy()).cast('B')[:nbytes]
         self.send_q.put((idx, nbytes))
 
     def post_send_tensor(self, tensor):
@@ -227,7 +226,7 @@ class _Peer:
 
     # -- control plane (small collectives) ------------------------------------------
     def ctrl_send(self, host, nbytes):
-        self.ctrl_send_sock.sendall(_HEADER.pack(nbytes) + memoryview(host.numpy()).cast("B")[:nbytes])
+        self.ctrl_send_sock.sendall(_HEADER.pack(nbytes) + memoryview(host.numpy()).cast('B')[:nbytes])
 
     def ctrl_recv(self, host, nbytes):
         hdr = bytearray(_HEADER.size)
@@ -235,22 +234,22 @@ class _Peer:
         n = _HEADER.unpack(hdr)[0]
         if n != nbytes:
             raise RuntimeError(f"control message size {n} != {nbytes}")
-        _read_exact(self.ctrl_recv_sock, memoryview(host.numpy()).cast("B"), nbytes)
+        _read_exact(self.ctrl_recv_sock, memoryview(host.numpy()).cast('B'), nbytes)
 
 
 def _local_ip(master_addr, local_rank, ranks_per_node):
     """Select the pipeline interface by local rank when one is supplied for each GPU."""
-    interfaces = os.environ.get("QWEN_TCP_IFNAME", "")
+    interfaces = os.environ.get('QWEN_TCP_IFNAME', '')
     ifname = interfaces
-    if "," in interfaces:
-        names = interfaces.split(",")
+    if ',' in interfaces:
+        names = interfaces.split(',')
         if len(names) != ranks_per_node or not all(names):
             raise ValueError(f"QWEN_TCP_IFNAME must provide {ranks_per_node} interface names")
         ifname = names[local_rank]
     if ifname:
         import fcntl
         probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        packed = struct.pack("256s", ifname[:15].encode())
+        packed = struct.pack('256s', ifname[:15].encode())
         try:
             return socket.inet_ntoa(fcntl.ioctl(probe.fileno(), 0x8915, packed)[20:24])  # SIOCGIFADDR
         finally:
@@ -287,14 +286,13 @@ def setup_tcp_mesh():
     when r connects to peer p it uses base_p + (index of r in p's peer list), so every
     listener serves exactly one peer and accepted sockets never have to be matched by
     source address (that matching failed intermittently for the last ranks)."""
-    global _peers
     if _peers:
         return _peers
     rank, world = dist.get_rank(), dist.get_world_size()
-    stride = int(os.environ.get("QWEN_RANKS_PER_NODE", os.environ.get("NPROC_PER_NODE", "8")))
-    local_rank = int(os.environ.get("LOCAL_RANK", rank % stride))
-    master_addr = os.environ["MASTER_ADDR"]
-    base_port = int(os.environ.get("MASTER_PORT", "29500")) + 200 + local_rank
+    stride = int(os.environ.get('QWEN_RANKS_PER_NODE', os.environ.get('NPROC_PER_NODE', '8')))
+    local_rank = int(os.environ.get('LOCAL_RANK', rank % stride))
+    master_addr = os.environ['MASTER_ADDR']
+    base_port = int(os.environ.get('MASTER_PORT', '29500')) + 200 + local_rank
     ip = _local_ip(master_addr, local_rank, stride)
     store = c10d._get_default_store()
     store.set(f"qwen_tcp_p2p_addr_{rank}", f"{ip}:{base_port}".encode())
@@ -335,7 +333,7 @@ def setup_tcp_mesh():
         threading.Thread(target=accept_loop, args=(peer, lst, q), name=f"tcp-p2p-accept-{peer}", daemon=True).start()
         listeners.append((peer, lst, q))
     for peer in peers:
-        peer_ip, peer_base = store.get(f"qwen_tcp_p2p_addr_{peer}").decode().split(":")
+        peer_ip, peer_base = store.get(f"qwen_tcp_p2p_addr_{peer}").decode().split(':')
         port = int(peer_base) + _peers_of(peer, world, stride).index(rank)
         q = accepted[peer]
         # Each side connects data-then-control to the peer's dedicated listener; the two
@@ -358,7 +356,9 @@ def setup_tcp_mesh():
                 for i, (lp, _, _) in enumerate(listeners):
                     if lp == peer:
                         listeners[i] = (peer, lst, q)
-                threading.Thread(target=accept_loop, args=(peer, lst, q), name=f"tcp-p2p-accept-{peer}-{attempt}", daemon=True).start()
+                threading.Thread(
+                    target=accept_loop, args=(peer, lst, q), name=f"tcp-p2p-accept-{peer}-{attempt}",
+                    daemon=True).start()
                 # No barrier here: only the ranks that timed out take this path, and the peer's
                 # own retry connect waits for this listener through _connect's 240 s loop.
             data_send = _connect(peer_ip, port + offset)
@@ -367,7 +367,8 @@ def setup_tcp_mesh():
                 break
             except queue.Empty:
                 data_send.close()
-                _dbg(f"mesh timeout (attempt {attempt}): no data connection from peer {peer} on {ip}:{base_port + peers.index(peer) + offset}")
+                _dbg(f"mesh timeout (attempt {attempt}): no data connection from peer {peer} "
+                     f"on {ip}:{base_port + peers.index(peer) + offset}")
                 if attempt == 2:
                     raise
         ctrl_send = _connect(peer_ip, port + offset)
@@ -384,6 +385,7 @@ def setup_tcp_mesh():
 
 
 class _TcpReq:
+
     def __init__(self, done, device_tensor, what):
         self.done = done
         self.device_tensor = device_tensor
@@ -414,7 +416,8 @@ def tcp_isend(tensor, dst):
 def tcp_irecv(tensor, src):
     peer = _peers[src]
     entry, expected = peer.post_recv()
-    return _TcpReq(lambda: peer.wait_recv(entry, expected, tensor), tensor, f"tcp irecv {tuple(tensor.shape)} {tensor.dtype} <- rank {src}")
+    return _TcpReq(lambda: peer.wait_recv(entry, expected, tensor), tensor,
+                   f"tcp irecv {tuple(tensor.shape)} {tensor.dtype} <- rank {src}")
 
 
 def is_chain(ranks, stride):
@@ -465,7 +468,7 @@ def chain_broadcast(host, ranks, src, stride):
 
 
 def install():
-    if os.environ.get("QWEN_GLOO_P2P", "1") != "1" or _transport != "tcp":
+    if os.environ.get('QWEN_GLOO_P2P', '1') != '1' or _transport != 'tcp':
         return
     try:
         import resource
@@ -486,5 +489,7 @@ def install():
         return result
 
     dist.init_process_group = init_process_group
-    if int(os.environ.get("RANK", "0")) == 0:
-        print("QWEN_TCP_P2P v2 active: streaming framed TCP sockets (pre-reading receiver, background sender)", flush=True)
+    if int(os.environ.get('RANK', '0')) == 0:
+        print(
+            'QWEN_TCP_P2P v2 active: streaming framed TCP sockets (pre-reading receiver, background sender)',
+            flush=True)

@@ -16,7 +16,7 @@ _installed = False
 
 def install():
     global _installed
-    if _installed or os.environ.get("QWEN_SKIP_RANK1_SYNC", "0") != "1":
+    if _installed or os.environ.get('QWEN_SKIP_RANK1_SYNC', '0') != '1':
         return
     from megatron.core.distributed import param_and_grad_buffer as pgb
 
@@ -24,14 +24,14 @@ def install():
     orig_grad = pgb._ParamAndGradBucketGroup.start_grad_sync
 
     def start_param_sync(self, force_sync=False):
-        if getattr(self, "intra_distributed_optimizer_instance_size", 2) == 1:
+        if getattr(self, 'intra_distributed_optimizer_instance_size', 2) == 1:
             self.param_gather_handle = None
             self.param_gather_dispatched = True
             return
         return orig_param(self, force_sync)
 
     def start_grad_sync(self, force_all_reduce=False):
-        if getattr(self, "intra_distributed_optimizer_instance_size", 2) == 1:
+        if getattr(self, 'intra_distributed_optimizer_instance_size', 2) == 1:
             self.grad_reduce_handle = None
             return orig_grad(self, force_all_reduce) if force_all_reduce else None
         return orig_grad(self, force_all_reduce)
@@ -39,5 +39,5 @@ def install():
     pgb._ParamAndGradBucketGroup.start_param_sync = start_param_sync
     pgb._ParamAndGradBucketGroup.start_grad_sync = start_grad_sync
     _installed = True
-    if int(os.environ.get("RANK", "0")) == 0:
-        print("QWEN_SKIP_RANK1_SYNC active: no self-copy collectives on 1-rank optimizer groups", flush=True)
+    if int(os.environ.get('RANK', '0')) == 0:
+        print('QWEN_SKIP_RANK1_SYNC active: no self-copy collectives on 1-rank optimizer groups', flush=True)

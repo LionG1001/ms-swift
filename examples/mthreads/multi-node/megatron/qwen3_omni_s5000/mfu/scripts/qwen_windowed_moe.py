@@ -1,18 +1,17 @@
 """Checkpoint MoE activations on selected microbatches of a non-interleaved pipeline."""
 
+import os
+import torch
 from contextvars import ContextVar, copy_context
 from functools import wraps
-import os
-
-import torch
 from torch.utils.checkpoint import checkpoint
 
 
 def install():
-    selected_per_window = int(os.environ.get("QWEN_MOE_RECOMPUTE_WINDOW", "0"))
-    head_layers = os.environ.get("QWEN_HEAD_EXPERT_RECOMPUTE_LAYERS", "")
+    selected_per_window = int(os.environ.get('QWEN_MOE_RECOMPUTE_WINDOW', '0'))
+    head_layers = os.environ.get('QWEN_HEAD_EXPERT_RECOMPUTE_LAYERS', '')
     head_limit = int(head_layers) if head_layers else None
-    tail_layers = int(os.environ.get("QWEN_TAIL_EXPERT_RECOMPUTE_LAYERS", "0"))
+    tail_layers = int(os.environ.get('QWEN_TAIL_EXPERT_RECOMPUTE_LAYERS', '0'))
     if selected_per_window <= 0 and tail_layers <= 0:
         return
 
@@ -21,11 +20,11 @@ def install():
     from megatron.core.transformer.moe.experts import TEGroupedMLP
     from megatron.core.transformer.moe.moe_layer import MoELayer
 
-    if getattr(schedules.forward_step, "_qwen_windowed_moe", False):
+    if getattr(schedules.forward_step, '_qwen_windowed_moe', False):
         return
 
-    scheduled = ContextVar("qwen_checkpoint_this_microbatch", default=(None, False, None))
-    local_experts = ContextVar("qwen_checkpoint_local_experts", default=None)
+    scheduled = ContextVar('qwen_checkpoint_this_microbatch', default=(None, False, None))
+    local_experts = ContextVar('qwen_checkpoint_local_experts', default=None)
     original_step = schedules.forward_step
     original_moe = MoELayer.forward
     original_experts = TEGroupedMLP.forward
@@ -33,7 +32,7 @@ def install():
 
     @wraps(original_step)
     def forward_step(*args, **kwargs):
-        index = kwargs.get("current_microbatch")
+        index = kwargs.get('current_microbatch')
         active = None
         tail = False
         local_limit = None
@@ -73,12 +72,12 @@ def install():
 
     @wraps(original_experts)
     def experts_forward(self, *args, **kwargs):
-        if (self is not local_experts.get() or not self.activation_recompute
-                or kwargs.get("output_buffer") is not None or kwargs.get("grad_input_buffer") is not None):
+        if (self is not local_experts.get() or not self.activation_recompute or kwargs.get('output_buffer') is not None
+                or kwargs.get('grad_input_buffer') is not None):
             return original_experts(self, *args, **kwargs)
-        if "local" not in reported:
+        if 'local' not in reported:
             print(f"QWEN_MOE_RECOMPUTE_WINDOW rank={os.environ.get('RANK', '?')} local_experts active", flush=True)
-            reported.add("local")
+            reported.add('local')
         expert_context = copy_context()
 
         def forward_without_nested_checkpoint(*inputs, **options):

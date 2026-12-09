@@ -2,9 +2,8 @@
 
 import atexit
 import os
-from functools import wraps
-
 import torch
+from functools import wraps
 from torch import nn
 from torch.nn import functional as F
 
@@ -16,27 +15,20 @@ def install():
     original = Qwen3OmniMoeAudioAttention.forward
     calls = 0
     fallbacks = 0
-    rank = os.environ.get("RANK", "?")
+    rank = os.environ.get('RANK', '?')
 
     @wraps(original)
     def forward(self, hidden_states, cu_seqlens, max_seqlen=None, **kwargs):
         nonlocal calls, fallbacks
         projections = (self.q_proj, self.k_proj, self.v_proj)
-        if (
-            not self.training or kwargs or self.attention_dropout != 0
-            or self.config._attn_implementation != "flash_attention_2"
-            or hidden_states.device.type != "musa" or hidden_states.dtype != torch.bfloat16
-            or hidden_states.ndim != 2 or hidden_states.shape[-1] != 1280
-            or (self.num_heads, self.head_dim) != (20, 64)
-            or not isinstance(max_seqlen, int) or max_seqlen <= 0
-            or cu_seqlens.dtype != torch.int32 or cu_seqlens.device != hidden_states.device
-            or any(
-                type(proj) is not nn.Linear or proj.bias is None
-                or proj.weight.dtype != torch.bfloat16 or proj.bias.dtype != torch.bfloat16
-                or proj._forward_pre_hooks or proj._forward_hooks or proj._backward_pre_hooks or proj._backward_hooks
-                for proj in projections
-            )
-        ):
+        if (not self.training or kwargs or self.attention_dropout != 0
+                or self.config._attn_implementation != 'flash_attention_2' or hidden_states.device.type != 'musa'
+                or hidden_states.dtype != torch.bfloat16 or hidden_states.ndim != 2 or hidden_states.shape[-1] != 1280
+                or (self.num_heads, self.head_dim) != (20, 64) or not isinstance(max_seqlen, int) or max_seqlen <= 0
+                or cu_seqlens.dtype != torch.int32 or cu_seqlens.device != hidden_states.device or any(
+                    type(proj) is not nn.Linear or proj.bias is None or proj.weight.dtype != torch.bfloat16
+                    or proj.bias.dtype != torch.bfloat16 or proj._forward_pre_hooks or proj._forward_hooks
+                    or proj._backward_pre_hooks or proj._backward_hooks for proj in projections)):
             fallbacks += 1
             return original(self, hidden_states, cu_seqlens, max_seqlen=max_seqlen, **kwargs)
 
