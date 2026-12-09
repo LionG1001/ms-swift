@@ -159,6 +159,10 @@ def main():
     from qwen_windowed_moe import install as install_windowed_moe
 
     patch_megatron_logits.install()
+    if os.environ.get("QWEN_EXPERT_PLACEMENT") == "1":
+        from qwen_expert_placement import install as install_expert_placement
+
+        install_expert_placement()
     install_permute_reuse(fused=True)
     install_tcp_p2p()
     install_gloo_p2p()
