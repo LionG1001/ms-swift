@@ -82,7 +82,7 @@ NNODE=2 NODE_RANK=1 TRIAL=run_$(date +%m%d_%H%M) bash source/launch_pp.sh
 | `base/scripts/` | stage 用的基底脚本：`run_train_megatron.sh`（训练命令与全部参数）、`sft_main.py`、`s5000_*_callback.py`（逐步指标采集） |
 | `deps/` | 自研 Python 模块（`ace_alltoall.py` 拷贝引擎交换、`patch_megatron_logits.py`、`flops_mbu.py`） |
 | `configs/` | 交付配置的生效值（双机 / 单机） |
-| `docs/` | 交付报告、临时训练镜像说明、镜像说明、使用 guide、优化清单、逐条实验记录、分析报告、教案（MD + HTML 幻灯片） |
+| `docs/` | 交付报告、临时训练镜像说明、镜像说明、使用 guide、通信方案说明（MCCL→自研 TCP，含示意图）、优化清单、逐条实验记录、分析报告、教案（MD + HTML 幻灯片） |
 
 ## 已知边界
 

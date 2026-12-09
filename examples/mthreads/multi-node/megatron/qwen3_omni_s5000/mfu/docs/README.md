@@ -6,6 +6,7 @@
 | **镜像说明**（IMAGE.md：镜像内容、获取/构建/推送、运行要求、参数、验证） | `docs/IMAGE.md` |
 | **项目 Guide**（环境 → 拉代码/镜像 → 准备模型 → 准备数据与预处理 → 启动训练 → 看结果 → 排错） | `docs/GUIDE.md` |
 | 交付报告（结果、配置、实现、收益账、否决项、边界、kernel 侧剩余空间） | `docs/MFU优化交付报告.md` |
+| 通信方案说明（跨节点流水线为什么从 MCCL 换到自研 TCP：替换范围、三条失败路径、gloo 对照、传输结构，含四张示意图） | `docs/MCCL替换TCP必要性与正当性说明.md`、`docs/img/` |
 | 优化清单 / 逐条实验记录 / 分析报告 / 状态 | `docs/优化清单.md` `docs/优化实验记录.md` `docs/MUSA训练优化报告.md` `docs/campaign_state.json` |
 | 京东规范镜像的构建上下文 | `jd_image_build/`：`Dockerfile`（京东 2026-11-10 配方 + 交付层，省略 torch4keras）、`verify_jd_image.sh`、`image-config.json`、`pip_base.txt`/`pip_jd.txt`（基底 vs 临时镜像的 pip 对比）、`build.log`、`launch.sh`、`run_node.sh`、`source/`（启动器 + 全部补丁 + 探针/trace 工具）、`base/scripts/`（stage 基底）、`deps/`（ace_alltoall、patch_megatron_logits、qwen_omni_utils、librosa…） |
 | 证据 | `evidence/`：关键 A/B 试验全现场（r26/r27、r32/r33、r49、r61）、镜像验证运行（imgtest6 / jd_image_test）、配对 JSON、探针日志、trace 分析脚本 |
