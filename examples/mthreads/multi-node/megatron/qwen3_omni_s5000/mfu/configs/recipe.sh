@@ -1,0 +1,29 @@
+# Sourced by both entry points. Default values may be overridden in the caller's environment.
+recipe_defaults=(
+    STEPS=10
+    PROFILE=0
+    S5000_PROFILE_STEP=6
+    S5000_PROFILE_RANKS=0,8
+    S5000_PROFILE_TABLE=0
+    DEVICE_TFLOPS=500
+    MICRO_BATCH=1
+    GLOBAL_BATCH=512
+    QWEN_FIRST_STAGE_LAYERS=18
+    QWEN_LAST_STAGE_LAYERS=30
+    QWEN_GLOO_P2P=1
+    QWEN_TCP_ASYNC=1
+    QWEN_TCP_IFNAME=bond0
+    QWEN_SKIP_RANK1_SYNC=1
+    MCCL_SOCKET_IFNAME=bond0
+)
+
+recipe_keys=()
+for setting in "${recipe_defaults[@]}"; do
+    key=${setting%%=*}
+    if [[ ! -v "$key" ]]; then
+        printf -v "$key" '%s' "${setting#*=}"
+    fi
+    export "$key"
+    recipe_keys+=("$key")
+done
+unset key setting recipe_defaults
