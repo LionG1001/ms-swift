@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Register the S5000 callback and run Megatron full-parameter SFT."""
+import atexit
 import faulthandler
 from functools import wraps
 import os
@@ -163,6 +164,15 @@ def main():
         from qwen_expert_placement import install as install_expert_placement
 
         install_expert_placement()
+    if os.environ.get("QWEN_PERMUTE_PREFIX") == "1":
+        from qwen_te_permutation_prefix import enable_te_permutation_prefix
+
+        prefix_counts = enable_te_permutation_prefix(verify_first_call=True)
+        if prefix_counts["unavailable"]:
+            raise RuntimeError("The MUSA Transformer Engine row-map ABI is unavailable")
+        atexit.register(lambda: print(
+            f"QWEN_PERMUTE_PREFIX rank={os.environ['RANK']} counts={dict(prefix_counts)}", flush=True
+        ))
     install_permute_reuse(fused=True)
     install_tcp_p2p()
     install_gloo_p2p()
