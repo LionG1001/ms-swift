@@ -31,7 +31,7 @@ export S5000_PP="${PP:-1}"
 # ranks 0-7 and 8-15 are the two expert-parallel groups, one per machine.
 # The extra cards are expert data parallel, so fp32 Adam state is split across nodes.
 # micro=2 reached about 10% MFU but the MoE permute buffer OOMs by step 6 (peak ~71 GiB).
-export S5000_RECOMPUTE=full
+export S5000_RECOMPUTE=selective
 export S5000_N_GPU="$NPROC_PER_NODE"
 export S5000_NNODES="$NNODES"
 if [[ "$NNODES" -gt 1 ]]; then
