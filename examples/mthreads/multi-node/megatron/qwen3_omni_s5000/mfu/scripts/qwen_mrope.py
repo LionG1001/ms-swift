@@ -71,6 +71,20 @@ class MRoPE(torch.autograd.Function):
 
 
 @triton.jit
+def _paired_results(left, right, cos_left, cos_right, sin_left, sin_right,
+                    backward: tl.constexpr, interpreter: tl.constexpr):
+    direct_left = _bf16(left * cos_left, interpreter).to(tl.float32)
+    direct_right = _bf16(right * cos_right, interpreter).to(tl.float32)
+    if backward:
+        rotated_left = _bf16(right * sin_right, interpreter).to(tl.float32)
+        rotated_right = _bf16(-left * sin_left, interpreter).to(tl.float32)
+    else:
+        rotated_left = _bf16(-right * sin_left, interpreter).to(tl.float32)
+        rotated_right = _bf16(left * sin_right, interpreter).to(tl.float32)
+    return _bf16(direct_left + rotated_left, interpreter), _bf16(direct_right + rotated_right, interpreter)
+
+
+@triton.jit
 def _rotate_pairs(source, cos, sin, output, size, batch: tl.constexpr, heads: tl.constexpr,
                   half: tl.constexpr, ss: tl.constexpr, sb: tl.constexpr, sh: tl.constexpr,
                   sd: tl.constexpr, backward: tl.constexpr, interpreter: tl.constexpr, block: tl.constexpr):
@@ -87,22 +101,56 @@ def _rotate_pairs(source, cos, sin, output, size, batch: tl.constexpr, heads: tl
     cos_right = tl.load(cos + table + half, active, 0).to(tl.float32)
     sin_left = tl.load(sin + table, active, 0).to(tl.float32)
     sin_right = tl.load(sin + table + half, active, 0).to(tl.float32)
-    direct_left = _bf16(left * cos_left, interpreter).to(tl.float32)
-    direct_right = _bf16(right * cos_right, interpreter).to(tl.float32)
-    if backward:
-        rotated_left = _bf16(right * sin_right, interpreter).to(tl.float32)
-        rotated_right = _bf16(-left * sin_left, interpreter).to(tl.float32)
-    else:
-        rotated_left = _bf16(-right * sin_left, interpreter).to(tl.float32)
-        rotated_right = _bf16(left * sin_right, interpreter).to(tl.float32)
+    result_left, result_right = _paired_results(
+        left, right, cos_left, cos_right, sin_left, sin_right, backward, interpreter,
+    )
     target = (idx // half) * (2 * half) + dim
-    tl.store(output + target, _bf16(direct_left + rotated_left, interpreter), active)
-    tl.store(output + target + half, _bf16(direct_right + rotated_right, interpreter), active)
+    tl.store(output + target, result_left, active)
+    tl.store(output + target + half, result_right, active)
+
+
+@triton.jit
+def _rotate_grouped_heads(
+    source, cos, sin, output, tokens, batch: tl.constexpr, heads: tl.constexpr,
+    half: tl.constexpr, ss: tl.constexpr, sb: tl.constexpr, sh: tl.constexpr, sd: tl.constexpr,
+    token_tile: tl.constexpr, head_tile: tl.constexpr, backward: tl.constexpr, interpreter: tl.constexpr,
+):
+    token = tl.program_id(0) * token_tile + tl.arange(0, token_tile)
+    head = tl.program_id(1) * head_tile + tl.arange(0, head_tile)
+    dim = tl.arange(0, half)
+    token_mask = token < tokens
+    mask = token_mask[:, None, None] & (head[None, :, None] < heads)
+    source_token = (token // batch) * ss + (token % batch) * sb
+    source_row = source_token[:, None, None] + (head * sh)[None, :, None]
+    left = tl.load(source + source_row + (dim * sd)[None, None, :], mask, 0).to(tl.float32)
+    right = tl.load(source + source_row + ((dim + half) * sd)[None, None, :], mask, 0).to(tl.float32)
+
+    table = token[:, None] * (2 * half) + dim[None, :]
+    cos_left = tl.load(cos + table, token_mask[:, None], 0).to(tl.float32)
+    cos_right = tl.load(cos + table + half, token_mask[:, None], 0).to(tl.float32)
+    sin_left = tl.load(sin + table, token_mask[:, None], 0).to(tl.float32)
+    sin_right = tl.load(sin + table + half, token_mask[:, None], 0).to(tl.float32)
+
+    result_left, result_right = _paired_results(
+        left, right, cos_left[:, None, :], cos_right[:, None, :],
+        sin_left[:, None, :], sin_right[:, None, :], backward, interpreter,
+    )
+    target = (token[:, None, None] * heads + head[None, :, None]) * (2 * half) + dim[None, None, :]
+    tl.store(output + target, result_left, mask)
+    tl.store(output + target + half, result_right, mask)
 
 
 def rotate_pairs(source, cos, sin, block, *, backward=False):
     _, batch, heads, width = source.shape
     output = source.new_empty(source.shape)
+    if block == 2048 and width == 128 and heads in (4, 32) and source.device.type == "musa":
+        tokens = source.shape[0] * batch
+        token_tile, head_tile = (4, 8) if heads == 32 else (8, 4)
+        _rotate_grouped_heads[(triton.cdiv(tokens, token_tile), triton.cdiv(heads, head_tile))](
+            source, cos, sin, output, tokens, batch, heads, width // 2, *source.stride(),
+            token_tile, head_tile, backward, False, num_warps=8, enable_fp_fusion=False,
+        )
+        return output
     size = source.numel() // 2
     _rotate_pairs[(triton.cdiv(size, block),)](
         source, cos, sin, output, size, batch, heads, width // 2, *source.stride(), backward,
@@ -137,6 +185,11 @@ def install():
         return
     counts = Counter()
     paired = os.environ.get("QWEN_MROPE_PAIRED", "0") == "1"
+    paired_block = int(os.environ.get("QWEN_MROPE_PAIRED_BLOCK", "1024"))
+    if paired and paired_block not in (1024, 2048):
+        raise ValueError("Paired mRoPE supports tile sizes 1024 and 2048")
+    if paired:
+        counts["paired_block"] = paired_block
     rank = os.environ.get("RANK", "?")
 
     @wraps(original_context)
@@ -180,7 +233,9 @@ def install():
                     print(f"QWEN_MROPE active rank={rank} shape={tuple(t.shape)}", flush=True)
                 if paired:
                     counts["paired"] += 1
-                    return PairedMRoPE.apply(t, *tables, 1024)
+                    if paired_block == 2048 and t.shape[2] in (4, 32):
+                        counts["grouped_heads"] += 1
+                    return PairedMRoPE.apply(t, *tables, paired_block)
                 return MRoPE.apply(t, *tables)
 
             rope_utils._apply_rotary_pos_emb_bshd = apply
