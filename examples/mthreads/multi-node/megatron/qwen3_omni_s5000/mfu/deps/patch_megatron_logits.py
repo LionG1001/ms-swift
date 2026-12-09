@@ -7,11 +7,43 @@ positions are left out of the vocabulary GEMM.
 """
 from __future__ import annotations
 
+import atexit
 import logging
+import os
+from collections import Counter
+from functools import wraps
 
 _log = logging.getLogger("patch_megatron_logits")
 _logged = False
 _orig = None
+_positions_attr = "_qwen_supervised_positions"
+_counts = None
+
+
+def _batch_with_cpu_positions(original):
+    @wraps(original)
+    def prepare(args, data, vp_stage=None):
+        prior_labels = data.get("labels")
+        batch = original(args, data, vp_stage=vp_stage)
+        labels = batch.get("labels")
+        # Swift shifts the CPU labels in data before creating its device batch.
+        cpu_labels = data.get("labels")
+        if (
+            args.task_type == "causal_lm"
+            and args.tensor_model_parallel_size == args.context_parallel_size == 1
+            and not args.padding_free
+            and labels is not None
+            and cpu_labels is not None
+            and cpu_labels is not prior_labels
+            and cpu_labels.device.type == "cpu"
+            and cpu_labels.ndim == 2
+            and cpu_labels.shape == labels.shape
+        ):
+            positions = cpu_labels.transpose(0, 1).reshape(-1).ne(-100).nonzero(as_tuple=False).flatten()
+            setattr(labels, _positions_attr, positions.to(labels.device, non_blocking=True))
+        return batch
+
+    return prepare
 
 
 def _postprocess(self, hidden_states, input_ids, position_ids, labels, *args, **kwargs):
@@ -30,13 +62,20 @@ def _postprocess(self, hidden_states, input_ids, position_ids, labels, *args, **
     if labels.shape != (batch, seq):
         return _orig(self, hidden_states, input_ids, position_ids, labels, *args, **kwargs)
 
-    keep = labels.ne(-100)
-    if not bool(keep.any()) or bool(keep.all()):
-        return _orig(self, hidden_states, input_ids, position_ids, labels, *args, **kwargs)
-
     # hidden is [s, b, h]; labels are [b, s]. Flatten in [s, b] order.
-    keep_sb = keep.transpose(0, 1).reshape(-1)
-    index = keep_sb.nonzero(as_tuple=False).squeeze(-1)
+    index = getattr(labels, _positions_attr, None)
+    if index is None:
+        keep = labels.ne(-100)
+        if not bool(keep.any()) or bool(keep.all()):
+            return _orig(self, hidden_states, input_ids, position_ids, labels, *args, **kwargs)
+        index = keep.transpose(0, 1).reshape(-1).nonzero(as_tuple=False).squeeze(-1)
+        kind = "device"
+    else:
+        if index.numel() in (0, seq * batch):
+            return _orig(self, hidden_states, input_ids, position_ids, labels, *args, **kwargs)
+        kind = "cpu"
+    if _counts is not None:
+        _counts[kind] += 1
     sliced_h = hidden_states.reshape(seq * batch, -1).index_select(0, index)
     n = index.numel()
     sliced_h = sliced_h.view(n, 1, -1)
@@ -51,8 +90,17 @@ def _postprocess(self, hidden_states, input_ids, position_ids, labels, *args, **
 
 
 def install() -> None:
-    global _orig
+    global _orig, _counts
     from mcore_bridge.model.gpt_model import GPTModel
 
     _orig = GPTModel._postprocess
     GPTModel._postprocess = _postprocess
+    if os.environ.get("QWEN_LM_HEAD_CPU_POSITIONS") == "1":
+        from swift.megatron.trainers import utils
+
+        _counts = Counter()
+        utils.get_batch_on_this_pp_rank = _batch_with_cpu_positions(utils.get_batch_on_this_pp_rank)
+        atexit.register(lambda: print(
+            f"QWEN_LM_HEAD_CPU_POSITIONS rank={os.environ.get('RANK', '?')} counts={dict(_counts)}",
+            flush=True,
+        ))
