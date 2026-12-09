@@ -151,6 +151,7 @@ def main():
     from swift.megatron.pipelines.train.sft import megatron_sft_main
 
     import patch_megatron_logits
+    from qwen_cpu_pin import install as install_cpu_pin
     from qwen_gloo_p2p import install as install_gloo_p2p
     from qwen_layernorm_checkpoint import install as install_layernorm_checkpoint
     from qwen_no_core_attn_recompute import install as install_no_core_attn_recompute
@@ -180,6 +181,7 @@ def main():
         from qwen_mate_wgrad import install as install_mate_gradients
 
         install_mate_gradients(wgrad=mate_wgrad, dgrad=mate_dgrad)
+    install_cpu_pin()
     install_tcp_p2p()
     install_gloo_p2p()
     install_windowed_moe()
