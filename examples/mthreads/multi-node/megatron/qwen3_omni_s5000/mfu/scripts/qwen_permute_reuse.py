@@ -18,9 +18,16 @@ def local_expert_columns(dispatcher, values):
 
 def dispatch_with_probs(dispatcher, hidden_states, probs, permute, use_fused):
     dispatcher.hidden_shape_before_permute = hidden_states.shape
-    dispatcher.local_map = local_expert_columns(dispatcher, dispatcher.routing_map)
-    local_probs = local_expert_columns(dispatcher, probs)
-    counts = dispatcher.local_map.sum(dim=0).cpu()
+    packet = getattr(dispatcher, '_qwen_local_packet', None)
+    if packet is not None:
+        dispatcher._qwen_local_packet = None
+        dispatcher.local_map, counts, copied = packet
+        copied.synchronize()
+        local_probs = probs
+    else:
+        dispatcher.local_map = local_expert_columns(dispatcher, dispatcher.routing_map)
+        local_probs = local_expert_columns(dispatcher, probs)
+        counts = dispatcher.local_map.sum(dim=0).cpu()
     count = counts.sum().item()
     dispatcher.s5000_fused_mapping = use_fused and count > 0
     if (dispatcher.s5000_fused_mapping and getattr(dispatcher, '_qwen_compact_permutation', False)
@@ -51,6 +58,10 @@ def install(*, fused=False):
     from megatron.core.transformer.moe import token_dispatcher
 
     cls = token_dispatcher.MoEAllGatherTokenDispatcher
+    if os.environ.get('QWEN_LOCAL_ROUTE_PACKETS') == '1':
+        from qwen_local_route_packets import install as install_packets
+
+        install_packets(cls, token_dispatcher.gather_from_sequence_parallel_region)
     original_dispatch = cls.dispatch_postprocess
     original_combine = cls.combine_preprocess
     compact = os.environ.get('QWEN_COMPACT_PERMUTATION') == '1'
