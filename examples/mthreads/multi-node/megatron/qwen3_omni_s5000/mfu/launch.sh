@@ -17,9 +17,14 @@ run="$root/trials/$TRIAL"
 export MODEL="$root/model" DATA="$root/data/train.jsonl" DATA_MANIFEST="$root/data/manifest.json"
 settings() {
     printf '%s\n' "master_addr=$MASTER_ADDR" "master_port=$MASTER_PORT"
+    if [[ -n "$QWEN_ROCE_RAILS" ]]; then
+        printf '%s\n' 'pipeline_transport=roce'
+    else
+        printf '%s\n' 'pipeline_transport=tcp'
+    fi
     for name in "${recipe_keys[@]}"; do
         case "$name" in
-            QWEN_TCP_IFNAME|MCCL_SOCKET_IFNAME) continue ;;
+            QWEN_TCP_IFNAME|MCCL_SOCKET_IFNAME|QWEN_ROCE_RAILS) continue ;;
         esac
         printf '%s=%s\n' "$name" "${!name}"
     done

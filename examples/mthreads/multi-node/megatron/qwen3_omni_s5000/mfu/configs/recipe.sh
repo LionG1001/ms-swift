@@ -13,6 +13,7 @@ recipe_defaults=(
     QWEN_GLOO_P2P=1
     QWEN_TCP_ASYNC=1
     QWEN_TCP_IFNAME=bond0
+    QWEN_ROCE_RAILS=
     QWEN_SKIP_RANK1_SYNC=1
     MCCL_SOCKET_IFNAME=bond0
 )

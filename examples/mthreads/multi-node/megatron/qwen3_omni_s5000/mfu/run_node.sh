@@ -39,6 +39,14 @@ fi
 # Docker allocates the unique name atomically and rejects duplicate starts.
 name="qwen-omni-$TRIAL-n$NODE_RANK"
 extra=()
+if [[ -n "$QWEN_ROCE_RAILS" ]]; then
+    [[ "$QWEN_GLOO_P2P" == 1 && -d /dev/infiniband ]]
+    [[ "$QWEN_ROCE_RAILS" =~ ^([[:alnum:]_.-]+@[[:alnum:]_.-]+,){7}[[:alnum:]_.-]+@[[:alnum:]_.-]+$ ]] || {
+        printf '%s\n' 'QWEN_ROCE_RAILS requires eight local hca@interface entries.' >&2
+        exit 2
+    }
+    extra+=(--device=/dev/infiniband:/dev/infiniband --env MCCL_IB_DISABLE=1 --env NCCL_IB_DISABLE=1)
+fi
 if [[ -n "${AUDIO_DEPS_DIR:-}" ]]; then
     [[ "$AUDIO_DEPS_DIR" == /* && -d "$AUDIO_DEPS_DIR" && "$AUDIO_DEPS_DIR" != *:* ]]
     extra+=(-v "$AUDIO_DEPS_DIR:/audio-deps:ro")
