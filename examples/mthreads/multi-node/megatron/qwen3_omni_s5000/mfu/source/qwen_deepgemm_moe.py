@@ -21,8 +21,9 @@ synchronisation per step, deliberately) instead of being computed wrongly in sil
 
 What Megatron sees: dispatch_postprocess returns (x_pad, meta, None); the MoE layer hands the
 three through to the experts unchanged; TEGroupedMLP.forward is replaced and returns (y, None)
-with meta attached to y; combine_preprocess reads it back. The probabilities are applied on the
-expert output here and on the fc2 input in TE; fc2 is linear, so the two agree.
+with meta attached to y; combine_preprocess reads it back. The probabilities multiply the
+experts' activation (the fc2 input) through an autograd product, exactly as TE applies them, so
+the router keeps its gradient: a kernel that reads them as data would drop it silently.
 
 Rules learned the hard way on this stack (each cost seconds or correctness):
   * torch.bincount, boolean-mask indexing and nonzero() synchronise -- never in this path.
@@ -39,11 +40,40 @@ import triton.language as tl
 
 # ----------------------------------------------------------------------------- state and knobs
 _ENABLED = os.environ.get("QWEN_DEEPGEMM", "0") == "1"
-_MARGIN = float(os.environ.get("QWEN_DEEPGEMM_CAP_MARGIN", "1.25"))
+# The grouped GEMM's cost follows the padded capacity, not the real rows (r260: fc1 3.5 ms at
+# capacity 1.6x against 1.54 ms in the microbenchmark at the real 65,536 rows), so every point of
+# margin is paid on every call: r265 ran 94 s/step at 2.0x against the TE path's 82-84 s. The
+# largest aligned layout seen is 88,576 rows = 1.35x the mean (r265, rank 0; every rank reports
+# its own maximum per step since r266). 1.4x leaves 3.6% over that.
+_MARGIN = float(os.environ.get("QWEN_DEEPGEMM_CAP_MARGIN", "1.4"))
 _CHECK_EVERY = int(os.environ.get("QWEN_DEEPGEMM_CHECK_EVERY", "0"))   # 0: derive from micro-batches per step
 _STATS = {"calls": 0, "reported": False}
 _FLAG = {}            # device counters read once per step: overflow, max aligned rows
 _ALIGN = None
+# Diagnostics. TRACE prints a timestamped line per MoE layer on the listed ranks (no synchronisation);
+# TIMING additionally synchronises around every stage on those ranks and prints each one's ms. Both
+# exist because r257/r259 sat in their first step for minutes with the GPUs at 100% and nothing in
+# the log; they are for diagnosis only and perturb what they measure.
+_RECOMP_FC1 = os.environ.get("QWEN_DEEPGEMM_RECOMP_FC1", "0") == "1"   # rebuild h in backward: memory for time
+_TRACE = os.environ.get("QWEN_DEEPGEMM_TRACE", "0") == "1"
+_TIMING = os.environ.get("QWEN_DEEPGEMM_TIMING", "0") == "1"
+_TRACE_RANKS = {int(r) for r in os.environ.get("QWEN_DEEPGEMM_TRACE_RANKS", "0").split(",") if r}
+_T0 = time.perf_counter()
+
+
+def _traced():
+    return (_TRACE or _TIMING) and int(os.environ.get("RANK", "0")) in _TRACE_RANKS
+
+
+def _trace(msg):
+    if (_TRACE or _TIMING) and int(os.environ.get("RANK", "0")) in _TRACE_RANKS:
+        print(f"QWEN_DG_TRACE +{time.perf_counter() - _T0:8.3f}s rank {os.environ.get('RANK')} {msg}", flush=True)
+
+
+def _sync():
+    if _TIMING and int(os.environ.get("RANK", "0")) in _TRACE_RANKS:
+        torch.musa.synchronize()
+
 
 
 def _deep_gemm():
@@ -80,21 +110,26 @@ def _token_sum(pos_ptr, w_ptr, y_ptr, out_ptr, TOPK: tl.constexpr, H: tl.constex
 
 
 @triton.jit
-def _swiglu_fwd(h_ptr, act_ptr, N1: tl.constexpr, F: tl.constexpr, BLOCK: tl.constexpr):
+def _swiglu_fwd(h_ptr, midx_ptr, act_ptr, N1: tl.constexpr, F: tl.constexpr, BLOCK: tl.constexpr):
+    # Gap rows (group index -1) are never read and are written as exact zeros. The grouped GEMM
+    # only skips them, it does not clear them: r262's weight gradient turned NaN where a stale
+    # inf in an untouched gap row met a zero (0 x inf), on one rank out of sixteen.
     r = tl.program_id(0)
     cols = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
-    g = tl.load(h_ptr + r * N1 + cols).to(tl.float32)
-    u = tl.load(h_ptr + r * N1 + F + cols).to(tl.float32)
+    ok = tl.load(midx_ptr + r) >= 0
+    g = tl.load(h_ptr + r * N1 + cols, mask=ok, other=0.0).to(tl.float32)
+    u = tl.load(h_ptr + r * N1 + F + cols, mask=ok, other=0.0).to(tl.float32)
     tl.store(act_ptr + r * F + cols, (g / (1.0 + tl.exp(-g)) * u).to(tl.bfloat16))
 
 
 @triton.jit
-def _swiglu_bwd(h_ptr, dact_ptr, dh_ptr, N1: tl.constexpr, F: tl.constexpr, BLOCK: tl.constexpr):
+def _swiglu_bwd(h_ptr, midx_ptr, dact_ptr, dh_ptr, N1: tl.constexpr, F: tl.constexpr, BLOCK: tl.constexpr):
     r = tl.program_id(0)
     cols = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
-    g = tl.load(h_ptr + r * N1 + cols).to(tl.float32)
-    u = tl.load(h_ptr + r * N1 + F + cols).to(tl.float32)
-    d = tl.load(dact_ptr + r * F + cols).to(tl.float32)
+    ok = tl.load(midx_ptr + r) >= 0
+    g = tl.load(h_ptr + r * N1 + cols, mask=ok, other=0.0).to(tl.float32)
+    u = tl.load(h_ptr + r * N1 + F + cols, mask=ok, other=0.0).to(tl.float32)
+    d = tl.load(dact_ptr + r * F + cols, mask=ok, other=0.0).to(tl.float32)
     sig = 1.0 / (1.0 + tl.exp(-g))
     sg = g * sig
     tl.store(dh_ptr + r * N1 + cols, (d * u * (sig + sg * (1.0 - sig))).to(tl.bfloat16))
@@ -128,45 +163,98 @@ class Permute(torch.autograd.Function):
 
 
 class Unpermute(torch.autograd.Function):
-    """out[t] = sum_k p[t, k] * y[pos[t, k, :]] over this rank's candidates."""
+    """out[t] = sum_k y[pos[t, k, :]] over this rank's candidates (zero elsewhere).
+
+    The probabilities are NOT applied here: a Triton kernel reading them could not hand their
+    gradient back to the router. They multiply the experts' activation instead, as TE does."""
 
     @staticmethod
-    def forward(ctx, y, p_cand, L):
-        ctx.save_for_backward(p_cand)
+    def forward(ctx, y, L):
         ctx.L = L
         out = torch.empty(L.T, L.H, device=y.device, dtype=y.dtype)
-        _token_sum[(L.T, L.H // L.blk)](L.pos_cand, p_cand, y, out, L.topk, L.H, L.blk)
+        _token_sum[(L.T, L.H // L.blk)](L.pos_cand, L.valid, y, out, L.topk, L.H, L.blk)
         return out
 
     @staticmethod
     def backward(ctx, g):
-        (p_cand,) = ctx.saved_tensors
         L = ctx.L
         gy = torch.empty(L.m_cap, L.H, device=g.device, dtype=g.dtype)
-        _gather_rows[(L.m_cap, L.H // L.blk)](L.row_src, L.tok, g, p_cand, gy, L.H, L.blk, True)
-        return gy, None, None
+        # No weight: the expert output already carries the probability, and a valid data row's
+        # weight here is exactly 1. (_gather_rows indexes a weight by CANDIDATE; feeding it the
+        # per-row mask gave wrong elements and broke every gradient downstream of this point.)
+        _gather_rows[(L.m_cap, L.H // L.blk)](L.row_src, L.tok, g, g, gy, L.H, L.blk, False)
+        return gy, None
 
 
-class SwiGLU(torch.autograd.Function):
-    """act = silu(h[:, :F]) * h[:, F:], first half gated as in TEGroupedMLP."""
+class RowProbs(torch.autograd.Function):
+    """p_row[r] = probability of the candidate at data row r (0 at gap rows).
+
+    Forward gathers a scalar per row; backward scatters the row gradients back onto the
+    candidates (a plain product in autograd then carries them to the router's probabilities)."""
 
     @staticmethod
-    def forward(ctx, h):
-        ctx.save_for_backward(h)
-        n1, f = h.shape[1], h.shape[1] // 2
-        act = torch.empty(h.shape[0], f, device=h.device, dtype=h.dtype)
-        b = _pow2_block(f)
-        _swiglu_fwd[(h.shape[0], f // b)](h, act, n1, f, b)
+    def forward(ctx, p_cand, L):
+        ctx.L = L
+        return torch.index_select(p_cand, 0, L.src) * L.row_valid
+
+    @staticmethod
+    def backward(ctx, g):
+        L = ctx.L
+        return torch.index_select(g, 0, L.pos_cand) * L.valid, None
+
+
+class ExpertsFC1(torch.autograd.Function):
+    """act = silu(h[:, :F]) * h[:, F:] with h = x_pad @ W1[g]^T; x_pad is the layout gather of
+    the (EP-gathered) hidden states.
+
+    Nothing large is saved for backward. x_pad ([cap, H] bf16) is always regathered. With
+    recompute=False h is kept for the SwiGLU backward (resident per layer and micro-batch:
+    gathered hidden 134 MB + h + act, about TE's footprint); with recompute=True h is rebuilt by
+    an extra fc1 GEMM in backward and only the hidden states and the activation stay resident
+    (about half of TE's). recompute is meant for the stage with spare time (stage 0 here: 18
+    layers against 30), see r261."""
+
+    @staticmethod
+    def forward(ctx, hidden, w_stack, L, w_source, recompute):
+        ctx.L, ctx.w_source, ctx.recompute = L, w_source, recompute
+        x_pad = torch.empty(L.m_cap, L.H, device=hidden.device, dtype=hidden.dtype)
+        _gather_rows[(L.m_cap, L.H // L.blk)](L.row_src, L.tok, hidden, hidden, x_pad, L.H, L.blk, False)
+        n1 = w_stack.shape[1]
+        h = torch.empty(L.m_cap, n1, device=hidden.device, dtype=hidden.dtype)
+        _deep_gemm().m_grouped_bf16_gemm_nt_contiguous(x_pad, w_stack, h, L.m_indices)
+        act = torch.empty(L.m_cap, n1 // 2, device=hidden.device, dtype=hidden.dtype)
+        b = _pow2_block(n1 // 2)
+        _swiglu_fwd[(L.m_cap, (n1 // 2) // b)](h, L.m_indices, act, n1, n1 // 2, b)
+        ctx.save_for_backward(hidden, h) if not recompute else ctx.save_for_backward(hidden)
         return act
 
     @staticmethod
     def backward(ctx, dact):
-        (h,) = ctx.saved_tensors
-        n1, f = h.shape[1], h.shape[1] // 2
-        dh = torch.empty(h.shape[0], n1, device=h.device, dtype=h.dtype)
-        b = _pow2_block(f)
-        _swiglu_bwd[(h.shape[0], f // b)](h, dact, dh, n1, f, b)
-        return dh
+        saved = ctx.saved_tensors
+        hidden = saved[0]
+        L, dg = ctx.L, _deep_gemm()
+        w = torch.stack([p.detach() for p in ctx.w_source])                      # rebuilt, never saved
+        x_pad = torch.empty(L.m_cap, L.H, device=dact.device, dtype=dact.dtype)
+        _gather_rows[(L.m_cap, L.H // L.blk)](L.row_src, L.tok, hidden, hidden, x_pad, L.H, L.blk, False)
+        n1 = w.shape[1]
+        if ctx.recompute:
+            h = torch.empty(L.m_cap, n1, device=dact.device, dtype=dact.dtype)
+            dg.m_grouped_bf16_gemm_nt_contiguous(x_pad, w, h, L.m_indices)        # the extra GEMM
+        else:
+            h = saved[1]
+        dh = torch.empty(L.m_cap, n1, device=dact.device, dtype=dact.dtype)
+        b = _pow2_block(n1 // 2)
+        _swiglu_bwd[(L.m_cap, (n1 // 2) // b)](h, L.m_indices, dact, dh, n1, n1 // 2, b)
+        da = torch.empty(L.m_cap, L.H, device=dact.device, dtype=dact.dtype)
+        dg.m_grouped_bf16_gemm_nt_contiguous(dh, w.transpose(1, 2).contiguous(), da, L.m_indices)
+        dw = torch.empty(w.shape[0], w.shape[1], w.shape[2], device=dact.device, dtype=dact.dtype)
+        dg.k_grouped_bf16_gemm_tn_contiguous(dh, x_pad, dw, None, L.aligned)
+        gh = torch.empty(L.T, L.H, device=dact.device, dtype=dact.dtype)
+        _token_sum[(L.T, L.H // L.blk)](L.pos_cand, L.valid, da, gh, L.topk, L.H, L.blk)
+        if _TIMING and int(os.environ.get("RANK", "0")) in _TRACE_RANKS:
+            torch.musa.synchronize()
+            _trace(f"fc1 bwd (recompute={ctx.recompute}): dh {tuple(dh.shape)} dw {tuple(dw.shape)}")
+        return gh, dw, None, None, None                                          # StackBackward splits dw per expert
 
 
 class GroupedGEMM(torch.autograd.Function):
@@ -189,12 +277,15 @@ class GroupedGEMM(torch.autograd.Function):
         dg.m_grouped_bf16_gemm_nt_contiguous(g, w.transpose(1, 2).contiguous(), da, ctx.m_idx)
         dw = torch.empty(w.shape[0], w.shape[1], w.shape[2], device=g.device, dtype=g.dtype)
         dg.k_grouped_bf16_gemm_tn_contiguous(g, a, dw, None, ctx.aligned_counts)
+        if _TIMING and int(os.environ.get("RANK", "0")) in _TRACE_RANKS:
+            torch.musa.synchronize()
+            _trace(f"gemm bwd: da {tuple(da.shape)} dw {tuple(dw.shape)}")
         return da, dw, None, None, None                          # StackBackward splits dw onto the experts
 
 
 # ----------------------------------------------------------------------------- layout
 class Layout:
-    __slots__ = ("T", "H", "topk", "G", "m_cap", "blk", "row_src", "m_indices", "pos_cand", "valid",
+    __slots__ = ("T", "H", "topk", "G", "m_cap", "blk", "row_src", "src", "row_valid", "m_indices", "pos_cand", "valid",
                  "aligned", "ids", "tok", "aligned_total")
 
 
@@ -241,18 +332,28 @@ def build_layout(routing_map, first_expert, num_local, hidden, topk):
     # the weights below are read per CANDIDATE (token-major order), so they need the candidate-order mask.
     valid_cand = key_flat < G
     L.row_src, L.m_indices, L.pos_cand, L.valid = row_src[:m_cap], m_idx[:m_cap], pos_cand.to(torch.int32), valid_cand.to(torch.bfloat16)
+    L.src, L.row_valid = row_src[:m_cap].clamp_min(0).long(), (row_src[:m_cap] >= 0).to(torch.bfloat16)
     L.aligned, L.ids, L.tok = aligned[:G].to(torch.int32).contiguous(), ids, _FLAG["tok"]
     L.aligned_total = aligned[:G].sum()                                          # this rank's blocks only (a device scalar)
-    _FLAG["overflow"] += (L.aligned_total > m_cap).to(torch.int32)
+    over = (L.aligned_total > m_cap).to(torch.int32)
+    _FLAG["overflow"] += over
     _FLAG["max_aligned"] = torch.maximum(_FLAG["max_aligned"], L.aligned_total)
+    if _traced():
+        # diagnosis only: one synchronisation per call, so an overflow is attributed to its layer
+        # and rank instead of surfacing later as NaN gradients (the step-end check comes too late)
+        al = int(L.aligned_total.item())
+        _trace(f"layout call {_STATS['calls']}: rows {int((valid_cand).sum().item())} aligned {al} capacity {m_cap}"
+               f"{' OVERFLOW' if al > m_cap else ''}")
+        if al > m_cap:
+            raise RuntimeError(f"QWEN_DEEPGEMM: layout of {_STATS['calls']} needs {al} rows, capacity {m_cap}")
     return L
 
 
 class Meta:
-    __slots__ = ("L", "p_cand")
+    __slots__ = ("L", "p_cand", "hidden")
 
-    def __init__(self, L, p_cand):
-        self.L, self.p_cand = L, p_cand
+    def __init__(self, L, p_cand, hidden):
+        self.L, self.p_cand, self.hidden = L, p_cand, hidden
 
 
 def _step_report():
@@ -262,8 +363,8 @@ def _step_report():
         return
     ov = int(_FLAG["overflow"].item())
     mx = int(_FLAG["max_aligned"].item())
-    if int(os.environ.get("RANK", "0")) == 0:
-        print(f"QWEN_DEEPGEMM calls={_STATS['calls']} capacity={_FLAG['m_cap']} max_aligned_rows={mx} overflow={ov}", flush=True)
+    print(f"QWEN_DEEPGEMM rank {os.environ.get('RANK')} calls={_STATS['calls']} capacity={_FLAG['m_cap']} "
+          f"max_aligned_rows={mx} overflow={ov}", flush=True)
     _FLAG["overflow"].zero_()
     _FLAG["max_aligned"].zero_()
     if ov:
@@ -272,6 +373,24 @@ def _step_report():
 
 
 # ----------------------------------------------------------------------------- Megatron hooks
+def _expert_weights(linear, n):
+    """The per-expert weight matrices of a Megatron/TE grouped linear, as a list of [out, in].
+
+    Three layouts exist: a ParameterList under `weight1` (newer TE), one 3-D stacked Parameter
+    under `weight1` (single_grouped_weight), and -- in this image's Megatron 0.19.1 / TE 2.13 --
+    one Parameter per expert under weight0 .. weight{n-1} (so `weight1` there is expert 1's
+    matrix, and iterating it yields its rows)."""
+    w = getattr(linear, "weight1", None)
+    if isinstance(w, torch.nn.ParameterList):
+        return list(w)
+    if isinstance(w, torch.Tensor) and w.dim() == 3:
+        return list(w)
+    mats = [getattr(linear, f"weight{i}", None) for i in range(n)]
+    if any(m is None or m.dim() != 2 for m in mats):
+        raise RuntimeError(f"QWEN_DEEPGEMM: cannot find {n} per-expert weight matrices on {type(linear).__name__}")
+    return mats
+
+
 def install():
     if not _ENABLED:
         return
@@ -289,36 +408,68 @@ def install():
             "QWEN_DEEPGEMM: only the gated SwiGLU experts are implemented"
         assert getattr(cfg, "moe_mlp_glu_interleave_size", None) is None, "QWEN_DEEPGEMM: GLU interleaving not implemented"
         assert getattr(cfg, "activation_func_clamp_value", None) is None and getattr(cfg, "glu_linear_offset", 0.0) == 0.0
+        _sync(); t = time.perf_counter()
         L = build_layout(self.routing_map, first, num, hidden_states.shape[-1], cfg.moe_router_topk)
+        _sync(); t_layout = (time.perf_counter() - t) * 1e3; t = time.perf_counter()
         p = probs.gather(1, L.ids.long()).reshape(-1)
-        p_cand = torch.where(L.valid > 0, p, torch.zeros((), dtype=p.dtype, device=p.device))
+        # A product, not torch.where: the probabilities carry grad from the router, and torch_musa's
+        # where backward is a masked_select kernel that hung for 16 minutes in r257 and failed in r258.
+        p_cand = p * L.valid
+        _sync(); t_probs = (time.perf_counter() - t) * 1e3; t = time.perf_counter()
         self.hidden_shape_before_permute = hidden_states.shape
+        self.local_probs = p_cand                  # token_combine casts the reduce-scatter to this dtype
         self.routing_map = None
-        x_pad = Permute.apply(hidden_states, L)
+        rows = int((L.valid != 0).sum().item()) if _traced() else -1
+        _trace(f"dispatch call {_STATS['calls']} T={L.T} local_rows={rows} capacity={L.m_cap} "
+               f"dtype={probs.dtype}: layout {t_layout:.2f} probs {t_probs:.2f} ms")
         _STATS["calls"] += 1
         if globals().get("_PERIODIC") and _STATS["calls"] % globals()["_PERIODIC"] == 0:
             _step_report()
-        return x_pad, Meta(L, p_cand), None
+        # The gathered hidden states travel as the "dispatched input"; the row gather happens inside
+        # ExpertsFC1 (and again in its backward), so no permuted copy is kept alive.
+        #
+        # A PRIVATE copy, because Megatron gathers them into a global buffer that it reuses
+        # (gather_from_sequence_parallel_region(..., use_global_buffer=True)): the stock dispatcher
+        # permutes out of it at once and never looks again, but this path reads them in backward.
+        # Saving the buffer view itself gave stale data there -- silently wrong gradients without
+        # recompute (r261 passed the NaN check on wrong numbers), NaN with it (r262-r264, all
+        # stage-0 ranks at finalize_model_grads).
+        hidden_copy = hidden_states.clone()
+        _sync()
+        _trace(f"hidden copy {tuple(hidden_copy.shape)} -> saved for backward")
+        return hidden_states, Meta(L, p_cand, hidden_copy), None
 
     def combine_preprocess(self, hidden_states):
         meta = getattr(hidden_states, "_qwen_dg_meta", None)
         if meta is None:
             raise RuntimeError("QWEN_DEEPGEMM: expert output without layout metadata (recompute order changed?)")
-        return Unpermute.apply(hidden_states, meta.p_cand, meta.L)
+        out = Unpermute.apply(hidden_states, meta.L)
+        _sync()
+        _trace(f"combine  call {_STATS['calls']} -> {tuple(out.shape)} {out.dtype}")
+        return out
+
 
     def experts_forward(self, permuted_local_hidden_states, meta, permuted_probs=None,
                         output_buffer=None, grad_input_buffer=None, routing_map=None):
         if output_buffer is not None or grad_input_buffer is not None:
             raise RuntimeError("QWEN_DEEPGEMM: zero-copy expert buffers are not supported")
         L = meta.L
-        w1, w2 = list(self.linear_fc1.weight1), list(self.linear_fc2.weight2)
+        w1, w2 = _expert_weights(self.linear_fc1, L.G), _expert_weights(self.linear_fc2, L.G)
         assert w1[0].shape[1] == L.H and w1[0].shape[0] % 2 == 0, (w1[0].shape, L.H)
-        h = GroupedGEMM.apply(permuted_local_hidden_states, torch.stack(w1), L.m_indices, L.aligned, w1)
-        act = SwiGLU.apply(h)
-        y = GroupedGEMM.apply(act, torch.stack(w2), L.m_indices, L.aligned, w2)
+        _sync(); t = time.perf_counter()
+        w1s = torch.stack(w1)
+        _sync(); t_s1 = (time.perf_counter() - t) * 1e3; t = time.perf_counter()
+        act = ExpertsFC1.apply(meta.hidden, w1s, L, w1, _RECOMP_FC1) * RowProbs.apply(meta.p_cand, L)[:, None]
+        _sync(); t_fc1 = (time.perf_counter() - t) * 1e3; t = time.perf_counter()
+        _sync(); t_act = (time.perf_counter() - t) * 1e3; t = time.perf_counter()
+        w2s = torch.stack(w2)
+        y = GroupedGEMM.apply(act, w2s, L.m_indices, L.aligned, w2)
+        _sync(); t_fc2 = (time.perf_counter() - t) * 1e3
+        _trace(f"experts  call {_STATS['calls']}: stack1 {t_s1:.2f} fc1 {t_fc1:.2f} act+probs {t_act:.2f} fc2+stack2 {t_fc2:.2f} ms")
         y._qwen_dg_meta = meta
         if not _STATS["reported"] and int(os.environ.get("RANK", "0")) == 0:
             print(f"QWEN_DEEPGEMM active: DeepGEMM grouped GEMM + Triton permute, capacity {L.m_cap} rows, "
+                  f"recompute_fc1_in_backward={_RECOMP_FC1}, "
                   f"{L.G} local experts, T={L.T}, fc1 {tuple(w1[0].shape)}", flush=True)
             _STATS["reported"] = True
         return y, None

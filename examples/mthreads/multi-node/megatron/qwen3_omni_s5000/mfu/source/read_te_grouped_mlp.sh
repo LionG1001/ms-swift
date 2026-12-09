@@ -1,13 +1,11 @@
 #!/bin/bash
-# The two conventions a drop-in expert MLP must copy from TEGroupedMLP: the gated activation
-# (which half of fc1's output is activated) and where permuted_probs is multiplied.
-E=/home/Megatron-LM/megatron/core/transformer/moe/experts.py
-echo "== activation / glu handling"
-grep -n -e "def glu" -e "def _glu" -e "chunk(" -e "activation_func(" -e "glu(" -e "bias_geglu" -e "bias_swiglu" -e "swiglu" -e "activation_func_clamp" $E | sed -n "1,40p" | cut -c1-160
-S=$(grep -n "    def forward" $E | awk -F: -v s=182 '$1>s{print $1; exit}')
-echo "== TEGroupedMLP.forward from line $S"
-sed -n "${S},$((S+75))p" $E | grep -v "^\s*#" | cut -c1-150
-echo "== megatron.utils / tensor_parallel glu definition"
-grep -rn -e "def glu" -e "x, gates = torch.chunk" -e "gates, x = torch.chunk" /home/Megatron-LM/megatron/core/transformer/mlp.py /home/Megatron-LM/megatron/core/fusions/fused_bias_swiglu.py 2>/dev/null | head -n 8 | cut -c1-170
-echo "== our hook: dispatch_with_probs and what it returns"
-sed -n "1,27p" /repro/source/qwen_opt_permute_reuse.py | cut -c1-170
+# How TE's GroupedLinear stores the per-expert weights in this image (read inside the image).
+TE=$(python3 -c "import transformer_engine.pytorch.layer.grouped_linear as g; print(g.__file__)" 2>/dev/null | tail -n 1)
+echo "grouped_linear.py: $TE"
+grep -n -e "self.weight1" -e "self.weight2" -e "single_grouped_weight" -e "ParameterList" "$TE" | head -n 24 | cut -c1-170
+M=/home/Megatron-LM/megatron/core/extensions/transformer_engine.py
+echo "== Megatron's wrapper passes single_grouped_weight?"
+grep -n -e "single_grouped_weight" -e "moe_single_grouped_weight" -e "def TEGroupedLinear" $M | head -n 12 | cut -c1-170
+grep -n -e "moe_single_grouped_weight" -e "moe_use_grouped_tensor" /home/Megatron-LM/megatron/core/transformer/transformer_config.py | head -n 6 | cut -c1-170
+echo "== what the run used"
+grep -a -o -e "moe_single_grouped_weight=[A-Za-z]*" -e "moe_use_grouped_tensor=[A-Za-z]*" /repro/trials/r255_pp2_deepgemm/project/logs/*/train.node0.log | sort -u

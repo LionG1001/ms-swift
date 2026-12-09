@@ -17,6 +17,10 @@ needs together with the 128-aligned lengths.
 
 Shapes follow the run: T = 32768 gathered tokens (4 ranks x 8192), topk 8 of 128 experts, 32
 local experts, hidden 2048, ffn 768 (fc1 out 1536, first half gated as in TEGroupedMLP).
+
+Known defect, kept only as the timing reference: the unpermute kernel reads the probabilities as
+data, so no gradient reaches the router. qwen_deepgemm_moe.py, the integrated version, multiplies
+them on the activation instead and passes the gradient check with probabilities that require grad.
 """
 import statistics
 import time

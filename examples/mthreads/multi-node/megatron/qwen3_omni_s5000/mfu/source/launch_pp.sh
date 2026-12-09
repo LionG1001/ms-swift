@@ -363,6 +363,29 @@ PY
     if [[ "${DEEPGEMM:-0}" == 1 ]]; then
         sed -i "s/^export PYTHONUNBUFFERED=1$/export PYTHONUNBUFFERED=1\nexport QWEN_DEEPGEMM=1/" "$dir/project/scripts/run_train_megatron.sh"
         grep -q "export QWEN_DEEPGEMM=1" "$dir/project/scripts/run_train_megatron.sh" || { echo "DEEPGEMM env did not apply" >&2; exit 2; }
+        # DG_TRACE=1: one timestamped line per MoE layer on rank 0; DG_TIMING=1: also a
+        # synchronisation and the ms of every stage (perturbs what it measures). Rank 0 only.
+        for kv in "DG_TRACE:QWEN_DEEPGEMM_TRACE" "DG_TIMING:QWEN_DEEPGEMM_TIMING"; do
+            k="${kv%%:*}"; v="${kv##*:}"
+            if [[ "${!k:-0}" == 1 ]]; then
+                sed -i "s/^export QWEN_DEEPGEMM=1$/export QWEN_DEEPGEMM=1\nexport ${v}=1/" "$dir/project/scripts/run_train_megatron.sh"
+                grep -q "export ${v}=1" "$dir/project/scripts/run_train_megatron.sh" || { echo "${k} env did not apply" >&2; exit 2; }
+            fi
+        done
+        # DG_TRACE_RANKS=0,4,8: which ranks the trace / timing print on (default rank 0 only)
+        if [[ -n "${DG_TRACE_RANKS:-}" ]]; then
+            sed -i "s/^export QWEN_DEEPGEMM_TRACE=1$/export QWEN_DEEPGEMM_TRACE=1\nexport QWEN_DEEPGEMM_TRACE_RANKS=${DG_TRACE_RANKS}/" "$dir/project/scripts/run_train_megatron.sh"
+            grep -q "export QWEN_DEEPGEMM_TRACE_RANKS=${DG_TRACE_RANKS}" "$dir/project/scripts/run_train_megatron.sh" || { echo "DG_TRACE_RANKS env did not apply" >&2; exit 2; }
+        fi
+        # DG_RECOMP=first (default) | all | none: rebuild the fc1 output in backward, trading one
+        # GEMM per layer call for half the resident MoE activations. The first pipeline stage is
+        # the memory-tight one (r261: step 1 passed, step 2 ran out of memory) and has spare time
+        # (18 layers against 30), so it recomputes; the last stage is the bottleneck and does not.
+        dg_recomp="${DG_RECOMP:-first}"
+        if [[ "$dg_recomp" == all || ( "$dg_recomp" == first && "$NODE_RANK" == 0 ) ]]; then
+            sed -i "s/^export QWEN_DEEPGEMM=1$/export QWEN_DEEPGEMM=1\nexport QWEN_DEEPGEMM_RECOMP_FC1=1/" "$dir/project/scripts/run_train_megatron.sh"
+            grep -q "export QWEN_DEEPGEMM_RECOMP_FC1=1" "$dir/project/scripts/run_train_megatron.sh" || { echo "DG_RECOMP env did not apply" >&2; exit 2; }
+        fi
         if [[ -n "${DG_MARGIN:-}" ]]; then
             sed -i "s/^export QWEN_DEEPGEMM=1$/export QWEN_DEEPGEMM=1\nexport QWEN_DEEPGEMM_CAP_MARGIN=${DG_MARGIN}/" "$dir/project/scripts/run_train_megatron.sh"
             grep -q "export QWEN_DEEPGEMM_CAP_MARGIN=${DG_MARGIN}" "$dir/project/scripts/run_train_megatron.sh" || { echo "DG_MARGIN env did not apply" >&2; exit 2; }
@@ -512,6 +535,12 @@ fi
             sed -i "s/^export PYTHONUNBUFFERED=1$/export PYTHONUNBUFFERED=1\nexport QWEN_FAULTHANDLER=1/" "$dir/project/scripts/run_train_megatron.sh"
         fi
         grep -q "QWEN_FAULTHANDLER=1" "$dir/project/scripts/run_train_megatron.sh" || { echo "FAULTHANDLER env did not apply" >&2; exit 2; }
+        # Dumps go to the trial directory on the NFS, not the container's /tmp: r257's stacks were
+        # lost with its container. dump_ranks.sh reads them from there.
+        if ! grep -q "export QWEN_FAULTHANDLER_DIR=" "$dir/project/scripts/run_train_megatron.sh"; then
+            sed -i "s/^export QWEN_FAULTHANDLER=1$/export QWEN_FAULTHANDLER=1\nexport QWEN_FAULTHANDLER_DIR=\/repro\/trials\/$TRIAL/" "$dir/project/scripts/run_train_megatron.sh"
+        fi
+        grep -q "export QWEN_FAULTHANDLER_DIR=/repro/trials/$TRIAL" "$dir/project/scripts/run_train_megatron.sh" || { echo "FAULTHANDLER_DIR env did not apply" >&2; exit 2; }
     fi
     # HOST_LEAD=1: measure whether the GPU is busy or idle while the host blocks in counts.cpu()
     # (qwen_host_lead.py). Diagnostic only.
