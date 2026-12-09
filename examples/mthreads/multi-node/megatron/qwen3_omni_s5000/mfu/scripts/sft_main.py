@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Register the S5000 callback and run Megatron full-parameter SFT."""
 import faulthandler
+from functools import wraps
 import os
 import signal
 import sys
@@ -81,6 +82,46 @@ def _cap_stdio():
     sys.stderr = _BoundedLine(sys.stderr)
 
 
+class _ContinuousBatchSampler:
+    def __init__(self, sampler):
+        self.sampler = sampler
+
+    def __len__(self):
+        return len(self.sampler)
+
+    def __iter__(self):
+        while True:
+            batches = iter(self.sampler)
+            try:
+                next_batch = next(batches)
+            except StopIteration as exc:
+                raise RuntimeError("The training sampler has no complete microbatch") from exc
+            yield next_batch
+            yield from batches
+
+
+def _enable_continuous_batch_prefetch():
+    if os.environ.get("QWEN_CONTINUOUS_BATCH_PREFETCH") != "1":
+        return
+    from swift.megatron.trainers.base import BaseMegatronTrainer
+    from swift.megatron.trainers.batch_sampler import MegatronPretrainingRandomSampler
+
+    original = BaseMegatronTrainer._create_dataloader
+
+    @wraps(original)
+    def create_dataloader(self, dataset, batch_sampler):
+        args = self.args
+        if (isinstance(batch_sampler, MegatronPretrainingRandomSampler) and args.train_iters
+                and not args.num_train_epochs and args.rlhf_type is None and args.dataloader_num_workers > 0
+                and args.dataloader_persistent_workers):
+            # Keep the original sampler's sample order, epoch seed, and resume offset.
+            batch_sampler = _ContinuousBatchSampler(batch_sampler)
+            print(f"QWEN_CONTINUOUS_BATCH_PREFETCH rank={os.environ.get('RANK', '?')} active", flush=True)
+        return original(self, dataset, batch_sampler)
+
+    BaseMegatronTrainer._create_dataloader = create_dataloader
+
+
 def _enable_profiler():
     import s5000_profiler_callback  # noqa: F401
 
@@ -110,6 +151,7 @@ def main():
     install_gloo_p2p()
     install_no_core_attn_recompute()
     install_skip_rank1()
+    _enable_continuous_batch_prefetch()
     _enable_profiler()
     _cap_stdio()
     sys.argv[0] = "megatron-sft"
