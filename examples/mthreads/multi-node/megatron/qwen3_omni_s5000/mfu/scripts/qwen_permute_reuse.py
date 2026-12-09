@@ -21,15 +21,7 @@ def dispatch_with_probs(dispatcher, hidden_states, probs, permute, use_fused):
     dispatcher.hidden_shape_before_permute = hidden_states.shape
     dispatcher.local_map = local_expert_columns(dispatcher, dispatcher.routing_map)
     local_probs = local_expert_columns(dispatcher, probs)
-    mate_batch = getattr(dispatcher, "_qwen_mate_batch", None)
-    if mate_batch is not None and mate_batch.reverse:
-        dispatcher.local_map = dispatcher.local_map.flip(1)
-        local_probs = local_probs.flip(1)
-    if mate_batch is None:
-        counts = dispatcher.local_map.sum(dim=0).cpu()
-    else:
-        mate_batch.device_counts = dispatcher.local_map.sum(dim=0, dtype=torch.int32)
-        counts = mate_batch.device_counts.cpu().long()
+    counts = dispatcher.local_map.sum(dim=0).cpu()
     count = counts.sum().item()
     dispatcher.s5000_fused_mapping = use_fused and count > 0
     hidden, local_probs, mapping, _, _ = permute(

@@ -174,6 +174,12 @@ def main():
             f"QWEN_PERMUTE_PREFIX rank={os.environ['RANK']} counts={dict(prefix_counts)}", flush=True
         ))
     install_permute_reuse(fused=True)
+    mate_wgrad = os.environ.get("QWEN_MATE_WGRAD") == "1"
+    mate_dgrad = os.environ.get("QWEN_MATE_DGRAD") == "1"
+    if mate_wgrad or mate_dgrad:
+        from qwen_mate_wgrad import install as install_mate_gradients
+
+        install_mate_gradients(wgrad=mate_wgrad, dgrad=mate_dgrad)
     install_tcp_p2p()
     install_gloo_p2p()
     install_windowed_moe()
