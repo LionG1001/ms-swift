@@ -1,6 +1,6 @@
 # Qwen3-Omni-30B-A3B on two S5000 nodes
 
-The default recipe trains the language and audio parameters in BF16, with the vision tower and aligner frozen. It uses a fixed 8192-token audio SFT fixture, global batch size 512, microbatch size 2, EP4, and two pipeline stages with 18 and 30 decoder layers. See the [delivery guide](docs/交付指南.md) for the setup, measurement window, and optimization commits.
+The default recipe trains the language and audio parameters in BF16, with the vision tower and aligner frozen. It uses a fixed 8192-token audio SFT fixture, global batch size 512, microbatch size 2, EP4, and two pipeline stages with 18 and 30 decoder layers.
 
 ## Prepare the hosts
 
@@ -21,9 +21,9 @@ Each pipeline GPU pair uses its own two-rank MCCL RoCE group for activations and
 
 The launcher prints the controller log directory and the shared training directory. Check both node exit codes, then read `project/logs/` and `project/results/` under the shared trial directory. Interrupting the launcher requests a stop for this trial’s containers.
 
-## 中文交付
+## 中文启动
 
-[交付指南](docs/交付指南.md)包含共享目录、音频数据生成、双机一键启动、验收结果及带说明的优化提交索引。默认从控制端执行 `bash launch_hosts.sh hosts`，使用脚本中的固定配方。
+按 rank 0、rank 1 的顺序把两个宿主机地址写入 `hosts`，每行使用 `HOST slots=8`。从控制端执行 `bash launch_hosts.sh hosts`，使用脚本中的固定配方。
 
 ## Local checks
 
