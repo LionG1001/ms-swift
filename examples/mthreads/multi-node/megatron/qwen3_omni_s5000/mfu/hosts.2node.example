@@ -1,0 +1,3 @@
+# Use addresses reachable from the control host and from both training hosts.
+192.0.2.10 slots=8
+192.0.2.11 slots=8

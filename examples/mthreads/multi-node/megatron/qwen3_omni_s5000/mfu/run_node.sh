@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Start the same named PP2 benchmark on each worker, rank 1 before rank 0.
 set -euo pipefail
+[[ $# == 0 || ( $# == 1 && $1 == --check ) ]] || { echo 'Usage: bash run_node.sh [--check]' >&2; exit 2; }
 package=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 source "$package/configs/recipe.sh"
 : "${WORK:?Set the shared work directory}" "${TRIAL:?Set a unique trial name}"
@@ -47,11 +48,23 @@ if [[ -n "${AUDIO_DEPS_DIR:-}" ]]; then
     [[ "$AUDIO_DEPS_DIR" == /* && -d "$AUDIO_DEPS_DIR" && "$AUDIO_DEPS_DIR" != *:* ]]
     extra+=(-v "$AUDIO_DEPS_DIR:/audio-deps:ro")
 fi
+if [[ ${1:-} == --check ]]; then
+    docker image inspect "$IMAGE" >/dev/null
+    IFS=, read -r -a pairs <<< "$QWEN_ROCE_RAILS"
+    for rail in "${pairs[@]}"; do
+        gid_file="/sys/class/infiniband/${rail%@*}/ports/1/gid_attrs/ndevs/3"
+        if [[ ! -r $gid_file ]] || [[ "$(cat "$gid_file")" != "${rail#*@}" ]]; then
+            printf 'GID 3 of rail %s does not use the configured interface\n' "$rail" >&2
+            exit 2
+        fi
+    done
+    exit 0
+fi
 export MASTER_ADDR NODE_RANK TRIAL
 for key in "${recipe_keys[@]}"; do
     extra+=(--env "$key")
 done
-exec docker run --pull=never --detach --name "$name" \
+exec docker run --pull=never --detach --name "$name" --label "com.mthreads.omni.trial=$TRIAL" \
     --runtime=mthreads --network=host --shm-size=16g --ulimit memlock=-1 \
     --security-opt seccomp=unconfined --tmpfs /tmp:rw,exec,nosuid,size=4g,mode=1777 \
     --env TRIAL --env NODE_RANK --env MASTER_ADDR --env "MASTER_PORT=$port" \
