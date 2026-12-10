@@ -155,12 +155,11 @@ def main():
     _configure_runtime()
     import patch_megatron_logits
     from qwen_cpu_pin import install as install_cpu_pin
-    from qwen_gloo_p2p import install as install_gloo_p2p
     from qwen_layernorm_checkpoint import install as install_layernorm_checkpoint
     from qwen_no_core_attn_recompute import install as install_no_core_attn_recompute
     from qwen_permute_reuse import install as install_permute_reuse
+    from qwen_roce_p2p import install as install_roce_p2p
     from qwen_skip_rank1 import install as install_skip_rank1
-    from qwen_tcp_p2p import install as install_tcp_p2p
     from qwen_windowed_moe import install as install_windowed_moe
 
     from swift.megatron.pipelines.train.sft import megatron_sft_main
@@ -186,8 +185,7 @@ def main():
 
         install_mate_gradients(wgrad=mate_wgrad, dgrad=mate_dgrad)
     install_cpu_pin()
-    install_tcp_p2p()
-    install_gloo_p2p()
+    install_roce_p2p()
     install_windowed_moe()
     install_no_core_attn_recompute()
     install_skip_rank1()

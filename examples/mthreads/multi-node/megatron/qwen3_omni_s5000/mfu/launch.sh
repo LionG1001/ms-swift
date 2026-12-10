@@ -4,6 +4,11 @@ package=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 source "$package/configs/recipe.sh"
 : "${TRIAL:?}" "${NODE_RANK:?}" "${MASTER_ADDR:?}" "${MASTER_PORT:?}"
 [[ "$TRIAL" =~ ^[a-zA-Z0-9_-]+$ && "$NODE_RANK" =~ ^[01]$ ]]
+if [[ ! "$MASTER_PORT" =~ ^[1-9][0-9]{0,4}$ ]] || (( MASTER_PORT > 65200 )); then
+    printf '%s\n' 'Expected MASTER_PORT in 1..65200.' >&2
+    exit 2
+fi
+require_roce_rails
 [[ "$STEPS" =~ ^[1-9][0-9]*$ && "$PROFILE" =~ ^[01]$ && "$DEVICE_TFLOPS" =~ ^[1-9][0-9]*$ ]]
 [[ "$MICRO_BATCH" =~ ^[12]$ && "$GLOBAL_BATCH" =~ ^[1-9][0-9]*$ ]] && (( GLOBAL_BATCH % (8 * MICRO_BATCH) == 0 ))
 [[ "$QWEN_FIRST_STAGE_LAYERS" =~ ^[1-4]?[0-9]$ && "$QWEN_LAST_STAGE_LAYERS" =~ ^[1-4]?[0-9]$ ]] &&
@@ -24,14 +29,10 @@ settings() {
     printf 'model_index_sha256=%s\n' "$(sha256sum < "$MODEL/model.safetensors.index.json" | cut -d ' ' -f 1)"
     printf 'fixture_manifest_sha256=%s\n' "$(sha256sum < "$DATA_MANIFEST" | cut -d ' ' -f 1)"
     printf 'fixture_rows_sha256=%s\n' "$(sha256sum < "$DATA" | cut -d ' ' -f 1)"
-    if [[ -n "$QWEN_ROCE_RAILS" ]]; then
-        printf '%s\n' 'pipeline_transport=roce'
-    else
-        printf '%s\n' 'pipeline_transport=tcp'
-    fi
+    printf '%s\n' 'pipeline_transport=roce'
     for name in "${recipe_keys[@]}"; do
         case "$name" in
-            QWEN_TCP_IFNAME|MCCL_SOCKET_IFNAME|QWEN_ROCE_RAILS) continue ;;
+            MCCL_SOCKET_IFNAME|QWEN_ROCE_BOOTSTRAP_IFNAME|QWEN_ROCE_RAILS) continue ;;
         esac
         printf '%s=%s\n' "$name" "${!name}"
     done
@@ -71,7 +72,9 @@ export NNODES=2 NPROC_PER_NODE=8 PP=2 S5000_EP=4
 export RUN_ID="$TRIAL" TRAIN_ITERS="$STEPS" S5000_PROFILE="$PROFILE"
 export QWEN_MICROBATCHES_PER_STEP=$(( GLOBAL_BATCH / (8 * MICRO_BATCH) ))
 export SFT_QWEN_DISPATCHER=allgather EXP_AVG_DTYPE=bf16 EXP_AVG_SQ_DTYPE=bf16
-export NCCL_SOCKET_IFNAME="$MCCL_SOCKET_IFNAME"
+# Only the separate two-rank PP workers enable IB. The large training
+# communicator uses the verified intra-node MCCL configuration.
+export MCCL_IB_DISABLE=1 NCCL_IB_DISABLE=1 NCCL_SOCKET_IFNAME="$MCCL_SOCKET_IFNAME"
 read -r S5000_SEQ_LEN S5000_AUDIO_TOKENS S5000_AUDIO_FRAMES S5000_SUPERVISED_TOKENS < <(
     python - "$DATA_MANIFEST" <<'PY'
 import json

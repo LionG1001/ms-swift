@@ -10,7 +10,11 @@ port=${PORT:-29870}
 limit=${RUN_TIMEOUT_SECONDS:-2400}
 [[ "$TRIAL" =~ ^[a-zA-Z0-9_-]+$ && "$NODE_RANK" =~ ^[01]$ ]]
 [[ "$MASTER_ADDR" =~ ^[a-zA-Z0-9.-]+$ && "$MASTER_ADDR" != 127.* && "$MASTER_ADDR" != localhost ]]
-[[ "$port" =~ ^[1-9][0-9]{0,4}$ && "$limit" =~ ^[1-9][0-9]*$ ]] && (( port <= 65200 ))
+if [[ ! "$port" =~ ^[1-9][0-9]{0,4}$ || ! "$limit" =~ ^[1-9][0-9]*$ ]] || (( port > 65200 )); then
+    printf '%s\n' 'Expected PORT in 1..65200 and a positive RUN_TIMEOUT_SECONDS.' >&2
+    exit 2
+fi
+require_roce_rails
 for path in "$WORK" "$MODEL_DIR" "$DATA_DIR"; do
     [[ "$path" == /* && -d "$path" && "$path" != *:* ]] || {
         printf 'Expected an existing absolute mount path: %s\n' "$path" >&2
@@ -30,8 +34,7 @@ fi
 listeners=$(ss -ltnH)
 if awk -v port="$port" '
     { sub(/^.*:/, "", $4); current = $4 + 0 }
-    current == port || (current >= port + 200 && current < port + 208) ||
-        (current >= port + 300 && current < port + 308) { busy = 1 }
+    current == port || (current >= port + 300 && current < port + 308) { busy = 1 }
     END { exit !busy }
 ' <<< "$listeners"; then
     printf 'Rendezvous or pipeline transport ports are already in use\n' >&2
@@ -39,15 +42,7 @@ if awk -v port="$port" '
 fi
 # Docker allocates the unique name atomically and rejects duplicate starts.
 name="qwen-omni-$TRIAL-n$NODE_RANK"
-extra=()
-if [[ -n "$QWEN_ROCE_RAILS" ]]; then
-    [[ "$QWEN_GLOO_P2P" == 1 && -d /dev/infiniband ]]
-    [[ "$QWEN_ROCE_RAILS" =~ ^([[:alnum:]_.-]+@[[:alnum:]_.-]+,){7}[[:alnum:]_.-]+@[[:alnum:]_.-]+$ ]] || {
-        printf '%s\n' 'QWEN_ROCE_RAILS requires eight local hca@interface entries.' >&2
-        exit 2
-    }
-    extra+=(--device=/dev/infiniband:/dev/infiniband --env MCCL_IB_DISABLE=1 --env NCCL_IB_DISABLE=1)
-fi
+extra=(--device=/dev/infiniband:/dev/infiniband)
 if [[ -n "${AUDIO_DEPS_DIR:-}" ]]; then
     [[ "$AUDIO_DEPS_DIR" == /* && -d "$AUDIO_DEPS_DIR" && "$AUDIO_DEPS_DIR" != *:* ]]
     extra+=(-v "$AUDIO_DEPS_DIR:/audio-deps:ro")

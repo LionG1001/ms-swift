@@ -67,9 +67,11 @@ class _Lane:
         worker_env['MCCL_IB_ROCE_VERSION_NUM'] = '2'
         worker_env['MCCL_DEBUG'] = 'INFO'
         worker_env['MCCL_DEBUG_SUBSYS'] = 'INIT,NET'
+        bootstrap = os.environ.get('QWEN_ROCE_BOOTSTRAP_IFNAME') or interface
         for prefix in ('MCCL', 'NCCL'):
-            worker_env[f"{prefix}_IB_HCA"] = f"{hca}:1"
-            worker_env[f"{prefix}_SOCKET_IFNAME"] = interface
+            worker_env[f"{prefix}_NET"] = 'IB'
+            worker_env[f"{prefix}_IB_HCA"] = f"={hca}:1"
+            worker_env[f"{prefix}_SOCKET_IFNAME"] = bootstrap
             worker_env[f"{prefix}_IB_DISABLE"] = '0'
             worker_env[f"{prefix}_IB_GID_INDEX"] = '3'
 
@@ -155,6 +157,47 @@ def exchange(tensor_send_prev, tensor_recv_prev, tensor_send_next, tensor_recv_n
         port = int(os.environ['MASTER_PORT']) + 300
         _lane = _Lane(rails, port, rank, local_rank)
     _lane.exchange(send, recv)
+
+
+def _batched_p2p_ops(
+    *,
+    tensor_send_prev,
+    tensor_recv_prev,
+    tensor_send_next,
+    tensor_recv_next,
+    group,
+    prev_pipeline_rank,
+    next_pipeline_rank,
+):
+    exchange(tensor_send_prev, tensor_recv_prev, tensor_send_next, tensor_recv_next)
+    return []
+
+
+def _unbatched_p2p_ops(**kwargs):
+    raise RuntimeError('This PP2 recipe requires Megatron batch_p2p_comm with overlap_p2p_comm disabled')
+
+
+def install():
+    from megatron.core.pipeline_parallel import p2p_communication
+
+    import swift.megatron.init as swift_init
+
+    if getattr(p2p_communication, '_omni_pp2_installed', False):
+        return
+    original_swift_patch = swift_init._patch__batched_p2p_ops
+
+    def patch_batched_p2p():
+        # Swift replaces this hook during initialization to use the world group.
+        original_swift_patch()
+        p2p_communication._batched_p2p_ops = _batched_p2p_ops
+
+    swift_init._patch__batched_p2p_ops = patch_batched_p2p
+    p2p_communication._batched_p2p_ops = _batched_p2p_ops
+    p2p_communication._p2p_buf_ops = _batched_p2p_ops
+    p2p_communication._p2p_ops = _unbatched_p2p_ops
+    p2p_communication._omni_pp2_installed = True
+    if os.environ.get('RANK', '0') == '0':
+        print('QWEN_PP2: batched tensors via MCCL RoCE', flush=True)
 
 
 if __name__ == '__main__':

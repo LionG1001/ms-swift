@@ -42,6 +42,7 @@ class RecipeTests(unittest.TestCase):
             'MASTER_ADDR': '192.0.2.1',
             'NODE_RANK': '0',
             'IMAGE': 'local/test-image',
+            'QWEN_ROCE_RAILS': ','.join(f'mlx5_{index}@eth{index}' for index in range(8)),
             'TEST_ARGUMENTS': str(self.exec_file),
             'QWEN_ROOT': str(self.root),
         }
@@ -70,6 +71,7 @@ import os
 import sys
 from pathlib import Path
 details = {"arguments": sys.argv[1:], "mfu": os.environ["DEVICE_TFLOPS"],
+           "mccl_ib_disable": os.environ["MCCL_IB_DISABLE"],
            "microbatches_per_step": os.environ["QWEN_MICROBATCHES_PER_STEP"]}
 Path(os.environ["TEST_ARGUMENTS"]).write_text(json.dumps(details))
 """)
@@ -106,13 +108,15 @@ exec /usr/bin/python3 "$@"
         self.assertEqual(args[:2], ['run', '--pull=never'])
         self.assertEqual(details['micro_batch'], '1')
         self.assertIn('MASTER_PORT=30125', args)
+        self.assertIn('--device=/dev/infiniband:/dev/infiniband', args)
+        self.assertIn('QWEN_ROCE_RAILS', args)
         self.assertIn(f"{self.model}:/repro/models/Qwen3-Omni-30B-A3B-Instruct:ro", args)
         self.assertIn(f"{self.fixture}:/repro/fixtures/qwen:ro", args)
         self.assertIn(f"{PACKAGE}:/opt/qwen-omni-mfu:ro", args)
         self.assertIn('QWEN_MROPE', args)
 
     def test_host_refuses_existing_trial_and_reserved_ports(self):
-        self.write_program('ss', "#!/bin/sh\nprintf 'LISTEN 0 128 0.0.0.0:30070 0.0.0.0:*\\n'\n")
+        self.write_program('ss', "#!/bin/sh\nprintf 'LISTEN 0 128 0.0.0.0:30170 0.0.0.0:*\\n'\n")
         port = self.run_script('run_node.sh')
         self.assertEqual(port.returncode, 5, port.stderr)
         self.assertFalse(self.exec_file.exists())
@@ -127,6 +131,16 @@ exec /usr/bin/python3 "$@"
         result = self.run_script('run_node.sh')
         self.assertEqual(result.returncode, 4, result.stderr)
         self.assertFalse(self.exec_file.exists())
+
+    def test_entry_points_require_roce_rails(self):
+        for entry in ('run_node.sh', 'launch.sh'):
+            for rails in ('', 'mlx5_0@eth0'):
+                with self.subTest(entry=entry, rails=rails):
+                    result = self.run_script(entry, MASTER_PORT='29870', QWEN_ROCE_RAILS=rails)
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    self.assertIn('QWEN_ROCE_RAILS requires eight', result.stderr)
+        self.assertFalse(self.exec_file.exists())
+        self.assertFalse((self.root / 'trials').exists())
 
     def test_rank_zero_stages_once_and_uses_r74_training_arguments(self):
         result = self.run_script('launch.sh', MASTER_PORT='29870')
@@ -147,10 +161,14 @@ exec /usr/bin/python3 "$@"
             self.assertEqual(args.count(option), 1)
             self.assertEqual(args[args.index(option) + 1], expected)
         self.assertEqual(details['mfu'], '500')
+        self.assertEqual(details['mccl_ib_disable'], '1')
         self.assertEqual(details['microbatches_per_step'], '32')
         root = self.root / 'trials/local_smoke'
         self.assertTrue((root / 'source.sha256').is_file())
         self.assertFalse((root / 'source.sha256.pending').exists())
+        self.assertIn('pipeline_transport=roce\n', (root / 'trial.env').read_text())
+        self.assertFalse((root / 'project/scripts/qwen_tcp_p2p.py').exists())
+        self.assertFalse((root / 'project/scripts/qwen_gloo_p2p.py').exists())
         self.assertNotEqual(self.run_script('launch.sh', MASTER_PORT='29870').returncode, 0)
 
     def test_rank_one_checks_settings_inputs_and_staged_sources(self):

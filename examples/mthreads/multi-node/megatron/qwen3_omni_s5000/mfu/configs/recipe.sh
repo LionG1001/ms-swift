@@ -23,11 +23,9 @@ recipe_defaults=(
     QWEN_HEAD_EXPERT_RECOMPUTE_LAYERS=3
     QWEN_FIRST_STAGE_LAYERS=18
     QWEN_LAST_STAGE_LAYERS=30
-    QWEN_GLOO_P2P=1
-    QWEN_TCP_ASYNC=1
     QWEN_CPU_PIN=1
-    QWEN_TCP_IFNAME=bond0
     QWEN_ROCE_RAILS=
+    QWEN_ROCE_BOOTSTRAP_IFNAME=
     QWEN_SKIP_RANK1_SYNC=1
     QWEN_EXPERT_PLACEMENT=1
     QWEN_PERMUTE_PREFIX=1
@@ -57,3 +55,10 @@ for setting in "${recipe_defaults[@]}"; do
     recipe_keys+=("$key")
 done
 unset key setting recipe_defaults
+
+require_roce_rails() {
+    if [[ ! "$QWEN_ROCE_RAILS" =~ ^([[:alnum:]_.-]+@[[:alnum:]_.-]+,){7}[[:alnum:]_.-]+@[[:alnum:]_.-]+$ ]]; then
+        printf '%s\n' 'QWEN_ROCE_RAILS requires eight local hca@interface entries in GPU order.' >&2
+        return 2
+    fi
+}
