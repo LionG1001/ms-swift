@@ -65,8 +65,8 @@ class _Lane:
         # Only the worker exports these dedicated IPC buffers.
         worker_env['PYTORCH_MUSA_ALLOC_CONF'] = 'expandable_segments:False'
         worker_env['MCCL_IB_ROCE_VERSION_NUM'] = '2'
-        worker_env['MCCL_DEBUG'] = 'INFO'
-        worker_env['MCCL_DEBUG_SUBSYS'] = 'INIT,NET'
+        worker_env.setdefault('MCCL_DEBUG', 'WARN')
+        worker_env.setdefault('MCCL_DEBUG_SUBSYS', 'INIT,NET')
         for prefix in ('MCCL', 'NCCL'):
             worker_env[f"{prefix}_IB_HCA"] = f"{hca}:1"
             worker_env[f"{prefix}_SOCKET_IFNAME"] = interface
