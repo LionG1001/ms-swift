@@ -4,7 +4,7 @@
 if [[ -n ${KUBERNETES_SERVICE_HOST:-} ]]; then : "${LAUNCH_BACKEND:=pod}"; fi
 LAUNCH_BACKEND=${LAUNCH_BACKEND:-docker}
 case "$LAUNCH_BACKEND" in
-    pod) : "${WORK:=$package}" ;;
+    pod) : "${WORK:=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)}" ;;
     docker) : "${WORK:=/mnt/shared/qwen-omni}" ;;
     *) printf 'Unknown LAUNCH_BACKEND: %s\n' "$LAUNCH_BACKEND" >&2; exit 2 ;;
 esac
