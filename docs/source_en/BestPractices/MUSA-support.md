@@ -230,3 +230,7 @@ swift export \
     --adapters output/Qwen3.5-4B-lora/vx-xxx/checkpoint-xxx \
     --merge_lora true
 ```
+
+## Two-node Qwen3-Omni training
+
+Edit `hostfile` in the shared example directory, then run `bash launch_hosts.sh hostfile` from a prepared training-suite Pod or a Docker host controller. [Setup and preflight](../../../examples/mthreads/multi-node/megatron/qwen3_omni_s5000/mfu/README.md)

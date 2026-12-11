@@ -1,0 +1,76 @@
+"""Compact the local 32-expert TE row map while preserving expert-column order."""
+import torch
+import triton
+import triton.language as tl
+from transformer_engine.pytorch.constants import TE_DType
+import transformer_engine_torch as tex
+
+
+@triton.jit
+def _block_counts(mask, counts, tokens, blocks, TILE: tl.constexpr):
+    block = tl.program_id(0)
+    rows = block * TILE + tl.arange(0, TILE)
+    expert = tl.program_id(1)
+    selected = tl.load(mask + rows * 32 + expert, rows < tokens, 0)
+    tl.store(counts + expert * blocks + block, tl.sum(selected.to(tl.int32), 0))
+
+
+@triton.jit
+def _compact(mask, probabilities, offsets, mapping, packed_probs, tokens, blocks, TILE: tl.constexpr):
+    block = tl.program_id(0)
+    rows = block * TILE + tl.arange(0, TILE)
+    experts = tl.arange(0, 32)
+    pos = rows[:, None] * 32 + experts[None, :]
+    selected = tl.load(mask + pos, rows[:, None] < tokens, 0)
+    flags = selected.to(tl.int32)
+    prior = experts * blocks + block - 1
+    first = tl.load(offsets + prior, prior >= 0, 0)
+    destination = first[None, :] + tl.cumsum(flags, 0) - 1
+    slot = tl.cumsum(flags, 1) - 1
+    target = rows[:, None] * 8 + slot
+    tl.store(mapping + target, destination.to(tl.int64), selected)
+    p = tl.load(probabilities + pos, selected, 0)
+    tl.store(packed_probs + target, p, selected)
+
+
+@triton.jit
+def _unpack_grad(mask, compact, dense, tokens, TILE: tl.constexpr):
+    rows = tl.program_id(0) * TILE + tl.arange(0, TILE)
+    experts = tl.arange(0, 32)
+    pos = rows[:, None] * 32 + experts[None, :]
+    valid = rows[:, None] < tokens
+    selected = tl.load(mask + pos, valid, 0)
+    slot = tl.cumsum(selected.to(tl.int32), 1) - 1
+    values = tl.load(compact + rows[:, None] * 8 + slot, selected, 0)
+    tl.store(dense + pos, values, valid)
+
+
+class CompactDispatch(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, mask, probs, routed_rows):
+        tokens, width = x.shape
+        tile = 64
+        blocks = triton.cdiv(tokens, tile)
+        counts = torch.empty((32, blocks), device=x.device, dtype=torch.int32)
+        _block_counts[(blocks, 32)](mask, counts, tokens, blocks, tile)
+        prefix = torch.cumsum(counts.flatten(), dim=0, dtype=torch.int32)
+        mapping = torch.full((tokens, 8), -1, device=x.device, dtype=torch.int64)
+        packed_probs = torch.empty((tokens, 8), device=x.device, dtype=probs.dtype)
+        _compact[(blocks,)](mask, probs, prefix, mapping, packed_probs, tokens, blocks, tile)
+        y, p = tex.moe_permute_mask(TE_DType[x.dtype], x, mapping, packed_probs, tokens, 8, routed_rows, width)
+        transpose = mapping.T.contiguous()
+        ctx.mark_non_differentiable(transpose)
+        ctx.save_for_backward(transpose, mask)
+        return y, transpose, p
+
+    @staticmethod
+    def backward(ctx, dy, _index_grad, dp):
+        mapping, mask = ctx.saved_tensors
+        tokens, _ = mask.shape
+        empty = torch.empty(0)
+        dx, compact = tex.moe_unpermute_mask(TE_DType[dy.dtype], dy.contiguous(), mapping, empty, dp.contiguous(),
+                                             tokens, 8, dy.size(1), empty)
+        dense = torch.empty(mask.shape, device=dp.device, dtype=dp.dtype)
+        _unpack_grad[(triton.cdiv(tokens, 64),)](mask, compact, dense, tokens, 64)
+        return dx, None, dense, None
+
