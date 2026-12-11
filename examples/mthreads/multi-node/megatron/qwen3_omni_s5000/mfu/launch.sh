@@ -14,8 +14,9 @@ fi
 
 root="${QWEN_ROOT:-/repro}"
 run="$root/trials/$TRIAL"
-export MODEL="$root/models/Qwen3-Omni-30B-A3B-Instruct"
-export DATA="$root/fixtures/qwen/train.jsonl" DATA_MANIFEST="$root/fixtures/qwen/manifest.json"
+export MODEL="${MODEL_DIR:-$root/models/Qwen3-Omni-30B-A3B-Instruct}"
+fixture=${DATA_DIR:-$root/fixtures/qwen}
+export DATA="$fixture/train.jsonl" DATA_MANIFEST="$fixture/manifest.json"
 for path in "$MODEL/model.safetensors.index.json" "$DATA" "$DATA_MANIFEST"; do
     [[ -s "$path" ]] || { printf 'Missing input: %s\n' "$path" >&2; exit 2; }
 done
@@ -59,7 +60,7 @@ else
 fi
 (cd "$run/project" && sha256sum -c --quiet "$run/source.sha256")
 
-export PYTHONPATH="$run/project/deps:/audio-deps:${PYTHONPATH:-}"
+export PYTHONPATH="$run/project/deps:${AUDIO_DEPS_DIR:-/audio-deps}:${PYTHONPATH:-}"
 export PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 OMP_NUM_THREADS=2
 export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
 export HF_HOME="$run/cache/node$NODE_RANK"

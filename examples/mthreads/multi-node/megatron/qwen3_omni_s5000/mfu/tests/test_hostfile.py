@@ -106,6 +106,31 @@ class HostfileTests(unittest.TestCase):
             self.assertEqual(settings['WORK'], self.settings['WORK'])
         self.assertEqual(starts[0]['settings']['TRIAL'], starts[1]['settings']['TRIAL'])
 
+    def test_pod_hostfile_and_preflight_gate(self):
+        self.hostfile.write_text('192.0.2.11\n192.0.2.10 slots=8\n')
+        mpi = self.root / 'mpirun'
+        mpi.write_text("""#!/usr/bin/env python3
+import json
+import os
+import sys
+from pathlib import Path
+args = sys.argv
+hostfile = Path(args[args.index('--hostfile') + 1])
+with open(os.environ['CALLS'], 'a') as stream:
+    print(json.dumps([hostfile.read_text(), args[-1], os.environ['MASTER_ADDR'], os.environ['STEPS']]), file=stream)
+sys.exit(4 if os.environ.get('BUSY') and args[-1] == '--pod-check' else 0)
+""")
+        mpi.chmod(0o755)
+        result = self.launch(KUBERNETES_SERVICE_HOST='127.0.0.1', BUSY='1')
+        self.assertEqual(result.returncode, 4, result.stderr)
+        result = self.launch(LAUNCH_BACKEND='pod')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = self.calls()
+        self.assertEqual([c[1] for c in calls], ['--pod-check', '--pod-check', '--pod-run'])
+        for hosts, _, master, steps in calls:
+            self.assertEqual(hosts, '192.0.2.11 slots=1\n192.0.2.10 slots=1\n')
+            self.assertEqual((master, steps), ('192.0.2.11', '100'))
+
     def test_failure_requests_stop_for_this_trial(self):
         result = self.launch(FAIL_RANK_ONE='1')
         self.assertNotEqual(result.returncode, 0)

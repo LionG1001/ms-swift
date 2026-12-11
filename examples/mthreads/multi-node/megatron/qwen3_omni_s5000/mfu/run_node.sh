@@ -1,8 +1,14 @@
 #!/usr/bin/env bash
 # Start the same named PP2 benchmark on each worker, rank 1 before rank 0.
 set -euo pipefail
-[[ $# == 0 || ( $# == 1 && $1 == --check ) ]] || { echo 'Usage: bash run_node.sh [--check]' >&2; exit 2; }
+[[ $# == 0 || ( $# == 1 && $1 =~ ^--(check|pod-check|pod-run)$ ) ]] || { echo 'Usage: bash run_node.sh [--check|--pod-check|--pod-run]' >&2; exit 2; }
 package=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+if [[ ${1:-} == --pod-* ]]; then
+    export NODE_RANK=${OMPI_COMM_WORLD_RANK:?}
+    rails=( "${QWEN_ROCE_RAILS_NODE0:?}" "${QWEN_ROCE_RAILS_NODE1:?}" )
+    [[ $NODE_RANK == 0 || $NODE_RANK == 1 ]]
+    export QWEN_ROCE_RAILS=${rails[NODE_RANK]}
+fi
 source "$package/configs/recipe.sh"
 : "${WORK:?Set the shared work directory}" "${TRIAL:?Set a unique trial name}"
 : "${MODEL_DIR:?Set the local model directory}" "${DATA_DIR:?Set the prepared fixture directory}"
@@ -12,6 +18,12 @@ limit=${RUN_TIMEOUT_SECONDS:-2400}
 [[ "$TRIAL" =~ ^[a-zA-Z0-9_-]+$ && "$NODE_RANK" =~ ^[01]$ ]]
 [[ "$MASTER_ADDR" =~ ^[a-zA-Z0-9.-]+$ && "$MASTER_ADDR" != 127.* && "$MASTER_ADDR" != localhost ]]
 [[ "$port" =~ ^[1-9][0-9]{0,4}$ && "$limit" =~ ^[1-9][0-9]*$ ]] && (( port <= 65200 ))
+if [[ ${1:-} == --pod-run ]]; then
+    export QWEN_ROOT="$WORK" MASTER_PORT="$port" MCCL_IB_DISABLE=1 NCCL_IB_DISABLE=1
+    # The training launcher creates its own distributed world.
+    for key in ${!OMPI_@} ${!PMIX_@} ${!PRTE_@}; do unset "$key"; done
+    exec bash "$package/launch.sh"
+fi
 for path in "$WORK" "$MODEL_DIR" "$DATA_DIR"; do
     [[ "$path" == /* && -d "$path" && "$path" != *:* ]] || {
         printf 'Expected an existing absolute mount path: %s\n' "$path" >&2
@@ -22,10 +34,11 @@ done
 [[ -s "$MODEL_DIR/model.safetensors.index.json" && -s "$DATA_DIR/train.jsonl" && -s "$DATA_DIR/manifest.json" ]]
 if ! mthreads-gmi | awk '
     $1 ~ /^[0-7]$/ && $2 == "MTT" && $3 == "S5000" && $NF ~ /^0MiB\(/ { idle[$1] = 1 }
+    $1 ~ /^[0-7]$/ && $2 == "X10000" && /[[:space:]]0%[[:space:]]+[0-3]MiB\(81920MiB\)[[:space:]]*$/ { idle[$1] = 1 }
     /No running processes found/ { empty = 1 }
     END { exit !(length(idle) == 8 && empty) }
 '; then
-    printf 'Expected eight idle S5000 devices on rank %s\n' "$NODE_RANK" >&2
+    printf 'Expected eight idle S5000 devices or eight idle X10000 devices on rank %s\n' "$NODE_RANK" >&2
     exit 4
 fi
 listeners=$(ss -ltnH)
@@ -53,8 +66,13 @@ if [[ -n "${AUDIO_DEPS_DIR:-}" ]]; then
     [[ "$AUDIO_DEPS_DIR" == /* && -d "$AUDIO_DEPS_DIR" && "$AUDIO_DEPS_DIR" != *:* ]]
     extra+=(-v "$AUDIO_DEPS_DIR:/audio-deps:ro")
 fi
-if [[ ${1:-} == --check ]]; then
-    docker image inspect "$IMAGE" >/dev/null
+if [[ ${1:-} == --check || ${1:-} == --pod-check ]]; then
+    if [[ $1 == --check ]]; then
+        docker image inspect "$IMAGE" >/dev/null
+    else
+        [[ -d "$WORK/launches/$TRIAL" ]] || { echo "Missing shared trial directory on rank $NODE_RANK" >&2; exit 2; }
+        command -v torchrun >/dev/null
+    fi
     IFS=, read -r -a pairs <<< "$QWEN_ROCE_RAILS"
     for rail in "${pairs[@]}"; do
         gid_file="/sys/class/infiniband/${rail%@*}/ports/1/gid_attrs/ndevs/3"

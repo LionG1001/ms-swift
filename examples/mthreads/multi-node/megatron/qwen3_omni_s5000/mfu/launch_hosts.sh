@@ -19,12 +19,12 @@ source "$package/configs/recipe.sh"
 remote_package=${REMOTE_PACKAGE_DIR:-$package}
 
 hosts=()
-entry='^([[:alnum:]][[:alnum:].-]*)[[:space:]]+slots=8$'
+entry='^([[:alnum:]][[:alnum:].-]*)([[:space:]]+slots=8)?$'
 while IFS= read -r line || [[ -n "$line" ]]; do
     line=${line%%#*}
     read -r -a fields <<< "$line"
     (( ${#fields[@]} )) || continue
-    [[ "${fields[*]}" =~ $entry ]] || fail "Expected HOST slots=8: $line"
+    [[ "${fields[*]}" =~ $entry ]] || fail "Expected HOST or HOST slots=8: $line"
     hosts+=("${BASH_REMATCH[1]}")
 done < "$1"
 [[ ${#hosts[@]} == 2 && ${hosts[0]} != "${hosts[1]}" ]] || fail 'Expected two distinct hosts.'
@@ -48,6 +48,33 @@ printf 'Steps: %s, GBS: %s, MBS: %s, PP2 split: %s/%s, MFU denominator per GPU: 
     "$STEPS" "$GLOBAL_BATCH" "$MICRO_BATCH" "$QWEN_FIRST_STAGE_LAYERS" "$QWEN_LAST_STAGE_LAYERS" "$DEVICE_TFLOPS"
 for rank in 0 1; do printf 'Rank %s: %s, rails: %s\n' "$rank" "${hosts[rank]}" "${rails[rank]}"; done
 [[ $mode != --dry-run ]] || exit 0
+
+if [[ $LAUNCH_BACKEND == pod ]]; then
+    # Open MPI starts one supervisor per Pod. torchrun and MCCL handle the training ranks.
+    [[ $POD_SSH_PORT =~ ^[1-9][0-9]{0,4}$ ]] && (( POD_SSH_PORT <= 65535 )) || fail "Invalid Pod SSH port."
+    mkdir -p "$WORK/launches"
+    control=$(mktemp -d "$WORK/launches/omni-XXXXXXXX")
+    trial=${control##*/}
+    printf 'Launcher records: %s\nTraining records: %s/trials/%s\n' "$control" "$WORK" "$trial"
+    export WORK MODEL_DIR DATA_DIR AUDIO_DEPS_DIR IMAGE PORT TRIAL="$trial" MASTER_ADDR="$master"
+    printf '%s slots=1\n' "${hosts[@]}" > "$control/hostfile"
+    mpi=(mpirun --stdin none --hostfile "$control/hostfile" -np 2 --map-by seq --bind-to none
+         --prtemca oob_tcp_if_include "$MCCL_SOCKET_IFNAME"
+         --prtemca plm_ssh_args "-p $POD_SSH_PORT -o BatchMode=yes -o StrictHostKeyChecking=yes")
+    if (( EUID == 0 )); then mpi+=(--allow-run-as-root); fi
+    export QWEN_ROCE_BOOTSTRAP_IFNAME=${QWEN_ROCE_BOOTSTRAP_IFNAME:-$MCCL_SOCKET_IFNAME}
+    export QWEN_ROCE_RAILS_NODE0=${rails[0]} QWEN_ROCE_RAILS_NODE1=${rails[1]}
+    # Forward common image paths; device visibility belongs to each Pod.
+    for key in "${recipe_keys[@]}" WORK MODEL_DIR DATA_DIR AUDIO_DEPS_DIR IMAGE PORT TRIAL MASTER_ADDR \
+        PATH LD_LIBRARY_PATH MUSA_HOME CPATH MPI_DIR MPICC TORCH_MUSA_ARCH_LIST MCCL_DEBUG MCCL_DEBUG_SUBSYS \
+        QWEN_ROCE_BOOTSTRAP_IFNAME QWEN_ROCE_RAILS_NODE0 QWEN_ROCE_RAILS_NODE1; do
+        if [[ -v $key && $key != QWEN_ROCE_RAILS ]]; then mpi+=(-x "$key"); fi
+    done
+    "${mpi[@]}" --timeout 60 bash "$remote_package/run_node.sh" --pod-check 2>&1 | tee "$control/preflight.log"
+    [[ $mode != --check ]] || exit 0
+    "${mpi[@]}" --timeout "$RUN_TIMEOUT_SECONDS" bash "$remote_package/run_node.sh" --pod-run 2>&1 | tee "$control/launcher.log"
+    exit 0
+fi
 
 ssh_node() {
     local rank=$1 command

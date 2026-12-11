@@ -1,6 +1,14 @@
 # Shared paths and host-side defaults for the S5000 PP2 example.
 # Edit the rail order for each host if its physical GPU/HCA layout differs.
-WORK=${WORK:-/mnt/shared/qwen-omni}
+# Inside a prepared Kubernetes training Pod the staged example is the default workspace.
+if [[ -n ${KUBERNETES_SERVICE_HOST:-} ]]; then : "${LAUNCH_BACKEND:=pod}"; fi
+LAUNCH_BACKEND=${LAUNCH_BACKEND:-docker}
+case "$LAUNCH_BACKEND" in
+    pod) : "${WORK:=$package}" ;;
+    docker) : "${WORK:=/mnt/shared/qwen-omni}" ;;
+    *) printf 'Unknown LAUNCH_BACKEND: %s\n' "$LAUNCH_BACKEND" >&2; exit 2 ;;
+esac
+POD_SSH_PORT=${POD_SSH_PORT:-22}
 MODEL_DIR=${MODEL_DIR:-"$WORK/models/Qwen3-Omni-30B-A3B-Instruct"}
 DATA_DIR=${DATA_DIR:-"$WORK/fixtures/qwen"}
 AUDIO_DEPS_DIR=${AUDIO_DEPS_DIR:-}

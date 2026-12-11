@@ -67,9 +67,12 @@ class _Lane:
         worker_env['MCCL_IB_ROCE_VERSION_NUM'] = '2'
         worker_env.setdefault('MCCL_DEBUG', 'WARN')
         worker_env.setdefault('MCCL_DEBUG_SUBSYS', 'INIT,NET')
+        bootstrap = os.environ.get('QWEN_ROCE_BOOTSTRAP_IFNAME')
         for prefix in ('MCCL', 'NCCL'):
-            worker_env[f"{prefix}_IB_HCA"] = f"{hca}:1"
-            worker_env[f"{prefix}_SOCKET_IFNAME"] = interface
+            worker_env[f"{prefix}_IB_HCA"] = f"={hca}:1" if bootstrap else f"{hca}:1"
+            worker_env[f"{prefix}_SOCKET_IFNAME"] = bootstrap or interface
+            if bootstrap:
+                worker_env[f"{prefix}_NET"] = 'IB'
             worker_env[f"{prefix}_IB_DISABLE"] = '0'
             worker_env[f"{prefix}_IB_GID_INDEX"] = '3'
 
