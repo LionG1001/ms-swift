@@ -1,6 +1,6 @@
 # Qwen3-Omni-30B-A3B on two S5000 nodes
 
-The default recipe trains the language and audio parameters in BF16, with the vision tower and aligner frozen. It uses a fixed 8192-token audio SFT fixture, global batch size 512, microbatch size 2, EP4, and two pipeline stages with 18 and 30 decoder layers.
+The default recipe trains the language and audio parameters in BF16, with the vision tower and aligner frozen. It uses a fixed 8192-token audio SFT fixture, global batch size 512, microbatch size 2, EP4, and two pipeline stages with 17 and 31 decoder layers.
 
 ## Prepare the hosts
 
@@ -17,7 +17,7 @@ bash launch_hosts.sh --check hosts
 bash launch_hosts.sh hosts
 ```
 
-Each pipeline GPU pair uses its own two-rank MCCL RoCE group for activations and gradients. The training processes keep their native Megatron collectives and use MCCL Socket for cross-host collectives. PP workers use MCCL's `WARN` log level by default. With `MCCL_DEBUG=INFO` in the training container environment, the PP worker logs show `NET/IB` and `GDRDMA`. The hostfile launcher defaults to the validated 100-step recipe with sparse local routing packets and compact expert permutation enabled. Profiling, checkpoint saves, and evaluation are disabled for this run. Use steps 6–100 and 81–100 with the same per-GPU FLOP denominator when comparing runs.
+Each pipeline GPU pair uses its own two-rank MCCL RoCE group for activations and gradients. The training processes keep their native Megatron collectives and use MCCL Socket for cross-host collectives. PP workers use MCCL's `WARN` log level by default. With `MCCL_DEBUG=INFO` in the training container environment, the PP worker logs show `NET/IB` and `GDRDMA`. The hostfile launcher defaults to a 100-step run with sparse local routing packets and compact expert permutation enabled. Profiling, checkpoint saves, and evaluation are disabled for this run. Use steps 6–100 and 81–100 with the same per-GPU FLOP denominator when comparing runs.
 
 The launcher prints the controller log directory and the shared training directory. Check both node exit codes, then read `project/logs/` and `project/results/` under the shared trial directory. Interrupting the launcher requests a stop for this trial’s containers.
 

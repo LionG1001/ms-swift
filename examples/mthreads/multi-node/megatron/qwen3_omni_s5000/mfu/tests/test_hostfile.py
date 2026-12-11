@@ -80,7 +80,7 @@ class HostfileTests(unittest.TestCase):
     def test_dry_run_and_invalid_hostfile_do_not_connect(self):
         result = self.launch('--dry-run')
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn('PP2 split: 18/30', result.stdout)
+        self.assertIn('PP2 split: 17/31', result.stdout)
         self.hostfile.write_text('localhost slots=8\nlocalhost slots=8\n')
         self.assertNotEqual(self.launch('--dry-run').returncode, 0)
         self.assertFalse(self.calls_file.exists())
@@ -98,6 +98,8 @@ class HostfileTests(unittest.TestCase):
             self.assertEqual(settings['GLOBAL_BATCH'], '512')
             self.assertEqual(settings['STEPS'], '100')
             self.assertEqual(settings['PROFILE'], '0')
+            self.assertEqual(settings['QWEN_FIRST_STAGE_LAYERS'], '17')
+            self.assertEqual(settings['QWEN_LAST_STAGE_LAYERS'], '31')
             self.assertEqual(settings['QWEN_COMPACT_PERMUTATION'], '1')
             self.assertEqual(settings['QWEN_LOCAL_ROUTE_PACKETS'], '1')
             self.assertEqual(settings['RUN_TIMEOUT_SECONDS'], '11200')

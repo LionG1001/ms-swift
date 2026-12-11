@@ -128,7 +128,7 @@ exec /usr/bin/python3 "$@"
         self.assertEqual(result.returncode, 4, result.stderr)
         self.assertFalse(self.exec_file.exists())
 
-    def test_rank_zero_stages_once_and_uses_r74_training_arguments(self):
+    def test_rank_zero_stages_once_and_uses_recipe_training_arguments(self):
         result = self.run_script('launch.sh', MASTER_PORT='29870')
         self.assertEqual(result.returncode, 0, result.stderr)
         details = json.loads(self.exec_file.read_text())
@@ -139,8 +139,8 @@ exec /usr/bin/python3 "$@"
                 '--global_batch_size': '512',
                 '--expert_model_parallel_size': '4',
                 '--pipeline_model_parallel_size': '2',
-                '--decoder_first_pipeline_num_layers': '18',
-                '--decoder_last_pipeline_num_layers': '30',
+                '--decoder_first_pipeline_num_layers': '17',
+                '--decoder_last_pipeline_num_layers': '31',
                 '--cross_entropy_fusion_impl': 'te',
                 '--train_iters': '10',
         }.items():
