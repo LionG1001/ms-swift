@@ -81,11 +81,9 @@ def install(*, fused=False):
             # A local row is a subset of the global top-k mask; padding can add more entries.
             self._qwen_compact_permutation = (
                 # TE chooses its map ABI on the first native permutation in each process.
-                getattr(te_permutation, 'use_musa_kernel', None) is True
-                and self.config.moe_router_topk <= 8
+                getattr(te_permutation, 'use_musa_kernel', None) is True and self.config.moe_router_topk <= 8
                 and not getattr(self.config, 'moe_router_padding_for_fp8', False)
-                and not getattr(self.config, 'moe_pad_expert_input_to_capacity', False)
-            )
+                and not getattr(self.config, 'moe_pad_expert_input_to_capacity', False))
         use_fused = (
             fused and hidden_states.dtype == torch.bfloat16 and hidden_states.is_contiguous()
             and probs.dtype in (torch.float32, torch.bfloat16) and len(self.local_expert_indices) % 4 == 0

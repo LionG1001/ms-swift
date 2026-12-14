@@ -1,9 +1,9 @@
 """Compact the local 32-expert TE row map while preserving expert-column order."""
 import torch
+import transformer_engine_torch as tex
 import triton
 import triton.language as tl
 from transformer_engine.pytorch.constants import TE_DType
-import transformer_engine_torch as tex
 
 
 @triton.jit
@@ -46,6 +46,7 @@ def _unpack_grad(mask, compact, dense, tokens, TILE: tl.constexpr):
 
 
 class CompactDispatch(torch.autograd.Function):
+
     @staticmethod
     def forward(ctx, x, mask, probs, routed_rows):
         tokens, width = x.shape
@@ -56,7 +57,7 @@ class CompactDispatch(torch.autograd.Function):
         prefix = torch.cumsum(counts.flatten(), dim=0, dtype=torch.int32)
         mapping = torch.full((tokens, 8), -1, device=x.device, dtype=torch.int64)
         packed_probs = torch.empty((tokens, 8), device=x.device, dtype=probs.dtype)
-        _compact[(blocks,)](mask, probs, prefix, mapping, packed_probs, tokens, blocks, tile)
+        _compact[(blocks, )](mask, probs, prefix, mapping, packed_probs, tokens, blocks, tile)
         y, p = tex.moe_permute_mask(TE_DType[x.dtype], x, mapping, packed_probs, tokens, 8, routed_rows, width)
         transpose = mapping.T.contiguous()
         ctx.mark_non_differentiable(transpose)
@@ -71,6 +72,5 @@ class CompactDispatch(torch.autograd.Function):
         dx, compact = tex.moe_unpermute_mask(TE_DType[dy.dtype], dy.contiguous(), mapping, empty, dp.contiguous(),
                                              tokens, 8, dy.size(1), empty)
         dense = torch.empty(mask.shape, device=dp.device, dtype=dp.dtype)
-        _unpack_grad[(triton.cdiv(tokens, 64),)](mask, compact, dense, tokens, 64)
+        _unpack_grad[(triton.cdiv(tokens, 64), )](mask, compact, dense, tokens, 64)
         return dx, None, dense, None
-

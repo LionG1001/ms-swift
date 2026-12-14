@@ -1,11 +1,10 @@
 """Exchange active top-8 routes and probability gradients in their original BF16 precision."""
 import os
-from functools import wraps
-
 import torch
 import torch.distributed as dist
 import triton
 import triton.language as tl
+from functools import wraps
 
 
 @triton.jit
@@ -23,15 +22,21 @@ def _pack_topk(mask, probs, packets, rows, width: tl.constexpr, block: tl.conste
 
 def pack_metadata(routing_map, probs):
     packets = torch.zeros((probs.shape[0], 8), device=probs.device, dtype=torch.int32)
-    _pack_topk[(triton.cdiv(probs.shape[0], 8),)](
-        routing_map, probs.view(torch.int16), packets, probs.shape[0], probs.shape[1], 8, num_warps=4,
+    _pack_topk[(triton.cdiv(probs.shape[0], 8), )](
+        routing_map,
+        probs.view(torch.int16),
+        packets,
+        probs.shape[0],
+        probs.shape[1],
+        8,
+        num_warps=4,
     )
     return packets
 
 
 @triton.jit
-def _local_packet(entries, lookup, mask, local_probs, local_grad, packed_grad, size,
-                  stride_row, stride_col, BACKWARD: tl.constexpr, BLOCK: tl.constexpr):
+def _local_packet(entries, lookup, mask, local_probs, local_grad, packed_grad, size, stride_row, stride_col,
+                  BACKWARD: tl.constexpr, BLOCK: tl.constexpr):
     index = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     packet = tl.load(entries + index, index < size, 0).to(tl.uint32)
     expert = (packet >> 16).to(tl.int32) - 1
@@ -62,27 +67,28 @@ def unpack_local(packets, lookup):
     mask = torch.zeros(shape, dtype=torch.bool, device=packets.device)
     probs = torch.zeros(shape, dtype=torch.bfloat16, device=packets.device)
     size = packets.numel()
-    _local_packet[(triton.cdiv(size, 256),)](
-        packets, lookup, mask, probs.view(torch.int16), probs, probs, size, 0, 0, False, 256)
+    _local_packet[(triton.cdiv(size, 256), )](packets, lookup, mask, probs.view(torch.int16), probs, probs, size, 0, 0,
+                                              False, 256)
     return mask, probs
 
 
 def pack_local_grad(packets, lookup, local_grad):
     packed = local_grad.new_empty(packets.shape)
     size = packets.numel()
-    _local_packet[(triton.cdiv(size, 256),)](
-        packets, lookup, packed, packed, local_grad, packed, size, *local_grad.stride(), True, 256)
+    _local_packet[(triton.cdiv(size, 256), )](packets, lookup, packed, packed, local_grad, packed, size,
+                                              *local_grad.stride(), True, 256)
     return packed
 
 
 def restore_grad(packets, grad):
     dense = grad.new_zeros((packets.shape[0], 128))
     size = packets.numel()
-    _restore_grad[(triton.cdiv(size, 256),)](packets, grad, dense, size, 256)
+    _restore_grad[(triton.cdiv(size, 256), )](packets, grad, dense, size, 256)
     return dense
 
 
 class LocalRoutes(torch.autograd.Function):
+
     @staticmethod
     def forward(ctx, route, probs, lookup, group):
         packets = pack_metadata(route, probs)
@@ -115,12 +121,12 @@ def install(cls, gather):
     def dispatch(self, hidden, probs):
         nonlocal reported
         config = self.config
-        if (hidden.device.type != 'musa' or hidden.dtype != torch.bfloat16
-                or probs.dtype != torch.bfloat16 or self.routing_map.dtype != torch.bool
-                or self.tp_size != 1 or self.ep_size != 4 or config.moe_router_topk != 8
-                or probs.ndim != 2 or probs.shape[1] != 128 or self.routing_map.shape != probs.shape
-                or probs.shape[0] == 0 or probs.shape[0] > 65536 or len(self.local_expert_indices) != 32
-                or config.moe_permute_fusion or getattr(config, 'moe_router_padding_for_fp8', False)
+        if (hidden.device.type != 'musa' or hidden.dtype != torch.bfloat16 or probs.dtype != torch.bfloat16
+                or self.routing_map.dtype != torch.bool or self.tp_size != 1 or self.ep_size != 4
+                or config.moe_router_topk != 8 or probs.ndim != 2 or probs.shape[1] != 128
+                or self.routing_map.shape != probs.shape or probs.shape[0] == 0 or probs.shape[0] > 65536
+                or len(self.local_expert_indices) != 32 or config.moe_permute_fusion
+                or getattr(config, 'moe_router_padding_for_fp8', False)
                 or getattr(config, 'moe_pad_expert_input_to_capacity', False)):
             return original(self, hidden, probs)
         device = probs.device
@@ -134,7 +140,8 @@ def install(cls, gather):
                 columns[expert] = index
             cached = (ids, torch.tensor(columns, device=device, dtype=torch.int32))
             self._qwen_packet_lookup = cached
-        local_map, local_probs = LocalRoutes.apply(self.routing_map.contiguous(), probs.contiguous(), cached[1], self.tp_ep_group)
+        local_map, local_probs = LocalRoutes.apply(self.routing_map.contiguous(), probs.contiguous(), cached[1],
+                                                   self.tp_ep_group)
         self.routing_map = None
         if device not in streams:
             streams[device] = torch.musa.Stream(device=device)
