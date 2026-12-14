@@ -31,6 +31,8 @@ The launcher prints the control and training directories. The trial contains the
 
 固定镜像中的 ms-swift 在训练进程内使用 WORLD 组，只向配对的流水线 rank 收发张量。MCCL 自动选择 RoCE 网卡。启动脚本只预留分布式初始化端口 `PORT`。每台机器在本地临时目录中缓存数据集。
 
+可选的 [Q/K 归一化反向](docs/flat-qk.md) 将梯度直接写入分组投影布局。
+
 ## Local checks
 
 ```bash
