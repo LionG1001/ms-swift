@@ -23,6 +23,8 @@ The hostfile launcher defaults to a 100-step run with sparse local routing packe
 
 The launcher prints the control and training directories. The trial contains the effective configuration in `trial.env`, node logs in `project/logs/` and step metrics in `project/results/`.
 
+The optional [MATE row-count reuse](docs/mate-splits.md) uses counts from sparse dispatch in both expert gradient projections.
+
 ## 中文启动
 
 进入共享示例目录，编辑 `hostfile`，每行一个训练节点地址，第一行为 rank 0。执行 `bash launch_hosts.sh hostfile` 即可启动两机 16 卡。只做预检时执行 `bash launch_hosts.sh --check hostfile`。
