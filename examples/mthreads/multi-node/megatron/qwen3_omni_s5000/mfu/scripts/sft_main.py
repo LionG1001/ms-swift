@@ -192,6 +192,10 @@ def main():
         from qwen_mrope import install as install_qwen_mrope
 
         install_qwen_mrope()
+    if os.environ.get('QWEN_FLAT_QK_BACKWARD') == '1':
+        from qwen_flat_qk import install as install_flat_qk
+
+        install_flat_qk()
     if os.environ.get('QWEN_FLASH_DIRECT_BWD') == '1':
         from qwen_flash_direct_bwd import install as install_qwen_flash_direct_bwd
 
