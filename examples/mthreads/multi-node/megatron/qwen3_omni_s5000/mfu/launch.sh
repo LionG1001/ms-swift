@@ -63,9 +63,10 @@ fi
 export PYTHONPATH="$run/project/deps:${AUDIO_DEPS_DIR:-/audio-deps}:${PYTHONPATH:-}"
 export PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 OMP_NUM_THREADS=2
 export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
-export HF_HOME="$run/cache/node$NODE_RANK"
-export MODELSCOPE_CACHE="$HF_HOME/modelscope"
+# Keep dataset locks on the node even when the trial directory is on NFS.
 export TMPDIR="$(mktemp -d /tmp/omni-sft.XXXXXXXX)"
+export HF_HOME="$TMPDIR/hf"
+export MODELSCOPE_CACHE="$HF_HOME/modelscope"
 export TRITON_CACHE_DIR="$TMPDIR/triton" TORCH_EXTENSIONS_DIR="$TMPDIR/torch_extensions"
 mkdir -p "$HF_HOME"
 export NNODES=2 NPROC_PER_NODE=8 PP=2 S5000_EP=4
