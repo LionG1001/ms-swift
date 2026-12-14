@@ -70,7 +70,9 @@ import os
 import sys
 from pathlib import Path
 details = {"arguments": sys.argv[1:], "mfu": os.environ["DEVICE_TFLOPS"],
-           "microbatches_per_step": os.environ["QWEN_MICROBATCHES_PER_STEP"]}
+           "microbatches_per_step": os.environ["QWEN_MICROBATCHES_PER_STEP"],
+           "ib": [os.environ["MCCL_IB_DISABLE"], os.environ["NCCL_IB_DISABLE"]],
+           "hf_home": os.environ["HF_HOME"]}
 Path(os.environ["TEST_ARGUMENTS"]).write_text(json.dumps(details))
 """)
         self.write_program('python3', """#!/bin/sh
@@ -85,9 +87,9 @@ exec /usr/bin/python3 "$@"
         path.write_text(content)
         path.chmod(0o755)
 
-    def run_script(self, name, **overrides):
+    def run_script(self, name, *args, **overrides):
         return subprocess.run(
-            ['bash', str(PACKAGE / name)],
+            ['bash', str(PACKAGE / name), *args],
             cwd=self.root,
             env={
                 **self.env,
@@ -106,13 +108,16 @@ exec /usr/bin/python3 "$@"
         self.assertEqual(args[:2], ['run', '--pull=never'])
         self.assertEqual(details['micro_batch'], '1')
         self.assertIn('MASTER_PORT=30125', args)
+        self.assertIn('--device=/dev/infiniband:/dev/infiniband', args)
+        self.assertNotIn('MCCL_IB_DISABLE=1', args)
+        self.assertNotIn('NCCL_IB_DISABLE=1', args)
         self.assertIn(f"{self.model}:/repro/models/Qwen3-Omni-30B-A3B-Instruct:ro", args)
         self.assertIn(f"{self.fixture}:/repro/fixtures/qwen:ro", args)
         self.assertIn(f"{PACKAGE}:/opt/qwen-omni-mfu:ro", args)
         self.assertIn('QWEN_MROPE', args)
 
-    def test_host_refuses_existing_trial_and_reserved_ports(self):
-        self.write_program('ss', "#!/bin/sh\nprintf 'LISTEN 0 128 0.0.0.0:30070 0.0.0.0:*\\n'\n")
+    def test_host_refuses_existing_trial_and_busy_rendezvous_port(self):
+        self.write_program('ss', "#!/bin/sh\nprintf 'LISTEN 0 128 0.0.0.0:29870 0.0.0.0:*\\n'\n")
         port = self.run_script('run_node.sh')
         self.assertEqual(port.returncode, 5, port.stderr)
         self.assertFalse(self.exec_file.exists())
@@ -121,6 +126,17 @@ exec /usr/bin/python3 "$@"
         self.assertEqual(duplicate.returncode, 2, duplicate.stderr)
         self.assertIn('Trial already exists', duplicate.stderr)
         self.assertFalse(self.exec_file.exists())
+
+    def test_only_rendezvous_port_is_reserved(self):
+        self.write_program('ss', "#!/bin/sh\nprintf 'LISTEN 0 128 0.0.0.0:30170 0.0.0.0:*\\n'\n")
+        result = self.run_script('run_node.sh')
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_pod_run_uses_native_p2p_without_worker_settings(self):
+        result = self.run_script(
+            'run_node.sh', '--pod-run', OMPI_COMM_WORLD_RANK='0', MCCL_IB_DISABLE='1', NCCL_IB_DISABLE='1')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(self.exec_file.read_text())['ib'], ['0', '0'])
 
     def test_host_refuses_busy_cards(self):
         self.write_program('mthreads-gmi', "#!/bin/sh\nprintf '0 MTT S5000 1536MiB(2%%)\\n'\n")
@@ -149,6 +165,10 @@ exec /usr/bin/python3 "$@"
         self.assertEqual(details['mfu'], '500')
         self.assertEqual(details['microbatches_per_step'], '32')
         root = self.root / 'trials/local_smoke'
+        self.assertEqual(details['ib'], ['0', '0'])
+        self.assertFalse(Path(details['hf_home']).is_relative_to(self.root))
+        self.assertIn('pipeline_p2p=ms_swift_world', (root / 'trial.env').read_text())
+        self.assertFalse(list((root / 'project/scripts').glob('qwen_*_p2p.py')))
         self.assertTrue((root / 'source.sha256').is_file())
         self.assertFalse((root / 'source.sha256.pending').exists())
         self.assertNotEqual(self.run_script('launch.sh', MASTER_PORT='29870').returncode, 0)

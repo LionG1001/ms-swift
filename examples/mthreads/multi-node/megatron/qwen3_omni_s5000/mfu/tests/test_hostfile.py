@@ -81,6 +81,8 @@ class HostfileTests(unittest.TestCase):
         result = self.launch('--dry-run')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('PP2 split: 17/31', result.stdout)
+        self.assertIn('P2P: ms-swift WORLD', result.stdout)
+        self.assertNotIn('worker ports', result.stdout)
         self.hostfile.write_text('localhost slots=8\nlocalhost slots=8\n')
         self.assertNotEqual(self.launch('--dry-run').returncode, 0)
         self.assertFalse(self.calls_file.exists())
@@ -95,6 +97,8 @@ class HostfileTests(unittest.TestCase):
         for settings in [call['settings'] for call in starts]:
             self.assertEqual(settings['MASTER_ADDR'], '192.0.2.10')
             self.assertEqual(settings['DEVICE_TFLOPS'], '500')
+            self.assertIn('MCCL_SOCKET_IFNAME', settings)
+            self.assertFalse(any(k.startswith(('QWEN_ROCE_', 'QWEN_TCP_', 'QWEN_GLOO_')) for k in settings))
             self.assertEqual(settings['GLOBAL_BATCH'], '512')
             self.assertEqual(settings['STEPS'], '100')
             self.assertEqual(settings['PROFILE'], '0')

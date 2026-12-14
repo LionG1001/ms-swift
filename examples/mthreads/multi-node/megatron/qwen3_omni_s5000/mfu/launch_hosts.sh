@@ -28,25 +28,23 @@ while IFS= read -r line || [[ -n "$line" ]]; do
     hosts+=("${BASH_REMATCH[1]}")
 done < "$1"
 [[ ${#hosts[@]} == 2 && ${hosts[0]} != "${hosts[1]}" ]] || fail 'Expected two distinct hosts.'
-rail_format='^([[:alnum:]_.-]+@[[:alnum:]_.-]+,){7}[[:alnum:]_.-]+@[[:alnum:]_.-]+$'
-for rank in 0 1; do
-    case ${hosts[rank]} in localhost|localhost.*|127.*|0.0.0.0) fail "Expected a reachable training host: ${hosts[rank]}" ;; esac
-    [[ ${rails[rank]} =~ $rail_format ]] || fail "Expected eight hca@interface entries in GPU order for rank $rank."
+for host in "${hosts[@]}"; do
+    case "$host" in localhost|localhost.*|127.*|0.0.0.0) fail "Expected a reachable training host: $host" ;; esac
 done
 for path in "$WORK" "$MODEL_DIR" "$DATA_DIR" "${AUDIO_DEPS_DIR:-$WORK}"; do
     [[ $path == /* && $path != *:* ]] || fail "Expected an absolute mount path: $path"
 done
 [[ $remote_package == /* && $remote_package != *:* ]] || fail "Expected an absolute package path: $remote_package"
-[[ $PORT =~ ^[1-9][0-9]{0,4}$ && $RUN_TIMEOUT_SECONDS =~ ^[1-9][0-9]*$ ]] && (( PORT <= 65200 )) ||
-    fail 'Expected PORT in 1..65200 and a positive RUN_TIMEOUT_SECONDS.'
+[[ $PORT =~ ^[1-9][0-9]{0,4}$ && $RUN_TIMEOUT_SECONDS =~ ^[1-9][0-9]*$ ]] && (( PORT <= 65535 )) ||
+    fail 'Expected PORT in 1..65535 and a positive RUN_TIMEOUT_SECONDS.'
 
 master=${hosts[0]}
-printf 'Rendezvous: %s:%s, PP worker ports %s-%s\n' "$master" "$PORT" "$((PORT+300))" "$((PORT+307))"
+printf 'Rendezvous: %s:%s, P2P: ms-swift WORLD, MCCL bootstrap: %s\n' "$master" "$PORT" "$MCCL_SOCKET_IFNAME"
 printf 'Image: %s\nWorker source: %s\nWork: %s\nModel: %s\nFixture: %s\n' \
     "$IMAGE" "$remote_package" "$WORK" "$MODEL_DIR" "$DATA_DIR"
 printf 'Steps: %s, GBS: %s, MBS: %s, PP2 split: %s/%s, MFU denominator per GPU: %s TFLOP/s\n' \
     "$STEPS" "$GLOBAL_BATCH" "$MICRO_BATCH" "$QWEN_FIRST_STAGE_LAYERS" "$QWEN_LAST_STAGE_LAYERS" "$DEVICE_TFLOPS"
-for rank in 0 1; do printf 'Rank %s: %s, rails: %s\n' "$rank" "${hosts[rank]}" "${rails[rank]}"; done
+printf 'Rank 0: %s, Rank 1: %s\n' "${hosts[@]}"
 [[ $mode != --dry-run ]] || exit 0
 
 if [[ $LAUNCH_BACKEND == pod ]]; then
@@ -62,13 +60,10 @@ if [[ $LAUNCH_BACKEND == pod ]]; then
          --prtemca oob_tcp_if_include "$MCCL_SOCKET_IFNAME"
          --prtemca plm_ssh_args "-p $POD_SSH_PORT -o BatchMode=yes -o StrictHostKeyChecking=yes")
     if (( EUID == 0 )); then mpi+=(--allow-run-as-root); fi
-    export QWEN_ROCE_BOOTSTRAP_IFNAME=${QWEN_ROCE_BOOTSTRAP_IFNAME:-$MCCL_SOCKET_IFNAME}
-    export QWEN_ROCE_RAILS_NODE0=${rails[0]} QWEN_ROCE_RAILS_NODE1=${rails[1]}
     # Forward common image paths; device visibility belongs to each Pod.
     for key in "${recipe_keys[@]}" WORK MODEL_DIR DATA_DIR AUDIO_DEPS_DIR IMAGE PORT TRIAL MASTER_ADDR \
-        PATH LD_LIBRARY_PATH MUSA_HOME CPATH MPI_DIR MPICC TORCH_MUSA_ARCH_LIST MCCL_DEBUG MCCL_DEBUG_SUBSYS \
-        QWEN_ROCE_BOOTSTRAP_IFNAME QWEN_ROCE_RAILS_NODE0 QWEN_ROCE_RAILS_NODE1; do
-        if [[ -v $key && $key != QWEN_ROCE_RAILS ]]; then mpi+=(-x "$key"); fi
+        PATH LD_LIBRARY_PATH MUSA_HOME CPATH MPI_DIR MPICC TORCH_MUSA_ARCH_LIST MCCL_DEBUG MCCL_DEBUG_SUBSYS; do
+        if [[ -v $key ]]; then mpi+=(-x "$key"); fi
     done
     "${mpi[@]}" --timeout 60 bash "$remote_package/run_node.sh" --pod-check 2>&1 | tee "$control/preflight.log"
     [[ $mode != --check ]] || exit 0
@@ -106,12 +101,12 @@ manifest=$(cat "$control/source.sha256")
 settings=("WORK=$WORK" "MODEL_DIR=$MODEL_DIR" "DATA_DIR=$DATA_DIR" "AUDIO_DEPS_DIR=$AUDIO_DEPS_DIR"
           "TRIAL=$trial" "IMAGE=$IMAGE" "MASTER_ADDR=$master" "PORT=$PORT" "RUN_TIMEOUT_SECONDS=$RUN_TIMEOUT_SECONDS")
 for key in "${recipe_keys[@]}"; do
-    [[ $key == QWEN_ROCE_RAILS ]] || settings+=("$key=${!key}")
+    settings+=("$key=${!key}")
 done
 worker() {
     local rank=$1
     shift
-    ssh_node "$rank" env "${settings[@]}" "NODE_RANK=$rank" "QWEN_ROCE_RAILS=${rails[rank]}" \
+    ssh_node "$rank" env "${settings[@]}" "NODE_RANK=$rank" \
         bash "$remote_package/run_node.sh" "$@"
 }
 

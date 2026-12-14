@@ -13,11 +13,13 @@ bash launch_hosts.sh hostfile
 
 Enter one reachable training address per line, rank 0 first. The launcher also accepts `HOST slots=8`. It checks both nodes before starting 100 steps. Run `bash launch_hosts.sh --check hostfile` to perform only the checks.
 
-**Prepared training Pods.** Run the command inside either of two eight-GPU training-suite Pods. Mount the example, model and fixture at the same paths on both Pods. The launcher uses Open MPI 5 and passwordless SSH with registered host keys to start one torchrun supervisor per Pod. Configure the SSH port (`POD_SSH_PORT`, default 22), bootstrap interface (`MCCL_SOCKET_IFNAME`) and both GPU-to-HCA maps once in [configs/hosts.sh](configs/hosts.sh). The default Pod workspace is the shared example directory. Place the model at `models/Qwen3-Omni-30B-A3B-Instruct` and the prepared fixture at `fixtures/qwen`, or set `MODEL_DIR` and `DATA_DIR`. The image or `AUDIO_DEPS_DIR` must provide the audio dependencies.
+**Prepared training Pods.** Run the command inside either of two eight-GPU training-suite Pods. Mount the example, model and fixture at the same paths on both Pods. The launcher uses Open MPI 5 and passwordless SSH with registered host keys to start one torchrun supervisor per Pod. Configure the SSH port (`POD_SSH_PORT`, default 22) in [configs/hosts.sh](configs/hosts.sh) and the bootstrap interface (`MCCL_SOCKET_IFNAME`) in [configs/recipe.sh](configs/recipe.sh). The default Pod workspace is the shared example directory. Place the model at `models/Qwen3-Omni-30B-A3B-Instruct` and the prepared fixture at `fixtures/qwen`, or set `MODEL_DIR` and `DATA_DIR`. The image or `AUDIO_DEPS_DIR` must provide the audio dependencies.
 
-**Docker hosts.** From a host controller, the same command uses SSH and the pinned Docker image. Configure `WORK`, the input paths, SSH user and GPU-to-HCA maps in [configs/hosts.sh](configs/hosts.sh). When launching from a local checkout, set `REMOTE_PACKAGE_DIR` to the shared copy of the example on the workers. To prepare a fixture on a Docker host, run `bash prepare_fixture.sh` with an optional 16 kHz mono PCM16 WAV. Kubernetes selects the Pod launcher automatically. Set `LAUNCH_BACKEND=pod` or `docker` to select it explicitly.
+**Docker hosts.** From a host controller, the same command uses SSH and the pinned Docker image. Configure `WORK`, the input paths and SSH user in [configs/hosts.sh](configs/hosts.sh). When launching from a local checkout, set `REMOTE_PACKAGE_DIR` to the shared copy of the example on the workers. To prepare a fixture on a Docker host, run `bash prepare_fixture.sh` with an optional 16 kHz mono PCM16 WAV. Kubernetes selects the Pod launcher automatically. Set `LAUNCH_BACKEND=pod` or `docker` to select it explicitly.
 
-Each pipeline GPU pair uses its own two-rank MCCL RoCE group for activations and gradients. The training processes keep their native Megatron collectives and use MCCL Socket for cross-host collectives. PP workers use MCCL's `WARN` log level by default. With `MCCL_DEBUG=INFO` in the training container environment, the PP worker logs show `NET/IB` and `GDRDMA`. The hostfile launcher defaults to a 100-step run with sparse local routing packets and compact expert permutation enabled. Profiling, checkpoint saves, and evaluation are disabled for this run. Use steps 6–100 and 81–100 with the same per-GPU FLOP denominator when comparing runs.
+**Pipeline communication.** The pinned training-suite image runs ms-swift's default batched P2P inside each training process. It uses the WORLD process group with the opposite pipeline rank as the peer. Allow access to RDMA devices on both nodes. MCCL selects the RoCE interfaces automatically. Set `MCCL_SOCKET_IFNAME` to a reachable bootstrap interface. The launcher reserves only the rendezvous port. Dataset caches use a local temporary directory on each node, so the shared volume does not need to support dataset locks.
+
+The hostfile launcher defaults to a 100-step run with sparse local routing packets and compact expert permutation enabled. Profiling, checkpoint saves, and evaluation are disabled for this run. Use steps 6–100 and 81–100 with the same per-GPU FLOP denominator when comparing runs.
 
 The launcher prints the control and training directories. The trial contains the effective configuration in `trial.env`, node logs in `project/logs/` and step metrics in `project/results/`.
 
@@ -25,7 +27,9 @@ The launcher prints the control and training directories. The trial contains the
 
 进入共享示例目录，编辑 `hostfile`，每行一个训练节点地址，第一行为 rank 0。执行 `bash launch_hosts.sh hostfile` 即可启动两机 16 卡。只做预检时执行 `bash launch_hosts.sh --check hostfile`。
 
-在已配置好的两个 training-suite Pod 中，可从任一 Pod 发起。在宿主机上使用同一入口启动 Docker。首次部署时，在 `configs/hosts.sh` 配好共享路径和两端的 RoCE 网卡映射；Pod 还需要配置双向免密 SSH 端口和引导网口。后续更换同配置机器只需修改 `hostfile`。
+在已配置好的两个 training-suite Pod 中，可从任一 Pod 发起。在宿主机上使用同一入口启动 Docker。首次部署时，在 `configs/hosts.sh` 配置共享路径和 SSH 端口，并在 `configs/recipe.sh` 中确认引导网口 `MCCL_SOCKET_IFNAME`。两台机器都需要可用的 RDMA 设备和免密 SSH。后续更换同配置机器只需修改 `hostfile`。
+
+固定镜像中的 ms-swift 在训练进程内使用 WORLD 组，只向配对的流水线 rank 收发张量。MCCL 自动选择 RoCE 网卡。启动脚本只预留分布式初始化端口 `PORT`。每台机器在本地临时目录中缓存数据集。
 
 ## Local checks
 

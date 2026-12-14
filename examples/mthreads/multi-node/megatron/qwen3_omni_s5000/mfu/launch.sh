@@ -20,20 +20,15 @@ export DATA="$fixture/train.jsonl" DATA_MANIFEST="$fixture/manifest.json"
 for path in "$MODEL/model.safetensors.index.json" "$DATA" "$DATA_MANIFEST"; do
     [[ -s "$path" ]] || { printf 'Missing input: %s\n' "$path" >&2; exit 2; }
 done
+# The pinned ms-swift uses WORLD for Megatron batched P2P. Let MCCL select the RDMA devices.
+export MCCL_IB_DISABLE=0 NCCL_IB_DISABLE=0 NCCL_SOCKET_IFNAME="$MCCL_SOCKET_IFNAME"
 settings() {
     printf '%s\n' "master_addr=$MASTER_ADDR" "master_port=$MASTER_PORT"
     printf 'model_index_sha256=%s\n' "$(sha256sum < "$MODEL/model.safetensors.index.json" | cut -d ' ' -f 1)"
     printf 'fixture_manifest_sha256=%s\n' "$(sha256sum < "$DATA_MANIFEST" | cut -d ' ' -f 1)"
     printf 'fixture_rows_sha256=%s\n' "$(sha256sum < "$DATA" | cut -d ' ' -f 1)"
-    if [[ -n "$QWEN_ROCE_RAILS" ]]; then
-        printf '%s\n' 'pipeline_transport=roce'
-    else
-        printf '%s\n' 'pipeline_transport=tcp'
-    fi
+    printf '%s\n' 'pipeline_p2p=ms_swift_world' "MCCL_IB_DISABLE=$MCCL_IB_DISABLE" "NCCL_IB_DISABLE=$NCCL_IB_DISABLE"
     for name in "${recipe_keys[@]}"; do
-        case "$name" in
-            QWEN_TCP_IFNAME|MCCL_SOCKET_IFNAME|QWEN_ROCE_RAILS) continue ;;
-        esac
         printf '%s=%s\n' "$name" "${!name}"
     done
 }
@@ -73,7 +68,6 @@ export NNODES=2 NPROC_PER_NODE=8 PP=2 S5000_EP=4
 export RUN_ID="$TRIAL" TRAIN_ITERS="$STEPS" S5000_PROFILE="$PROFILE"
 export QWEN_MICROBATCHES_PER_STEP=$(( GLOBAL_BATCH / (8 * MICRO_BATCH) ))
 export SFT_QWEN_DISPATCHER=allgather EXP_AVG_DTYPE=bf16 EXP_AVG_SQ_DTYPE=bf16
-export NCCL_SOCKET_IFNAME="$MCCL_SOCKET_IFNAME"
 read -r S5000_SEQ_LEN S5000_AUDIO_TOKENS S5000_AUDIO_FRAMES S5000_SUPERVISED_TOKENS < <(
     python - "$DATA_MANIFEST" <<'PY'
 import json

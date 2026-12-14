@@ -5,9 +5,7 @@ set -euo pipefail
 package=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 if [[ ${1:-} == --pod-* ]]; then
     export NODE_RANK=${OMPI_COMM_WORLD_RANK:?}
-    rails=( "${QWEN_ROCE_RAILS_NODE0:?}" "${QWEN_ROCE_RAILS_NODE1:?}" )
     [[ $NODE_RANK == 0 || $NODE_RANK == 1 ]]
-    export QWEN_ROCE_RAILS=${rails[NODE_RANK]}
 fi
 source "$package/configs/recipe.sh"
 : "${WORK:?Set the shared work directory}" "${TRIAL:?Set a unique trial name}"
@@ -17,9 +15,9 @@ port=${PORT:-29870}
 limit=${RUN_TIMEOUT_SECONDS:-2400}
 [[ "$TRIAL" =~ ^[a-zA-Z0-9_-]+$ && "$NODE_RANK" =~ ^[01]$ ]]
 [[ "$MASTER_ADDR" =~ ^[a-zA-Z0-9.-]+$ && "$MASTER_ADDR" != 127.* && "$MASTER_ADDR" != localhost ]]
-[[ "$port" =~ ^[1-9][0-9]{0,4}$ && "$limit" =~ ^[1-9][0-9]*$ ]] && (( port <= 65200 ))
+[[ "$port" =~ ^[1-9][0-9]{0,4}$ && "$limit" =~ ^[1-9][0-9]*$ ]] && (( port <= 65535 ))
 if [[ ${1:-} == --pod-run ]]; then
-    export QWEN_ROOT="$WORK" MASTER_PORT="$port" MCCL_IB_DISABLE=1 NCCL_IB_DISABLE=1
+    export QWEN_ROOT="$WORK" MASTER_PORT="$port"
     # The training launcher creates its own distributed world.
     for key in ${!OMPI_@} ${!PMIX_@} ${!PRTE_@}; do unset "$key"; done
     exec bash "$package/launch.sh"
@@ -44,24 +42,15 @@ fi
 listeners=$(ss -ltnH)
 if awk -v port="$port" '
     { sub(/^.*:/, "", $4); current = $4 + 0 }
-    current == port || (current >= port + 200 && current < port + 208) ||
-        (current >= port + 300 && current < port + 308) { busy = 1 }
+    current == port { busy = 1 }
     END { exit !busy }
 ' <<< "$listeners"; then
-    printf 'Rendezvous or pipeline transport ports are already in use\n' >&2
+    printf 'Rendezvous port is already in use\n' >&2
     exit 5
 fi
 # Docker allocates the unique name atomically and rejects duplicate starts.
 name="qwen-omni-$TRIAL-n$NODE_RANK"
-extra=()
-if [[ -n "$QWEN_ROCE_RAILS" ]]; then
-    [[ "$QWEN_GLOO_P2P" == 1 && -d /dev/infiniband ]]
-    [[ "$QWEN_ROCE_RAILS" =~ ^([[:alnum:]_.-]+@[[:alnum:]_.-]+,){7}[[:alnum:]_.-]+@[[:alnum:]_.-]+$ ]] || {
-        printf '%s\n' 'QWEN_ROCE_RAILS requires eight local hca@interface entries.' >&2
-        exit 2
-    }
-    extra+=(--device=/dev/infiniband:/dev/infiniband --env MCCL_IB_DISABLE=1 --env NCCL_IB_DISABLE=1)
-fi
+extra=(--device=/dev/infiniband:/dev/infiniband)
 if [[ -n "${AUDIO_DEPS_DIR:-}" ]]; then
     [[ "$AUDIO_DEPS_DIR" == /* && -d "$AUDIO_DEPS_DIR" && "$AUDIO_DEPS_DIR" != *:* ]]
     extra+=(-v "$AUDIO_DEPS_DIR:/audio-deps:ro")
@@ -73,14 +62,10 @@ if [[ ${1:-} == --check || ${1:-} == --pod-check ]]; then
         [[ -d "$WORK/launches/$TRIAL" ]] || { echo "Missing shared trial directory on rank $NODE_RANK" >&2; exit 2; }
         command -v torchrun >/dev/null
     fi
-    IFS=, read -r -a pairs <<< "$QWEN_ROCE_RAILS"
-    for rail in "${pairs[@]}"; do
-        gid_file="/sys/class/infiniband/${rail%@*}/ports/1/gid_attrs/ndevs/3"
-        if [[ ! -r $gid_file ]] || [[ "$(cat "$gid_file")" != "${rail#*@}" ]]; then
-            printf 'GID 3 of rail %s does not use the configured interface\n' "$rail" >&2
-            exit 2
-        fi
-    done
+    compgen -G '/dev/infiniband/uverbs*' >/dev/null || {
+        printf 'Expected an RDMA device under /dev/infiniband.\n' >&2
+        exit 2
+    }
     exit 0
 fi
 export MASTER_ADDR NODE_RANK TRIAL
