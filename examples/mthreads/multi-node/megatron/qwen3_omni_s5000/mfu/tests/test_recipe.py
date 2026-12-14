@@ -138,6 +138,23 @@ exec /usr/bin/python3 "$@"
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(self.exec_file.read_text())['ib'], ['0', '0'])
 
+    def test_x10000_idle_report_and_busy_guards(self):
+
+        def check(rows, empty=True):
+            report = '\n'.join(rows)
+            if empty:
+                report += '\nNo running processes found'
+            self.write_program('mthreads-gmi', f"#!/bin/sh\ncat <<'EOF'\n{report}\nEOF\n")
+            return self.run_script('run_node.sh').returncode
+
+        rows = [f'{i} X10000 |00000000:03:00.0 |0%  3MiB(81920MiB)' for i in range(8)]
+        self.assertEqual(check(rows), 0)
+        self.assertEqual(check([r.replace('|0%', '| 0%').replace('3MiB', '0MiB') for r in rows]), 0)
+        self.assertEqual(check(rows[:-1]), 4)
+        self.assertEqual(check(rows, empty=False), 4)
+        for busy in (rows[0].replace('0%', '10%'), rows[0].replace('3MiB', '4MiB')):
+            self.assertEqual(check([busy, *rows[1:]]), 4)
+
     def test_host_refuses_busy_cards(self):
         self.write_program('mthreads-gmi', "#!/bin/sh\nprintf '0 MTT S5000 1536MiB(2%%)\\n'\n")
         result = self.run_script('run_node.sh')
