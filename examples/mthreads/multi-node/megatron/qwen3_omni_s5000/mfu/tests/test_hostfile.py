@@ -135,6 +135,13 @@ sys.exit(4 if os.environ.get('BUSY') and args[-1] == '--pod-check' else 0)
             self.assertEqual(hosts, '192.0.2.11 slots=1\n192.0.2.10 slots=1\n')
             self.assertEqual((master, steps), ('192.0.2.11', '100'))
 
+    def test_mate_reuse_splits_is_opt_in_on_both_nodes(self):
+        for options, value in [({}, '0'), ({'QWEN_MATE_REUSE_SPLITS': '1'}, '1')]:
+            result = self.launch('--check', **options)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual([c['settings']['QWEN_MATE_REUSE_SPLITS'] for c in self.calls()], [value, value])
+            self.calls_file.unlink()
+
     def test_failure_requests_stop_for_this_trial(self):
         result = self.launch(FAIL_RANK_ONE='1')
         self.assertNotEqual(result.returncode, 0)

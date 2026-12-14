@@ -176,13 +176,21 @@ def main():
             raise RuntimeError('The MUSA Transformer Engine row-map ABI is unavailable')
         atexit.register(
             lambda: print(f"QWEN_PERMUTE_PREFIX rank={os.environ['RANK']} counts={dict(prefix_counts)}", flush=True))
-    install_permute_reuse(fused=True)
     mate_wgrad = os.environ.get('QWEN_MATE_WGRAD') == '1'
     mate_dgrad = os.environ.get('QWEN_MATE_DGRAD') == '1'
+    splits = None
+    if ((mate_wgrad or mate_dgrad) and os.environ.get('QWEN_LOCAL_ROUTE_PACKETS') == '1'
+            and os.environ.get('QWEN_MATE_REUSE_SPLITS') == '1'):
+        from qwen_mate_splits import ExpertSplits
+
+        splits = ExpertSplits()
+        atexit.register(
+            lambda: print(f"QWEN_MATE_REUSE_SPLITS rank={os.environ['RANK']} counts={dict(splits.counts)}", flush=True))
+    install_permute_reuse(fused=True, split_cache=splits)
     if mate_wgrad or mate_dgrad:
         from qwen_mate_wgrad import install as install_mate_gradients
 
-        install_mate_gradients(wgrad=mate_wgrad, dgrad=mate_dgrad)
+        install_mate_gradients(wgrad=mate_wgrad, dgrad=mate_dgrad, split_cache=splits)
     install_cpu_pin()
     install_windowed_moe()
     install_no_core_attn_recompute()
