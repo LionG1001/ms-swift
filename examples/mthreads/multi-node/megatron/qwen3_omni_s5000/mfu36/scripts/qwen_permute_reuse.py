@@ -335,8 +335,9 @@ class Fusion36(torch.autograd.Function):
         assert p.shape==mask.shape==(65536,32) and p.is_contiguous() and mask.is_contiguous()
         ctx.g=g
         z=pack36(x,128,1);y=z.new_empty(z.numel()*4)
-        dist.all_gather_into_tensor(y,z,group=g)
+        transfer=dist.all_gather_into_tensor(y,z,group=g,async_op=True)
         mt,o,i=joinrows36(mask,p,n)
+        transfer.wait()
         h=y.new_empty((n,2048),dtype=torch.bfloat16)
         _directdecode36[(n,)](y,i,h,128,num_warps=8)
         if _fh[0]<(18 if int(os.environ['RANK'])<8 else 30):
