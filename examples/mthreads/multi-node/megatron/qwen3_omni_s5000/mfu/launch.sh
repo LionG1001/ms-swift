@@ -62,6 +62,15 @@ export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
 export TMPDIR="$(mktemp -d /tmp/omni-sft.XXXXXXXX)"
 export HF_HOME="$TMPDIR/hf"
 export MODELSCOPE_CACHE="$HF_HOME/modelscope"
+if [[ "$QWEN_EP_FANOUT" == 1 ]]; then
+    if [[ "$MICRO_BATCH" != 2 || "$QWEN_COMPACT_PERMUTATION" != 1 || "$QWEN_LOCAL_ROUTE_PACKETS" != 1 ]]; then
+        echo 'QWEN_EP_FANOUT requires MBS 2 with compact permutation and local route packets' >&2
+        exit 2
+    fi
+    export QWEN_EP_FANOUT_LIBRARY="$TMPDIR/ep-fanout.so"
+    /usr/local/musa/bin/mcc -O2 -std=c++17 -fPIC -shared --offload-arch=mp_31 -DMARCH_TYPE=310 \
+        "$run/project/scripts/qwen_ep_fanout.mu" -L/usr/local/musa/lib -lmusart -o "$QWEN_EP_FANOUT_LIBRARY"
+fi
 export TRITON_CACHE_DIR="$TMPDIR/triton" TORCH_EXTENSIONS_DIR="$TMPDIR/torch_extensions"
 mkdir -p "$HF_HOME"
 export NNODES=2 NPROC_PER_NODE=8 PP=2 S5000_EP=4

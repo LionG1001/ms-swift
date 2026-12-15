@@ -1,0 +1,208 @@
+"""Fan out BF16 rows to local experts from EP4 peers in both directions."""
+import ctypes as C
+import os
+
+import torch
+from torch import distributed as dist
+
+import qwen_compact_permutation as compact
+
+
+def _library(path):
+    lib = C.CDLL(path)
+    ptr, integer = C.c_void_p, C.c_int
+    signatures = {
+        'handle_size': (C.c_size_t, []),
+        'fanout_error': (C.c_char_p, [integer]),
+        'create_arena': (integer, [C.POINTER(ptr), integer, ptr]),
+        'connect_arena': (integer, [ptr, ptr]),
+        'publish': (integer, [ptr, ptr, ptr]),
+        'consume': (integer, [ptr, ptr, ptr, ptr, ptr, integer, ptr]),
+        'read_timeout': (integer, [ptr, C.POINTER(C.c_uint)]),
+        'disconnect_arena': (integer, [ptr]),
+        'release_arena': (integer, [ptr]),
+    }
+    for name, (result, params) in signatures.items():
+        fn = getattr(lib, name)
+        fn.restype, fn.argtypes = result, params
+    return lib
+
+
+class Fanout:
+
+    def __init__(self):
+        from megatron.core import parallel_state
+        from megatron.core.transformer.moe.token_dispatcher import MoEAllGatherTokenDispatcher
+
+        self.rank = dist.get_rank()
+        device = torch.musa.current_device()
+        self.device = torch.device('musa', device)
+        self.group = parallel_state.get_expert_tensor_and_model_parallel_group()
+        first = self.rank // 4 * 4
+        if (dist.get_world_size() != 16 or device != self.rank % 8
+                or dist.get_process_group_ranks(self.group) != list(range(first, first + 4))):
+            raise ValueError('Expected two hosts with contiguous, node-local EP4 groups')
+        for start in (0, 8):
+            group = dist.new_group(list(range(start, start + 8)), backend='gloo')
+            if start <= self.rank < start + 8:
+                self.control = group
+
+        self.lib = _library(os.environ['QWEN_EP_FANOUT_LIBRARY'])
+        self.handle = C.c_void_p()
+        token = C.create_string_buffer(self.lib.handle_size())
+        self.check(self.lib.create_arena(C.byref(self.handle), device, token))
+        peers = [None] * 8
+        dist.all_gather_object(peers, (device, token.raw), group=self.control)
+        if [p[0] for p in peers] != list(range(8)):
+            raise RuntimeError('Inconsistent local MUSA device ordering')
+        self.check(self.lib.connect_arena(self.handle, b''.join(p[1] for p in peers)))
+        self.done = torch.musa.Event()
+        self.last_stream = None
+        self.writer = None
+        self.calls = [0, 0]
+        self.warmup = True
+        self.enabled = None
+        self.dispatcher = MoEAllGatherTokenDispatcher
+        self.dispatcher._qwen_fanout = self
+
+    def check(self, code):
+        if code:
+            message = self.lib.fanout_error(code).decode()
+            raise RuntimeError(f'EP4 fanout failed ({code}) {message}')
+
+    def eligible(self, group, x):
+        from transformer_engine.pytorch import permutation
+
+        # The first TE dispatch selects its row-map ABI. Vote once before any
+        # member replaces a collective. This recipe uses fixed-size PP inputs.
+        if self.warmup:
+            self.warmup = False
+            return False
+        supported = (group is self.group and x.shape == (16384, 2048) and x.dtype == torch.bfloat16
+                     and x.device == self.device and getattr(permutation, 'use_musa_kernel', None) is True)
+        if self.enabled is None:
+            vote = x.new_tensor([int(supported)], dtype=torch.int32)
+            dist.all_reduce(vote, op=dist.ReduceOp.MIN, group=self.group)
+            self.enabled = bool(vote.item())
+            print(f'QWEN_EP_FANOUT rank={self.rank} active={self.enabled}', flush=True)
+        if self.enabled and not supported:
+            raise RuntimeError('EP4 fanout requires a fixed layout throughout training')
+        return self.enabled
+
+    def publish(self, x):
+        stream = torch.musa.current_stream(self.device)
+        if (self.writer is not None or x.shape != (16384, 2048) or x.dtype != torch.bfloat16
+                or x.device != self.device or not x.is_contiguous()):
+            raise RuntimeError('Unexpected EP4 publish state or buffer')
+        if self.last_stream is not None and stream.musa_stream != self.last_stream:
+            stream.wait_event(self.done)
+        self.check(self.lib.publish(self.handle, x.data_ptr(), stream.musa_stream))
+        x.record_stream(stream)
+        self.writer = stream.musa_stream
+
+    def fanout(self, index, rows, probs=None):
+        stream = torch.musa.current_stream(self.device)
+        if (index.shape != (65536, 8) or index.dtype != torch.int64 or not index.is_contiguous()
+                or index.device != self.device or stream.musa_stream != self.writer):
+            raise RuntimeError('Unexpected EP4 consume state or row mapping')
+        output = torch.empty((rows, 2048), device=self.device, dtype=torch.bfloat16)
+        weights = None
+        if probs is not None:
+            if (probs.shape != index.shape or probs.dtype != output.dtype or probs.device != self.device
+                    or not probs.is_contiguous()):
+                raise ValueError('Invalid compact EP4 probabilities')
+            weights = probs.new_empty(rows)
+        self.check(self.lib.consume(self.handle, index.data_ptr(), None if probs is None else probs.data_ptr(),
+                                    output.data_ptr(), None if weights is None else weights.data_ptr(), rows,
+                                    stream.musa_stream))
+        self.done.record(stream)
+        self.last_stream = stream.musa_stream
+        self.writer = None
+        self.calls[int(probs is None)] += 1
+        return output, weights
+
+    def check_completion(self):
+        epoch = C.c_uint()
+        self.check(self.lib.read_timeout(self.handle, C.byref(epoch)))
+        if epoch.value:
+            raise TimeoutError(f'EP4 peer timeout at exchange {epoch.value}')
+
+    def close(self):
+        del self.dispatcher._qwen_fanout
+        torch.musa.synchronize(self.device)
+        self.check_completion()
+        dist.barrier(group=self.control)
+        self.check(self.lib.disconnect_arena(self.handle))
+        dist.barrier(group=self.control)
+        self.check(self.lib.release_arena(self.handle))
+        dist.destroy_process_group(self.control)
+        print(f'QWEN_EP_FANOUT rank={self.rank} forward={self.calls[0]} backward={self.calls[1]}', flush=True)
+
+
+class FromPeers(torch.autograd.Function):
+
+    @staticmethod
+    def forward(ctx, x, mask, probs, rows, arena):
+        index, packed = compact.build_mapping(mask, probs)
+        y, p = arena.fanout(index, rows, packed)
+        transposed = index.T.contiguous()
+        ctx.group = arena.group
+        ctx.mark_non_differentiable(index, transposed)
+        ctx.save_for_backward(transposed, mask)
+        return y, p, index, transposed
+
+    @staticmethod
+    def backward(ctx, dy, dp, _a, _b):
+        # Preserve the local TE reduction, probability gradients and BF16
+        # ReduceScatter order. Even an empty expert rank must participate.
+        mapping, mask = ctx.saved_tensors
+        tokens = mask.shape[0]
+        if dy.numel():
+            gathered, dense = compact.unpack_gradients(mapping, mask, dy, dp)
+        else:
+            gathered = dy.new_zeros((tokens, 2048))
+            dense = dp.new_zeros(mask.shape)
+        local = gathered.new_empty((tokens // 4, 2048))
+        dist.reduce_scatter_tensor(local, gathered.contiguous(), group=ctx.group)
+        return local, None, dense, None, None
+
+
+class ToPeers(torch.autograd.Function):
+
+    @staticmethod
+    def forward(ctx, x, index, arena, dispatcher, unpermute, combine):
+        ctx.save_for_backward(index)
+        ctx.arena = arena
+        ctx.rows = x.shape[0]
+        if ctx.rows:
+            restored = unpermute(dispatcher, x)
+        else:
+            restored = x.new_zeros((65536, 2048))
+        return combine(dispatcher, restored)
+
+    @staticmethod
+    def backward(ctx, dy):
+        index, = ctx.saved_tensors
+        ctx.arena.publish(dy.contiguous())
+        dx, _ = ctx.arena.fanout(index, ctx.rows)
+        return dx, None, None, None, None, None
+
+
+def install_combine(cls):
+    original = cls.combine_preprocess
+    combine = cls.token_combine
+
+    def preprocess(self, hidden_states):
+        if getattr(self, '_qwen_fanout_index', None) is not None:
+            return hidden_states
+        return original(self, hidden_states)
+
+    def reduce(self, hidden_states):
+        index = getattr(self, '_qwen_fanout_index', None)
+        if index is None:
+            return combine(self, hidden_states)
+        self._qwen_fanout_index = None
+        return ToPeers.apply(hidden_states, index, self._qwen_fanout, self, original, combine)
+
+    cls.combine_preprocess = preprocess
+    cls.token_combine = reduce
