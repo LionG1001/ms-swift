@@ -190,6 +190,12 @@ exec /usr/bin/python3 "$@"
         self.assertFalse((root / 'source.sha256.pending').exists())
         self.assertNotEqual(self.run_script('launch.sh', MASTER_PORT='29870').returncode, 0)
 
+    def test_fold_requires_fanout(self):
+        result = self.run_script('launch.sh', MASTER_PORT='29870', QWEN_EP_FOLD='1')
+        self.assertEqual(result.returncode, 2)
+        self.assertIn('QWEN_EP_FOLD requires', result.stderr)
+        self.assertFalse(self.exec_file.exists())
+
     def test_fanout_requires_compatible_dispatch(self):
         for index, option in enumerate(['MICRO_BATCH', 'QWEN_LOCAL_ROUTE_PACKETS', 'QWEN_COMPACT_PERMUTATION']):
             settings = dict(MICRO_BATCH='2', QWEN_LOCAL_ROUTE_PACKETS='1', QWEN_COMPACT_PERMUTATION='1')

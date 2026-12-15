@@ -62,6 +62,10 @@ export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
 export TMPDIR="$(mktemp -d /tmp/omni-sft.XXXXXXXX)"
 export HF_HOME="$TMPDIR/hf"
 export MODELSCOPE_CACHE="$HF_HOME/modelscope"
+if [[ "$QWEN_EP_FOLD" == 1 && "$QWEN_EP_FANOUT" != 1 ]]; then
+    echo 'QWEN_EP_FOLD requires QWEN_EP_FANOUT=1' >&2
+    exit 2
+fi
 if [[ "$QWEN_EP_FANOUT" == 1 ]]; then
     if [[ "$MICRO_BATCH" != 2 || "$QWEN_COMPACT_PERMUTATION" != 1 || "$QWEN_LOCAL_ROUTE_PACKETS" != 1 ]]; then
         echo 'QWEN_EP_FANOUT requires MBS 2 with compact permutation and local route packets' >&2
