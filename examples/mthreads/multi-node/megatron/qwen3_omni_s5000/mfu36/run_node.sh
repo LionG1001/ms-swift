@@ -20,7 +20,7 @@ done
 [[ ! -e "$WORK/trials/$TRIAL" ]] || { printf 'Trial already exists: %s\n' "$TRIAL" >&2; exit 2; }
 [[ -s "$MODEL_DIR/model.safetensors.index.json" && -s "$DATA_DIR/train.jsonl" && -s "$DATA_DIR/manifest.json" ]]
 if ! mthreads-gmi | awk '
-    $1 ~ /^[0-7]$/ && $2 == "MTT" && $3 == "S5000" && $NF ~ /^0MiB\(/ { idle[$1] = 1 }
+    $1 ~ /^[0-7]$/ && (($2 == "MTT" && $3 == "S5000") || $2 == "X10000") && $NF ~ /^0MiB\(/ { idle[$1] = 1 }
     /No running processes found/ { empty = 1 }
     END { exit !(length(idle) == 8 && empty) }
 '; then
