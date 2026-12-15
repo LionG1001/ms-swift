@@ -301,4 +301,49 @@ def install(*, wgrad=True, dgrad=False):
         return out, [empty] * _EXPERTS, [empty] * _EXPERTS
 
     grouped_linear.general_grouped_gemm = expert_gemm
+    install_fast36()
     return counts
+
+def install_fast36():
+    from transformer_engine.pytorch.module import grouped_linear as gl
+    from mate.gemm import ragged_m_moe_gemm_16bit as gm, ragged_k_moe_gemm_16bit as gk
+    old = gl._GroupedLinear.backward
+    count = Counter()
+    atexit.register(lambda: print(f"FAST36 rank={os.environ.get('RANK')} counts={dict(count)}",flush=True))
+    fwd = gl._GroupedLinear.forward
+    def forward(ctx, inp, meta, *params):
+        out = fwd(ctx, inp, meta, *params)
+        if ctx is not None and inp.device.type=='musa' and ctx.num_gemms==32:
+            ctx.fast36_context=current_context()
+        return out
+    def backward(ctx,dy):
+        if (not getattr(ctx,'fast36_context',None) or dy.dtype!=torch.bfloat16 or ctx.fp8 or ctx.debug or ctx.cpu_offloading
+            or ctx.use_bias or not ctx.fuse_wgrad_accumulation or not ctx.weights_requires_grad or not ctx.requires_dgrad
+            or ctx.save_original_input or (ctx.wgrad_store is not None and ctx.wgrad_store.delay_wgrad_compute())):
+            count['fallback']+=1
+            return old(ctx,dy)
+        attach_context(ctx.fast36_context)
+        saved=gl.restore_from_saved(ctx.tensor_objects,ctx.saved_tensors)
+        xs,ws,orig=saved[:32],saved[32:64],saved[64:96]
+        grads=[fn() for fn in ctx.main_grad_funcs]
+        a,b=ws[0].shape
+        assert (a,b) in _PROJECTIONS and all(t.dtype==torch.bfloat16 for t in (xs[0],ws[0],grads[0]))
+        assert _adjacent(xs) and _adjacent(ws) and _adjacent(grads)
+        y=dy.contiguous().view(-1,a);n=y.shape[0];assert n==sum(ctx.m_splits)
+        x=xs[0].as_strided((n,b),(b,1));w=ws[0].detach().as_strided((32,a,b),(a*b,b,1));dw=grads[0].as_strided((32,a,b),(a*b,b,1))
+        splits=torch.tensor(ctx.m_splits,dtype=torch.int32,device=y.device)
+        dx=torch.empty_like(x);gm(y,w,splits,dx,gemm_mode='per_expert',major_b_mode='N',backend='mubin')
+        if ctx.is_first_microbatch or getattr(ws[0],'overwrite_main_grad',False):dw.zero_()
+        gk(y,x,splits,dw)
+        result=[]
+        for param,grad in zip(orig,grads):
+            param.main_grad=grad
+            if hasattr(param,'grad_added_to_main_grad'):
+                param.grad_added_to_main_grad=True
+                result.append(gl.get_dummy_wgrad(list(grad.shape),param.dtype,zero=True) if getattr(param,'zero_out_wgrad',False) else gl.get_dummy_wgrad(list(grad.shape),param.dtype))
+            else:result.append(None)
+        count[_PROJECTIONS[(a,b)]]+=1
+        return (dx.view(ctx.inp_shape),None,*result,*([None]*32))
+    gl._GroupedLinear.forward=staticmethod(forward)
+    gl._GroupedLinear.backward=staticmethod(backward)
+    return old,backward
