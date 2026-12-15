@@ -72,6 +72,38 @@ def install(trainer, rank):
     ]
     if not fused:
         raise RuntimeError('Optimizer state paging requires a non-capturable TE FusedAdam shard')
+    import atexit
+    from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
+    assert len(chain)==2 and all(isinstance(o,DistributedOptimizer) and not o.ddp_config.overlap_param_gather and not o.ddp_config.use_megatron_fsdp for o in chain)
+    first,last=chain
+    assert len(first.model_chunks)==len(last.model_chunks)==1 and first.model_chunks[0] is last.model_chunks[0]
+    chunk=first.model_chunks[0];groups=chunk.bucket_groups+chunk.expert_parallel_bucket_groups
+    assert len(groups)==2
+    counters=[0,0,0,0];sync0=first.start_param_sync_for_bucket_group_subset;sync1=last.start_param_sync_for_bucket_group_subset
+    buckets=[b for g in groups for b in g.buckets];assert all(b.param_data is not None and b.param_data.is_contiguous() for b in buckets)
+    def delay42():
+        assert counters[0]==counters[1]
+        counters[0]+=1
+    def once42():
+        assert counters[0]==counters[1]+1
+        sync1();counters[1]+=1
+        if counters[1]==1:
+            # Compare every buffer element after both updates against a second identical collect.
+            refs=[b.param_data.detach().view(-1).cpu() for b in buckets]
+            sync0()
+            for b,ref in zip(buckets,refs):
+                x=b.param_data.detach().view(-1)
+                for part,t in zip(x.split(64*1024*1024),ref.split(64*1024*1024)):
+                    assert torch.equal(t,part.cpu());counters[2]+=part.numel()
+            print(f"ONCE42 rank={rank} elements={counters[2]}",flush=True)
+    first.start_param_sync_for_bucket_group_subset=delay42
+    last.start_param_sync_for_bucket_group_subset=once42
+    raw=chunk._start_bucket_group_param_sync
+    def counted(*a,**kw):
+        counters[3]+=1
+        return raw(*a,**kw)
+    chunk._start_bucket_group_param_sync=counted
+    atexit.register(lambda:print(f"ONCE42 rank={rank} hits={counters}",flush=True))
     pager = OptimizerStatePager(fused)
     original_train = trainer.train_step
     original_update = optimizer.step
