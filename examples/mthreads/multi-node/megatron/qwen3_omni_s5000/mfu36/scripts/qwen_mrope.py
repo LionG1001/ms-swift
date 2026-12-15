@@ -287,6 +287,11 @@ def install():
                             flush=True)
                     return original(t, freqs, rotary_interleaved, mla_rotary_interleaved, multi_latent_attention,
                                     mscale, inverse, mla_output_remove_interleaving, **kwargs)
+                f,ver=t._rot40
+                assert f is freqs and ver==freqs._version and mscale==1.0
+                del t._rot40
+                counts['rot40']+=1
+                return t
                 version = None if freqs.is_inference() else freqs._version
                 saved = getattr(freqs, '_qwen_mrope_tables', None)
                 if saved is None or saved[0] != version or version is None:

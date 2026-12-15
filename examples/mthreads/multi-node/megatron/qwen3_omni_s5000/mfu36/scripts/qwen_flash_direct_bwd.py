@@ -280,6 +280,18 @@ def _error39(a,b):
     return (n/max(d,1e-30))**0.5
 def _install39():
     from megatron.core.transformer.attention import SelfAttention,apply_module
+    import qwen_mrope as mr
+    forward=SelfAttention.forward
+    @wraps(forward)
+    def withfreq(self,*args,**kw):
+        f=kw.get('rotary_pos_emb',args[4] if len(args)>4 else None)
+        if isinstance(f,tuple):
+            assert f[0] is f[1]
+            f=f[0]
+        self._freq40=f
+        try:return forward(self,*args,**kw)
+        finally:self._freq40=None
+    SelfAttention.forward=withfreq
     orig=SelfAttention.get_query_key_value_tensors
     @wraps(orig)
     def get(self,hidden_states,key_value_states=None,output_gate=False,split_qkv=True):
@@ -290,14 +302,95 @@ def _install39():
         x,_=apply_module(self.linear_qkv)(hidden_states)
         assert x.is_contiguous() and x.shape==(8192,2,5120) and a.eps==b.eps and not a.zero_centered_gamma and not b.zero_centered_gamma
         assert x.dtype==a.weight.dtype==b.weight.dtype==torch.bfloat16 and a.weight.numel()==b.weight.numel()==128
-        q,k,v=QK39.apply(x,a.weight,b.weight,a.eps)
+        f=self._freq40
+        assert f.shape==(8192,2,1,128) and not f.requires_grad
+        saved=getattr(f,'_qwen_mrope_tables',None)
+        if saved is None or saved[0]!=f._version:
+            saved=f._qwen_mrope_tables=(f._version,mr.coefficients(f))
+        co,si=saved[1]
+        q,k,v=QK40.apply(x,a.weight,b.weight,a.eps,co,si)
+        q._rot40=k._rot40=(f,f._version)
         if not _cnt39[0]:
             with torch.no_grad():
-                l,m,n=x.view(8192,2,4,1280).split([1024,128,128],dim=3)
-                errs=[_error39(q,a(l.reshape(8192,2,32,128))),_error39(k,b(m))]
-                print(f"QKF39 rank={os.environ['RANK']} errs={errs}",flush=True)
-                assert torch.equal(v,n) and all(0<=e<0.001 for e in errs)
+                errs=[]
+                for h,w,z in [(8,a.weight,q),(1,b.weight,k)]:
+                    yy,_=f39(x,w,h,a.eps)
+                    errs.append(_error39(z,mr.rotate_pairs(yy,co,si,2048)))
+                    del yy
+                print(f"QKF40 rank={os.environ['RANK']} errs={errs}",flush=True)
+                assert torch.equal(v,x.view(8192,2,4,10,128)[:,:,:,9,:]) and all(0<=e<0.001 for e in errs)
         _cnt39[0]+=1
         return q,k,v
     SelfAttention.get_query_key_value_tensors=get
-    atexit.register(lambda:print(f"QK39 rank={os.environ['RANK']} hits={_cnt39}",flush=True))
+    atexit.register(lambda:print(f"QK40 rank={os.environ['RANK']} hits={_cnt39}",flush=True))
+
+@triton.jit
+def _qkf40(X,W,Y,S,CO,SI,E:tl.constexpr,H:tl.constexpr,O:tl.constexpr):
+    r=tl.program_id(0)*32+tl.arange(0,32);c=tl.arange(0,64)
+    j=(r//H*10+O+r%H)*128
+    i=j[:,None]+c[None,:];t=(r//(4*H))[:,None]*128+c[None,:]
+    x=tl.load(X+i).to(tl.float32);y=tl.load(X+i+64).to(tl.float32)
+    inv=tl.rsqrt(tl.sum(x*x+y*y,1)*(1./128.)+E)
+    tl.store(S+r,inv)
+    l=((x*inv[:,None])*tl.load(W+c).to(tl.float32)[None,:]).to(tl.bfloat16).to(tl.float32)
+    u=((y*inv[:,None])*tl.load(W+c+64).to(tl.float32)[None,:]).to(tl.bfloat16).to(tl.float32)
+    o=r[:,None]*128+c[None,:]
+    tl.store(Y+o,(l*tl.load(CO+t).to(tl.float32)).to(tl.bfloat16).to(tl.float32)-(u*tl.load(SI+t).to(tl.float32)).to(tl.bfloat16).to(tl.float32))
+    tl.store(Y+o+64,(u*tl.load(CO+t+64).to(tl.float32)).to(tl.bfloat16).to(tl.float32)+(l*tl.load(SI+t+64).to(tl.float32)).to(tl.bfloat16).to(tl.float32))
+@triton.jit
+def _qkb40(X,W,D,S,Y,P,V,CO,SI,L:tl.constexpr,M:tl.constexpr,N:tl.constexpr,H:tl.constexpr,O:tl.constexpr,A:tl.constexpr,B:tl.constexpr,C:tl.constexpr):
+    pid=tl.program_id(0);r=pid*32+tl.arange(0,32);c=tl.arange(0,64)
+    i=(r//H*10+O+r%H)[:,None]*128+c[None,:];t=(r//(4*H))[:,None]*128+c[None,:]
+    inv=tl.load(S+r).to(tl.float32)
+    x=tl.load(X+i).to(tl.float32)*inv[:,None];y=tl.load(X+i+64).to(tl.float32)*inv[:,None]
+    off=(r//(8*H)*L+(r//(4*H)%2)*M+(r%(4*H))*N)[:,None]+c[None,:]
+    l=tl.load(D+off).to(tl.float32);u=tl.load(D+off+64).to(tl.float32)
+    g=((l*tl.load(CO+t).to(tl.float32)).to(tl.bfloat16).to(tl.float32)+(u*tl.load(SI+t+64).to(tl.float32)).to(tl.bfloat16).to(tl.float32)).to(tl.bfloat16).to(tl.float32)
+    h=((u*tl.load(CO+t+64).to(tl.float32)).to(tl.bfloat16).to(tl.float32)-(l*tl.load(SI+t).to(tl.float32)).to(tl.bfloat16).to(tl.float32)).to(tl.bfloat16).to(tl.float32)
+    a=g*tl.load(W+c).to(tl.float32)[None,:];b=h*tl.load(W+c+64).to(tl.float32)[None,:]
+    avg=tl.sum(x*a+y*b,1)*(1./128.)
+    tl.store(Y+i,(a-x*avg[:,None])*inv[:,None]);tl.store(Y+i+64,(b-y*avg[:,None])*inv[:,None])
+    tl.store(P+pid*128+c,tl.sum(x*g,0));tl.store(P+pid*128+c+64,tl.sum(y*h,0))
+    if H==1:
+        vi=((r//8)*A+((r//4)%2)*B+(r%4)*C)[:,None]+c[None,:]
+        tl.store(Y+i+128,tl.load(V+vi));tl.store(Y+i+192,tl.load(V+vi+64))
+@triton.jit
+def _last40(P,Y,N:tl.constexpr):
+    c=tl.program_id(0)*4+tl.arange(0,4)
+    a=tl.full([128,4],0,tl.float32)
+    for j in range(N//128):
+        r=j*128+tl.arange(0,128)
+        a+=tl.load(P+r[:,None]*128+c[None,:])
+    tl.store(Y+c,tl.sum(a,0))
+def f40(x,w,h,e,co,si):
+    y=x.new_empty((8192,2,4*h,128));s=x.new_empty(65536*h,dtype=torch.float32)
+    _qkf40[(2048*h,)](x,w,y,s,co,si,e,h,0 if h==8 else 8,num_warps=4)
+    return y,s
+def b40(x,w,d,s,y,v,h,co,si):
+    n=2048*h;p=s.new_empty((n,128));dw=torch.empty_like(w)
+    _qkb40[(n,)](x,w,d,s,y,p,v,co,si,*d.stride()[:3],h,0 if h==8 else 8,*v.stride()[:3],num_warps=4)
+    _last40[(32,)](p,dw,n,num_warps=4)
+    return dw
+class QK40(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx,x,a,b,e,co,si):
+        ctx.e=e
+        q,u=f40(x,a,8,e,co,si);k,t=f40(x,b,1,e,co,si);ctx.save_for_backward(x,a,b,u,t,co,si)
+        return q,k,x.view(8192,2,4,10,128)[:,:,:,9,:]
+    @staticmethod
+    def backward(ctx,dq,dk,dv):
+        x,a,b,u,t,co,si=ctx.saved_tensors;y=torch.empty_like(x);assert dv.stride(-1)==1
+        assert dq.stride(-1)==dk.stride(-1)==1
+        da=b40(x,a,dq,u,y,dv,8,co,si);db=b40(x,b,dk,t,y,dv,1,co,si)
+        if not _cnt39[1]:
+            import qwen_mrope as mr
+            ref=torch.empty_like(x);errs=[]
+            for h,w,d,got in [(1,b,dk,db),(8,a,dq,da)]:
+                yy,ss=f39(x,w,h,ctx.e);del yy
+                dw=b39(x,w,mr.rotate_pairs(d,co,si,2048,backward=True),ss,ref,dv,h)
+                errs.append(_error39(got,dw))
+            errs.append(_error39(y,ref))
+            print(f"QKB40 rank={os.environ['RANK']} errs={errs}",flush=True)
+            assert all(0<=v<0.001 for v in errs)
+        _cnt39[1]+=1
+        return y,da,db,None,None,None
