@@ -336,8 +336,15 @@ class Fusion36(torch.autograd.Function):
         ctx.g=g
         z=pack36(x,128,1);y=z.new_empty(z.numel()*4)
         dist.all_gather_into_tensor(y,z,group=g)
-        mt,m=make_row_id_map_prefix(mask,65536,32)
-        h,o,i=fused36(y,m,p,n,8)
+        mt,o,i=joinrows36(mask,p,n)
+        h=y.new_empty((n,2048),dtype=torch.bfloat16)
+        _directdecode36[(n,)](y,i,h,128,num_warps=8)
+        if _fh[0]<(18 if int(os.environ['RANK'])<8 else 30):
+            original,m=make_row_id_map_prefix(mask,65536,32)
+            ir=torch.empty_like(i);pr=torch.empty_like(o)
+            _inverse36[(4096,)](m,p,ir,pr)
+            assert torch.equal(original,mt) and torch.equal(i,ir) and torch.equal(o,pr)
+            _jh[1]+=1
         if not _fh[0]:
             a=_measuredq(x,g,0)
             u,v=te.tex.moe_permute_mask(te.TE_DType[a.dtype],a,m,p,65536,32,n,2048)
@@ -392,3 +399,27 @@ class Dual36(torch.autograd.Function):
             _four36[3]+=1;_qhits[3]+=1
         _dh[1]+=1
         return dx,None,None,None
+
+_jh=[0,0]
+atexit.register(lambda:print(f"JOIN36 rank={os.environ['RANK']} hits={_jh}",flush=True))
+@triton.jit
+def _join36(M,T,P,I,O):
+    bid=tl.program_id(0)
+    row=(bid%256)*256+tl.arange(0,256)
+    e=bid//256
+    off=bid*256+tl.arange(0,256)
+    local=tl.load(M+off).to(tl.int32)
+    prev=tl.load(T+bid-1,mask=bid>0,other=0).to(tl.int32)
+    dst=prev+local-1
+    valid=local>0
+    tl.store(M+off,tl.where(valid,dst,-1))
+    tl.store(I+dst,row,valid)
+    tl.store(O+dst,tl.load(P+row*32+e,mask=valid,other=0.),valid)
+def joinrows36(mask,p,n):
+    from transformer_engine.pytorch.triton.permutation import _row_id_map_pass_1_kernel_musa
+    mt=p.new_empty((32,65536),dtype=torch.int64);t=mt.new_empty((32,256))
+    _row_id_map_pass_1_kernel_musa[(32,256)](mask,mt,t,65536,32,1,256)
+    pre=t.view(-1).cumsum(0);i=p.new_empty(n,dtype=torch.int32);o=p.new_empty(n)
+    _join36[(8192,)](mt,pre,p,i,o,num_warps=2)
+    _jh[0]+=1
+    return mt,o,i
