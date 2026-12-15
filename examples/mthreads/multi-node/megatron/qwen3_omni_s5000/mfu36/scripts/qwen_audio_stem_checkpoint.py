@@ -37,6 +37,18 @@ def _first_two(encoder, chunk, packed_weights):
     if (packed_weights is not None and chunk.shape[1:]==(1,128,100) and not chunk.requires_grad and
         conv.weight.shape==(480,1,3,3) and conv.stride==(2,2) and conv.padding==(1,1) and conv.dilation==(1,1)):
         _counts36[0]+=1
+        if _counts36[0]==1:
+            with torch.no_grad():
+                from qwen_audio_gelu import gelu_to_nhwc
+                sub=chunk[:8].contiguous()
+                native=conv(sub)
+                ref=gelu_to_nhwc(native,lookup=True).permute(0,2,3,1).contiguous().view(-1,480)
+                m=sub.shape[0]*3200;patch=sub.new_empty(m,9);_patch36[(triton.cdiv(m,128),)](sub,patch,m,16)
+                assert torch.equal(patch,F.unfold(sub.float(),3,padding=1,stride=2).transpose(1,2).reshape(m,9).bfloat16())
+                w=conv.weight.flatten(1);b=conv.bias
+                for label,val in [('current',F.linear(patch,w,b)),('separate',F.linear(patch,w)+b),('fp32',F.linear(patch.float(),w.float(),b.float()).bfloat16()),('biasfirst',F.linear(F.pad(patch,(1,0),value=1.),torch.cat([b[:,None],w],1))),('biaslast',F.linear(F.pad(patch,(0,1),value=1.),torch.cat([w,b[:,None]],1)))]:
+                    val=F.gelu(val);diff=val.float()-ref.float()
+                    print(f"STEMCHECK36 rank={os.environ['RANK']} mode={label} n={diff.numel()} neq={diff.count_nonzero().item()} max={diff.abs().max().item()} rel={(diff.norm()/ref.float().norm()).item()}",flush=True)
         chunk=alt(chunk.contiguous(),conv.weight,conv.bias)
     else:
         if not _counts36[1]:print(f"PATCHFALL36 shape={chunk.shape} grad={chunk.requires_grad} packed={packed_weights is not None}",flush=True)
