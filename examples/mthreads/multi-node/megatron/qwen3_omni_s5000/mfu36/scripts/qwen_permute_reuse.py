@@ -22,7 +22,16 @@ def dispatch_with_probs(dispatcher, hidden_states, probs, permute, use_fused):
     dispatcher.hidden_shape_before_permute = hidden_states.shape
     dispatcher.local_map = local_expert_columns(dispatcher, dispatcher.routing_map)
     local_probs = local_expert_columns(dispatcher, probs)
-    counts = dispatcher.local_map.sum(dim=0).cpu()
+    event,counts=dispatcher._count36
+    dispatcher._count36=None
+    if event.query():
+        _ready36[0]+=1
+    else:
+        event.synchronize()
+        _ready36[1]+=1
+    if _ready36[0]+_ready36[1]<=2:
+        assert torch.equal(counts,dispatcher.local_map.sum(dim=0).cpu())
+
     count = counts.sum().item()
     dispatcher.s5000_fused_mapping = use_fused and count > 0
     hidden, local_probs, mapping, _, _ = permute(
@@ -84,6 +93,12 @@ def install(*, fused=False):
             self._order36=torch.tensor(self._physical36,device=probs.device,dtype=torch.int32)
             self._inverse36=torch.tensor(self._logical36,device=probs.device,dtype=torch.int32)
         probs,self.routing_map=Route36.apply(probs,self.routing_map,self._order36,self._inverse36,group)
+        assert getattr(self,'_count36',None) is None
+        host=torch.empty(32,dtype=torch.int64,pin_memory=True)
+        host.copy_(self.routing_map.sum(dim=0),non_blocking=True)
+        done=torch.musa.Event()
+        done.record()
+        self._count36=done,host
         self._routed36=True
         hit[0]+=1
         hidden_states=token_dispatcher.gather_from_sequence_parallel_region(hidden_states,group=group,use_global_buffer=True)
@@ -134,3 +149,8 @@ class Route36(torch.autograd.Function):
         result=grad.new_empty((ctx.n,128))
         _back[(ctx.n//8,)](recv,ctx.inverse,result,ctx.n)
         return result,None,None,None,None
+
+import atexit
+_side36=None
+_ready36=[0,0]
+atexit.register(lambda:print(f"COUNT36 rank={os.environ.get('RANK')} ready={_ready36[0]} waited={_ready36[1]}",flush=True))
