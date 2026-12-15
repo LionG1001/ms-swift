@@ -54,6 +54,11 @@ def install():
         active, tail, local_limit = scheduled.get()
         if active is None or not self.training or not torch.is_grad_enabled():
             return original_moe(self, *args, **kwargs)
+        if 29 <= self.layer_number <= 48:
+            if 'retained' not in reported:
+                print(f"RETAIN36 rank={os.environ['RANK']} first={self.layer_number} previous={self.experts.activation_recompute}",flush=True)
+                reported.add('retained')
+            self.experts.activation_recompute = False
         if self.moe_layer_recompute and selected_per_window > 0:
             self.moe_layer_recompute = active
             try:
