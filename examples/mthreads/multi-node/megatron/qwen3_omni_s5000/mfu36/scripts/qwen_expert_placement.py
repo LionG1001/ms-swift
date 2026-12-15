@@ -18,18 +18,18 @@ def read_placement(path):
 
 
 def rekey_experts(state, prefix, destinations):
-    expert_prefix = f"{prefix}experts."
-    pattern = re.compile(rf"{re.escape(expert_prefix)}(\d+)(\..+)")
+    expert_prefix = f'{prefix}experts.'
+    pattern = re.compile(rf'{re.escape(expert_prefix)}(\d+)(\..+)')
     for logical_id in range(len(destinations)):
         for projection in ('gate_proj', 'up_proj', 'down_proj'):
-            if f"{expert_prefix}{logical_id}.{projection}.weight" not in state:
-                raise ValueError(f"Expected ungrouped Omni expert weights for {expert_prefix}{logical_id}")
+            if f'{expert_prefix}{logical_id}.{projection}.weight' not in state:
+                raise ValueError(f'Expected ungrouped Omni expert weights for {expert_prefix}{logical_id}')
     remapped = {}
     for name, tensor in state.items():
         match = pattern.fullmatch(name)
         if match is not None:
             source = int(match[1])
-            name = f"{expert_prefix}{destinations[source]}{match[2]}"
+            name = f'{expert_prefix}{destinations[source]}{match[2]}'
         remapped[name] = tensor
     return remapped
 
@@ -49,10 +49,10 @@ def install():
     def assign_layer_number(self, layer_number):
         set_layer_number(self, layer_number)
         dispatcher = self.token_dispatcher
-        if (dispatcher.ep_size != 4 or self.config.num_moe_experts != 128 or self.config.num_layers != len(orders)):
+        if dispatcher.ep_size != 4 or self.config.num_moe_experts != 128 or self.config.num_layers != len(orders):
             raise ValueError('Omni expert placement requires the 48-layer Thinker with EP4')
         if not 1 <= layer_number <= len(orders):
-            raise ValueError(f"Unexpected Omni MoE layer number {layer_number}")
+            raise ValueError(f'Unexpected Omni MoE layer number {layer_number}')
         if isinstance(dispatcher, MoEAllGatherTokenDispatcher) and not self.config.moe_permute_fusion:
             order = orders[layer_number - 1]
             dispatcher._physical36 = order

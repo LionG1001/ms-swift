@@ -25,7 +25,7 @@ def install():
 
     scheduled = ContextVar('qwen_checkpoint_this_microbatch', default=(None, False, None))
     local_experts = ContextVar('qwen_checkpoint_local_experts', default=None)
-    mb43=ContextVar('mb43',default=None)
+    mb43 = ContextVar('mb43', default=None)
     original_step = schedules.forward_step
     original_moe = MoELayer.forward
     original_experts = TEGroupedMLP.forward
@@ -44,7 +44,7 @@ def install():
             active = window > 1 and index % window < selected_per_window
             tail = stages > 1 and window == 1 and tail_layers > 0
             local_limit = head_limit if stage == 0 else None
-        mtok=mb43.set(index)
+        mtok = mb43.set(index)
         token = scheduled.set((active, tail, local_limit))
         try:
             return original_step(*args, **kwargs)
@@ -57,14 +57,18 @@ def install():
         active, tail, local_limit = scheduled.get()
         if active is None or not self.training or not torch.is_grad_enabled():
             return original_moe(self, *args, **kwargs)
-        if mb43.get()==0 and self.layer_number in (8,32):_pager43.release43()
-        if mb43.get()==31 and self.layer_number==10:
-            x=args[0] if args else kwargs['hidden_states']
+        if mb43.get() == 0 and self.layer_number in (8, 32):
+            _pager43.release43()
+        if mb43.get() == 31 and self.layer_number == 10:
+            x = args[0] if args else kwargs['hidden_states']
             assert x.requires_grad
             x.register_hook(_pager43.prefetch43)
         if 19 <= self.layer_number <= 48:
             if 'retained' not in reported:
-                print(f"RETAIN36 rank={os.environ['RANK']} first={self.layer_number} previous={self.experts.activation_recompute}",flush=True)
+                print(
+                    f'RETAIN36 rank={os.environ["RANK"]} first={self.layer_number} previous={self.experts.activation_recompute}',
+                    flush=True,
+                )
                 reported.add('retained')
             self.experts.activation_recompute = False
         if self.moe_layer_recompute and selected_per_window > 0:
@@ -85,11 +89,15 @@ def install():
 
     @wraps(original_experts)
     def experts_forward(self, *args, **kwargs):
-        if (self is not local_experts.get() or not self.activation_recompute or kwargs.get('output_buffer') is not None
-                or kwargs.get('grad_input_buffer') is not None):
+        if (
+            self is not local_experts.get()
+            or not self.activation_recompute
+            or kwargs.get('output_buffer') is not None
+            or kwargs.get('grad_input_buffer') is not None
+        ):
             return original_experts(self, *args, **kwargs)
         if 'local' not in reported:
-            print(f"QWEN_MOE_RECOMPUTE_WINDOW rank={os.environ.get('RANK', '?')} local_experts active", flush=True)
+            print(f'QWEN_MOE_RECOMPUTE_WINDOW rank={os.environ.get("RANK", "?")} local_experts active', flush=True)
             reported.add('local')
         expert_context = copy_context()
 

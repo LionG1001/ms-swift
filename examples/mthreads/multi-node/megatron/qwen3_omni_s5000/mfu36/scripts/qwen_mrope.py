@@ -21,9 +21,23 @@ def _bf16(value, interpreter: tl.constexpr):
 
 
 @triton.jit
-def _rotate(source, cos, sin, output, size, batch: tl.constexpr, heads: tl.constexpr, width: tl.constexpr,
-            ss: tl.constexpr, sb: tl.constexpr, sh: tl.constexpr, sd: tl.constexpr, backward: tl.constexpr,
-            interpreter: tl.constexpr, block: tl.constexpr):
+def _rotate(
+    source,
+    cos,
+    sin,
+    output,
+    size,
+    batch: tl.constexpr,
+    heads: tl.constexpr,
+    width: tl.constexpr,
+    ss: tl.constexpr,
+    sb: tl.constexpr,
+    sh: tl.constexpr,
+    sd: tl.constexpr,
+    backward: tl.constexpr,
+    interpreter: tl.constexpr,
+    block: tl.constexpr,
+):
     idx = tl.program_id(0) * block + tl.arange(0, block)
     dim = idx % width
     head = (idx // width) % heads
@@ -50,7 +64,7 @@ def rotate(source, cos, sin, *, backward=False):
     _, batch, heads, width = source.shape
     output = source.new_empty(source.shape)
     block = 1024
-    _rotate[(triton.cdiv(source.numel(), block), )](
+    _rotate[(triton.cdiv(source.numel(), block),)](
         source,
         cos,
         sin,
@@ -69,7 +83,6 @@ def rotate(source, cos, sin, *, backward=False):
 
 
 class MRoPE(torch.autograd.Function):
-
     @staticmethod
     def forward(ctx, source, cos, sin):
         ctx.save_for_backward(cos, sin)
@@ -82,8 +95,9 @@ class MRoPE(torch.autograd.Function):
 
 
 @triton.jit
-def _paired_results(left, right, cos_left, cos_right, sin_left, sin_right, backward: tl.constexpr,
-                    interpreter: tl.constexpr):
+def _paired_results(
+    left, right, cos_left, cos_right, sin_left, sin_right, backward: tl.constexpr, interpreter: tl.constexpr
+):
     direct_left = _bf16(left * cos_left, interpreter).to(tl.float32)
     direct_right = _bf16(right * cos_right, interpreter).to(tl.float32)
     if backward:
@@ -96,9 +110,23 @@ def _paired_results(left, right, cos_left, cos_right, sin_left, sin_right, backw
 
 
 @triton.jit
-def _rotate_pairs(source, cos, sin, output, size, batch: tl.constexpr, heads: tl.constexpr, half: tl.constexpr,
-                  ss: tl.constexpr, sb: tl.constexpr, sh: tl.constexpr, sd: tl.constexpr, backward: tl.constexpr,
-                  interpreter: tl.constexpr, block: tl.constexpr):
+def _rotate_pairs(
+    source,
+    cos,
+    sin,
+    output,
+    size,
+    batch: tl.constexpr,
+    heads: tl.constexpr,
+    half: tl.constexpr,
+    ss: tl.constexpr,
+    sb: tl.constexpr,
+    sh: tl.constexpr,
+    sd: tl.constexpr,
+    backward: tl.constexpr,
+    interpreter: tl.constexpr,
+    block: tl.constexpr,
+):
     idx = tl.program_id(0) * block + tl.arange(0, block)
     dim = idx % half
     head = (idx // half) % heads
@@ -202,7 +230,7 @@ def rotate_pairs(source, cos, sin, block, *, backward=False):
         )
         return output
     size = source.numel() // 2
-    _rotate_pairs[(triton.cdiv(size, block), )](
+    _rotate_pairs[(triton.cdiv(size, block),)](
         source,
         cos,
         sin,
@@ -221,7 +249,6 @@ def rotate_pairs(source, cos, sin, block, *, backward=False):
 
 
 class PairedMRoPE(torch.autograd.Function):
-
     @staticmethod
     def forward(ctx, source, cos, sin, block):
         ctx.save_for_backward(cos, sin)
@@ -258,39 +285,65 @@ def install():
     @contextmanager
     def patch(layer):
         with original_context(layer):
-            if (layer.config.apply_rope_fusion or layer.config.multi_latent_attention
-                    or layer.config.attention_scaling != 1.0):
+            if (
+                layer.config.apply_rope_fusion
+                or layer.config.multi_latent_attention
+                or layer.config.attention_scaling != 1.0
+            ):
                 yield
                 return
             original = rope_utils._apply_rotary_pos_emb_bshd
 
             @wraps(original)
-            def apply(t,
-                      freqs,
-                      rotary_interleaved=False,
-                      mla_rotary_interleaved=None,
-                      multi_latent_attention=None,
-                      mscale=1.0,
-                      inverse=False,
-                      mla_output_remove_interleaving=False,
-                      **kwargs):
-                if (t.device.type != 'musa' or t.dtype != torch.bfloat16 or t.ndim != 4 or not t.numel()
-                        or t.shape[-1] != 128 or freqs.shape != (*t.shape[:2], 1, t.shape[-1])
-                        or freqs.device != t.device or freqs.requires_grad or rotary_interleaved
-                        or mla_rotary_interleaved or multi_latent_attention or inverse or mla_output_remove_interleaving
-                        or kwargs):
+            def apply(
+                t,
+                freqs,
+                rotary_interleaved=False,
+                mla_rotary_interleaved=None,
+                multi_latent_attention=None,
+                mscale=1.0,
+                inverse=False,
+                mla_output_remove_interleaving=False,
+                **kwargs,
+            ):
+                if (
+                    t.device.type != 'musa'
+                    or t.dtype != torch.bfloat16
+                    or t.ndim != 4
+                    or not t.numel()
+                    or t.shape[-1] != 128
+                    or freqs.shape != (*t.shape[:2], 1, t.shape[-1])
+                    or freqs.device != t.device
+                    or freqs.requires_grad
+                    or rotary_interleaved
+                    or mla_rotary_interleaved
+                    or multi_latent_attention
+                    or inverse
+                    or mla_output_remove_interleaving
+                    or kwargs
+                ):
                     counts['fallback'] += 1
                     if counts['fallback'] == 1:
                         print(
-                            f"QWEN_MROPE fallback rank={rank} input={tuple(t.shape)} "
-                            f"freqs={tuple(freqs.shape)} dtype={t.dtype}",
-                            flush=True)
-                    return original(t, freqs, rotary_interleaved, mla_rotary_interleaved, multi_latent_attention,
-                                    mscale, inverse, mla_output_remove_interleaving, **kwargs)
-                f,ver=t._rot40
-                assert f is freqs and ver==freqs._version and mscale==1.0
+                            f'QWEN_MROPE fallback rank={rank} input={tuple(t.shape)} '
+                            f'freqs={tuple(freqs.shape)} dtype={t.dtype}',
+                            flush=True,
+                        )
+                    return original(
+                        t,
+                        freqs,
+                        rotary_interleaved,
+                        mla_rotary_interleaved,
+                        multi_latent_attention,
+                        mscale,
+                        inverse,
+                        mla_output_remove_interleaving,
+                        **kwargs,
+                    )
+                f, ver = t._rot40
+                assert f is freqs and ver == freqs._version and mscale == 1.0
                 del t._rot40
-                counts['rot40']+=1
+                counts['rot40'] += 1
                 return t
                 version = None if freqs.is_inference() else freqs._version
                 saved = getattr(freqs, '_qwen_mrope_tables', None)
@@ -303,7 +356,7 @@ def install():
                     tables = saved[1]
                 counts['fused'] += 1
                 if counts['fused'] == 1:
-                    print(f"QWEN_MROPE active rank={rank} shape={tuple(t.shape)}", flush=True)
+                    print(f'QWEN_MROPE active rank={rank} shape={tuple(t.shape)}', flush=True)
                 if paired:
                     counts['paired'] += 1
                     if paired_block == 2048 and t.shape[2] in (4, 32):
@@ -319,4 +372,4 @@ def install():
 
     patch._qwen_mrope = True
     TransformerLayer._patch_apply_rotary_pos_emb = patch
-    atexit.register(lambda: print(f"QWEN_MROPE rank={rank} counts={dict(counts)}", flush=True))
+    atexit.register(lambda: print(f'QWEN_MROPE rank={rank} counts={dict(counts)}', flush=True))
