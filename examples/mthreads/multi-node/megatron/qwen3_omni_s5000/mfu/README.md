@@ -39,3 +39,5 @@ python -B -m unittest discover -s tests -v
 ```
 
 See [EP4 row fanout on MUSA](docs/ep-fanout.md) for the optional two-way dispatcher, its hardware requirements and validation.
+
+[EP4 row restoration and reduction](docs/ep-fold.md) documents the optional BF16 combine path on top of fanout.
