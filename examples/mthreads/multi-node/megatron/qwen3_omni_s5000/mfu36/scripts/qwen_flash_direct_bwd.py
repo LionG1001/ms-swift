@@ -47,6 +47,7 @@ def _backward(operation, ctx, upstream):
 
 def install():
     _install37()
+    _install39()
     rank = os.environ.get('RANK', '?')
     try:
         from flash_attn.backends.musa import _resolve_extension_op
@@ -202,3 +203,101 @@ def wide38(d,x,s,w,b,nw):
     _wide38[(n,)](x,d,s,w,dx,p,b,num_warps=nw)
     _widelast[(128,)](p,dw,n,16,num_warps=4)
     return dx,dw
+
+import torch,triton,triton.language as tl
+@triton.jit
+def _qkf39(X,W,Y,S,E:tl.constexpr,H:tl.constexpr,O:tl.constexpr):
+    r=tl.program_id(0)*32+tl.arange(0,32);c=tl.arange(0,128)
+    j=(r//H*10+O+r%H)*128
+    x=tl.load(X+j[:,None]+c[None,:]).to(tl.float32)
+    inv=tl.rsqrt(tl.sum(x*x,1)*(1./128.)+E)
+    tl.store(S+r,inv)
+    tl.store(Y+r[:,None]*128+c[None,:],(x*inv[:,None])*tl.load(W+c).to(tl.float32)[None,:])
+@triton.jit
+def _qkb39(X,W,D,S,Y,P,V,H:tl.constexpr,O:tl.constexpr,A:tl.constexpr,B:tl.constexpr,C:tl.constexpr):
+    pid=tl.program_id(0);r=pid*32+tl.arange(0,32);c=tl.arange(0,128)
+    j=(r//H*10+O+r%H)*128
+    inv=tl.load(S+r).to(tl.float32)
+    z=tl.load(X+j[:,None]+c[None,:]).to(tl.float32)*inv[:,None]
+    g=tl.load(D+r[:,None]*128+c[None,:]).to(tl.float32)
+    a=g*tl.load(W+c).to(tl.float32)[None,:]
+    avg=tl.sum(z*a,1)*(1./128.)
+    tl.store(Y+j[:,None]+c[None,:],(a-z*avg[:,None])*inv[:,None])
+    tl.store(P+pid*128+c,tl.sum(z*g,0))
+    if H==1:
+        v=tl.load(V+((r//8)*A+((r//4)%2)*B+(r%4)*C)[:,None]+c[None,:])
+        tl.store(Y+j[:,None]+128+c[None,:],v)
+@triton.jit
+def _last39(P,Y,N:tl.constexpr):
+    c=tl.program_id(0)*4+tl.arange(0,4)
+    a=tl.full([128,4],0,tl.float32)
+    for j in range(N//128):
+        r=j*128+tl.arange(0,128)
+        a+=tl.load(P+r[:,None]*128+c[None,:])
+    tl.store(Y+c,tl.sum(a,0))
+def f39(x,w,h,e):
+    y=x.new_empty((8192,2,4*h,128));s=x.new_empty(65536*h,dtype=torch.float32)
+    _qkf39[(2048*h,)](x,w,y,s,e,h,0 if h==8 else 8,num_warps=4)
+    return y,s
+def b39(x,w,d,s,y,v,h):
+    n=2048*h;p=s.new_empty((n,128));dw=torch.empty_like(w)
+    _qkb39[(n,)](x,w,d.contiguous(),s,y,p,v,h,0 if h==8 else 8,*v.stride()[:3],num_warps=4)
+    _last39[(32,)](p,dw,n,num_warps=4)
+    return dw
+class QK39(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx,x,a,b,e):
+        ctx.e=e
+        q,u=f39(x,a,8,e);k,t=f39(x,b,1,e);ctx.save_for_backward(x,a,b,u,t)
+        return q,k,x.view(8192,2,4,10,128)[:,:,:,9,:]
+    @staticmethod
+    def backward(ctx,dq,dk,dv):
+        x,a,b,u,t=ctx.saved_tensors;y=torch.empty_like(x);assert dv.stride(-1)==1
+        da=b39(x,a,dq,u,y,dv,8);db=b39(x,b,dk,t,y,dv,1)
+        if not _cnt39[1]:
+            import transformer_engine_torch as tex
+            errs=[]
+            for h,w,d,got in [(1,b,dk,db),(8,a,dq,da)]:
+                offset=0 if h==8 else 8
+                xx=x.view(-1,10,128)[:,offset:offset+h].contiguous().view(-1,128)
+                from transformer_engine.pytorch.ops.basic.rmsnorm import TE_DType
+                yy,_,rr=tex.rmsnorm_fwd(xx,w,ctx.e,None,None,TE_DType[x.dtype],0,False)
+                del yy
+                dx,dw=tex.rmsnorm_bwd(d.contiguous().view(-1,128),xx,rr,w,0,False)
+                errs.extend([_error39(y.view(-1,10,128)[:,offset:offset+h],dx.view(-1,h,128)),_error39(got,dw)])
+                del dx,dw,xx,rr
+            assert torch.equal(y.view(8192,2,4,10,128)[:,:,:,9,:],dv)
+            print(f"QKB39 rank={os.environ['RANK']} errs={errs}",flush=True)
+            assert max(errs)<0.005 and all(0<=v<0.005 for v in errs)
+        _cnt39[1]+=1
+        return y,da,db,None
+
+_cnt39=[0,0,0]
+def _error39(a,b):
+    n=d=0.
+    for i,j in zip(a.split(1024),b.split(1024)):
+        n+=(i.float()-j.float()).square().sum().item();d+=j.float().square().sum().item()
+    return (n/max(d,1e-30))**0.5
+def _install39():
+    from megatron.core.transformer.attention import SelfAttention,apply_module
+    orig=SelfAttention.get_query_key_value_tensors
+    @wraps(orig)
+    def get(self,hidden_states,key_value_states=None,output_gate=False,split_qkv=True):
+        if output_gate or not split_qkv or self.world_size!=1 or hidden_states.shape!=(8192,2,2048) or self.num_attention_heads_per_partition!=32 or self.num_query_groups_per_partition!=4 or self.config.test_mode:
+            _cnt39[2]+=1
+            return orig(self,hidden_states,key_value_states,output_gate,split_qkv)
+        a,b=self.q_layernorm,self.k_layernorm
+        x,_=apply_module(self.linear_qkv)(hidden_states)
+        assert x.is_contiguous() and x.shape==(8192,2,5120) and a.eps==b.eps and not a.zero_centered_gamma and not b.zero_centered_gamma
+        assert x.dtype==a.weight.dtype==b.weight.dtype==torch.bfloat16 and a.weight.numel()==b.weight.numel()==128
+        q,k,v=QK39.apply(x,a.weight,b.weight,a.eps)
+        if not _cnt39[0]:
+            with torch.no_grad():
+                l,m,n=x.view(8192,2,4,1280).split([1024,128,128],dim=3)
+                errs=[_error39(q,a(l.reshape(8192,2,32,128))),_error39(k,b(m))]
+                print(f"QKF39 rank={os.environ['RANK']} errs={errs}",flush=True)
+                assert torch.equal(v,n) and all(0<=e<0.001 for e in errs)
+        _cnt39[0]+=1
+        return q,k,v
+    SelfAttention.get_query_key_value_tensors=get
+    atexit.register(lambda:print(f"QK39 rank={os.environ['RANK']} hits={_cnt39}",flush=True))
