@@ -32,6 +32,9 @@ def dispatch_with_probs(dispatcher, hidden_states, probs, permute, use_fused):
     if _ready36[0]+_ready36[1]<=2:
         assert torch.equal(counts,dispatcher.local_map.sum(dim=0).cpu())
 
+    import qwen_mate_wgrad as mate36
+    mate36.publish36(tuple(counts.tolist()),dispatcher._device36)
+    dispatcher._device36=None
     count = counts.sum().item()
     dispatcher.s5000_fused_mapping = use_fused and count > 0
     hidden, local_probs, mapping, _, _ = permute(
@@ -95,7 +98,9 @@ def install(*, fused=False):
         probs,self.routing_map=Route36.apply(probs,self.routing_map,self._order36,self._inverse36,group)
         assert getattr(self,'_count36',None) is None
         host=torch.empty(32,dtype=torch.int64,pin_memory=True)
-        host.copy_(self.routing_map.sum(dim=0),non_blocking=True)
+        rows36=self.routing_map.sum(dim=0)
+        self._device36=rows36.int()
+        host.copy_(rows36,non_blocking=True)
         done=torch.musa.Event()
         done.record()
         self._count36=done,host

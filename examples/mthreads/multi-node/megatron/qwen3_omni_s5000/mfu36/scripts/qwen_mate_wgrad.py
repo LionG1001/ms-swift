@@ -307,6 +307,35 @@ def install(*, wgrad=True, dgrad=False):
 def install_fast36():
     from transformer_engine.pytorch.module import grouped_linear as gl
     from mate.gemm import ragged_m_moe_gemm_16bit as gm, ragged_k_moe_gemm_16bit as gk
+    previous=gl.general_grouped_gemm
+    def fast_fwd(weights,inputs,outputs,*args,**kw):
+        if not kw.get('single_output') or kw.get('use_bias') or kw.get('grad') or len(weights)!=32 or len(outputs)!=1 or outputs[0].dtype!=torch.bfloat16:
+            return previous(weights,inputs,outputs,*args,**kw)
+        rows=tuple(kw['m_splits']);sh=tuple(weights[0].shape);splits=_rows36.get(rows)
+        if sh not in _PROJECTIONS or splits is None or not _adjacent(weights) or not _adjacent(inputs):
+            count['forward_skip']+=1
+            return previous(weights,inputs,outputs,*args,**kw)
+        a,b=sh;w=weights[0].detach().as_strided((32,a,b),(a*b,b,1));x=inputs[0].as_strided((sum(rows),b),(b,1));out=outputs[0]
+        assert x.dtype==w.dtype==torch.bfloat16 and out.is_contiguous() and out.shape==(sum(rows),a)
+        label=_PROJECTIONS[sh]
+        index=count['direct_'+label]
+        audit=index < (18 if int(os.environ['RANK'])<8 else 30)
+        if audit:
+            previous(weights,inputs,outputs,*args,**kw)
+            ref=out.clone()
+        gm(x,w,splits,out,gemm_mode='per_expert',major_b_mode='K',backend='mubin')
+        count['direct_'+label]+=1
+        if audit:
+            sq=den=mx=neq=0
+            for u,v in zip(out.split(8192),ref.split(8192)):
+                diff=u.float()-v.float()
+                sq+=diff.square().sum().item();den+=v.float().square().sum().item()
+                mx=max(mx,diff.abs().max().item());neq+=diff.count_nonzero().item()
+                del diff
+            rel=(sq/max(den,1.e-30))**0.5
+            print(f"FIX36 rank={os.environ['RANK']} p={label} idx={index} n={out.numel()} neq={neq} rel={rel} max={mx}",flush=True)
+            assert rel<1.e-3,(label,index,rel)
+    gl.general_grouped_gemm=fast_fwd
     old = gl._GroupedLinear.backward
     count = Counter()
     atexit.register(lambda: print(f"FAST36 rank={os.environ.get('RANK')} counts={dict(count)}",flush=True))
@@ -331,7 +360,14 @@ def install_fast36():
         assert _adjacent(xs) and _adjacent(ws) and _adjacent(grads)
         y=dy.contiguous().view(-1,a);n=y.shape[0];assert n==sum(ctx.m_splits)
         x=xs[0].as_strided((n,b),(b,1));w=ws[0].detach().as_strided((32,a,b),(a*b,b,1));dw=grads[0].as_strided((32,a,b),(a*b,b,1))
-        splits=torch.tensor(ctx.m_splits,dtype=torch.int32,device=y.device)
+        key=tuple(ctx.m_splits)
+        splits=_rows36.get(key)
+        if splits is None or splits.device!=y.device:
+            count['miss36']+=1
+            splits=torch.tensor(key,dtype=torch.int32,device=y.device)
+        else:
+            count['reuse36']+=1
+            if count['reuse36']<=64:assert tuple(splits.tolist())==key
         dx=torch.empty_like(x);gm(y,w,splits,dx,gemm_mode='per_expert',major_b_mode='N',backend='mubin')
         if ctx.is_first_microbatch or getattr(ws[0],'overwrite_main_grad',False):dw.zero_()
         gk(y,x,splits,dw)
@@ -347,3 +383,10 @@ def install_fast36():
     gl._GroupedLinear.forward=staticmethod(forward)
     gl._GroupedLinear.backward=staticmethod(backward)
     return old,backward
+
+from collections import OrderedDict
+_rows36=OrderedDict()
+def publish36(key,device_rows):
+    _rows36[key]=device_rows
+    _rows36.move_to_end(key)
+    if len(_rows36)>128:_rows36.popitem(last=False)
