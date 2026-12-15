@@ -39,7 +39,7 @@ def dispatch_with_probs(dispatcher, hidden_states, probs, permute, use_fused):
     dispatcher.s5000_fused_mapping = use_fused and count > 0
     assert dispatcher.s5000_fused_mapping and hidden_states.shape==(16384,2048)
     dispatcher.hidden_shape_before_permute=(65536,2048)
-    hidden,local_probs,mapping,dispatcher._idxdual=Fusion36.apply(hidden_states,local_probs,dispatcher.local_map,count,dispatcher.tp_ep_group)
+    hidden,local_probs,mapping,dispatcher._idxdual,dispatcher._refmt=Fusion36.apply(hidden_states,local_probs,dispatcher.local_map,count,dispatcher.tp_ep_group)
     dispatcher.local_probs = local_probs
     dispatcher.reversed_local_input_permutation_mapping = mapping
     dispatcher.routing_map = None
@@ -102,7 +102,8 @@ def install(*, fused=False):
         assert hidden_states.dtype==self.local_probs.dtype==torch.bfloat16
         i=self._idxdual
         self._idxdual=None
-        return Dual36.apply(hidden_states,self.reversed_local_input_permutation_mapping,i,self.tp_ep_group)
+        ref=self._refmt;self._refmt=None
+        return Dual36.apply(hidden_states,self.reversed_local_input_permutation_mapping,i,self.tp_ep_group,ref)
     cls.token_combine=token_combine
     cls.token_dispatch=token_dispatch
     cls.dispatch_postprocess = dispatch
@@ -352,15 +353,30 @@ class Fusion36(torch.autograd.Function):
             assert torch.equal(h,u) and torch.equal(o,v)
             te.use_musa_kernel=True
         else:_qhits[0]+=1
-        ctx.save_for_backward(mt);ctx.mark_non_differentiable(mt,i);_fh[0]+=1
-        return h,o,mt,i
+        c=tight(mt)
+        audit=_fh[0]<(18 if int(os.environ['RANK'])<8 else 30)
+        ctx.save_for_backward(c,mt if audit else None);ctx.mark_non_differentiable(c,i,mt);_fh[0]+=1
+        return h,o,c,i,mt if audit else mt.new_empty(0)
     @staticmethod
-    def backward(ctx,dy,dp,_,_idx):
+    def backward(ctx,dy,dp,_,_idx,_mt):
         from transformer_engine.pytorch.permutation import tex,TE_DType
-        mt,=ctx.saved_tensors
-        dx,prob=tex.moe_unpermute_mask(TE_DType[dy.dtype],dy,mt,torch.empty(0),dp,65536,32,2048,torch.empty(0))
-        _fh[1]+=1
-        return _measuredq(dx,ctx.g,1),prob,None,None,None
+        c,mt=ctx.saved_tensors
+        assert dy.is_contiguous() and dp.is_contiguous() and dp.dtype==dy.dtype==torch.bfloat16
+        prob=dp.new_zeros((65536,32));y=dy.new_empty(83886080,dtype=torch.int8)
+        _bpack36[(65536,)](dy,c,dp,prob,y,num_warps=4)
+        if mt is not None:
+            dx,ref=tex.moe_unpermute_mask(TE_DType[dy.dtype],dy,mt,torch.empty(0),dp,65536,32,2048,torch.empty(0))
+            assert torch.equal(prob,ref),('prob',prob.shape,ref.shape)
+            assert torch.equal(y,pack46(dx,32,4)),'packet'
+            _bh[1]+=1
+        v=torch.empty_like(y);dist.all_to_all_single(v,y,group=ctx.g)
+        result=dy.new_empty((16384,2048))
+        _sum46[(16384,)](v,result,32,1048576,num_warps=4)
+        if mt is not None:assert torch.equal(result,_measuredq(dx,ctx.g,1))
+        else:
+            _qhits[1]+=1;_four36[1]+=1
+        _fh[1]+=1;_bh[0]+=1
+        return result,prob,None,None,None
 @triton.jit
 def _jump46(Y,I,X,B:tl.constexpr,CHUNK:tl.constexpr):
     R:tl.constexpr=2048//B
@@ -376,12 +392,12 @@ _dh=[0,0,0]
 atexit.register(lambda:print(f"DUAL36 rank={os.environ['RANK']} hits={_dh}",flush=True))
 class Dual36(torch.autograd.Function):
     @staticmethod
-    def forward(ctx,x,mt,i,g):
+    def forward(ctx,x,c,i,g,mt):
         from transformer_engine.pytorch.permutation import tex,TE_DType
-        assert x.shape==(i.numel(),2048) and x.is_contiguous() and mt.shape==(32,65536)
+        assert x.shape==(i.numel(),2048) and x.is_contiguous() and c.shape==(65536,9)
         ctx.save_for_backward(i);ctx.g=g
-        y=gpack(x,tight(mt),2048,4,False)
-        if _dh[0]<(18 if int(os.environ['RANK'])<8 else 30):
+        y=gpack(x,c,2048,4,False)
+        if not _dh[0]:
             u,_=tex.moe_unpermute_mask(TE_DType[x.dtype],x,mt,torch.empty(0),torch.empty(0),65536,32,2048,torch.empty(0))
             assert torch.equal(y,pack36(u,128,4))
             _gh[1]+=1
@@ -408,7 +424,7 @@ class Dual36(torch.autograd.Function):
         else:
             _four36[3]+=1;_qhits[3]+=1
         _dh[1]+=1
-        return dx,None,None,None
+        return dx,None,None,None,None
 
 _jh=[0,0]
 atexit.register(lambda:print(f"JOIN36 rank={os.environ['RANK']} hits={_jh}",flush=True))
@@ -441,7 +457,7 @@ def _tight36(M,C):
     v=tl.load(M+e[:,None]*65536+r[None,:]).to(tl.int32)
     ok=(v>=0).to(tl.int32)
     pos=tl.cumsum(ok,axis=0)-1
-    tl.store(C+r[None,:]*9+pos,v,ok>0)
+    tl.store(C+r[None,:]*9+pos,v|(e[:,None]<<20),ok>0)
     tl.store(C+r*9+8,tl.sum(ok,0))
 @triton.jit
 def _gpack36(X,C,Y,K:tl.constexpr,CAST:tl.constexpr):
@@ -451,7 +467,7 @@ def _gpack36(X,C,Y,K:tl.constexpr,CAST:tl.constexpr):
     size=tl.load(C+pid*9+8)
     acc=tl.full([K],0,tl.float32)
     for j in range(0,size):
-        src=tl.load(C+pid*9+j)
+        src=tl.load(C+pid*9+j)&1048575
         acc+=tl.load(X+src*2048+piece*K+idx).to(tl.float32)
         if CAST:
             acc=acc.to(tl.bfloat16).to(tl.float32)
@@ -470,3 +486,26 @@ def gpack(x,c,k,nw,cast):
 
 _gh=[0,0]
 atexit.register(lambda:print(f"GPACK36 rank={os.environ['RANK']} hits={_gh}",flush=True))
+
+_bh=[0,0]
+atexit.register(lambda:print(f"BPACK36 rank={os.environ['RANK']} hits={_bh}",flush=True))
+@triton.jit
+def _bpack36(X,C,D,P,Y):
+    pid=tl.program_id(0);idx=tl.arange(0,2048)
+    size=tl.load(C+pid*9+8)
+    acc=tl.full([2048],0,tl.float32)
+    for j in range(0,size):
+        pair=tl.load(C+pid*9+j);src=pair&1048575
+        tl.store(P+pid*32+(pair>>20),tl.load(D+src))
+        acc+=tl.load(X+src*2048+idx).to(tl.float32)
+    v=tl.reshape(acc.to(tl.bfloat16).to(tl.float32),(64,32))
+    out=pid//16384*20971520;within=pid%16384
+    B:tl.constexpr=32
+    R:tl.constexpr=64
+    CHUNK:tl.constexpr=1048576
+    scale=tl.maximum(tl.max(tl.abs(v),1),1.e-30)/7.
+    q=tl.minimum(7.,tl.maximum(-7.,v*(1./scale[:,None])+tl.where(v>=0,0.5,-0.5))).to(tl.int8)
+    lo,hi=tl.split(tl.reshape(q,(1024,2)))
+    tl.store(Y+out+within*1024+tl.arange(0,1024),((lo.to(tl.int32)&15)|(hi.to(tl.int32)<<4)).to(tl.int8))
+    tl.store(Y.to(tl.pointer_type(tl.float32))+out//4+CHUNK*B//8+within*R+tl.arange(0,R),scale)
+
