@@ -37,13 +37,9 @@ def dispatch_with_probs(dispatcher, hidden_states, probs, permute, use_fused):
     dispatcher._device36=None
     count = counts.sum().item()
     dispatcher.s5000_fused_mapping = use_fused and count > 0
-    hidden, local_probs, mapping, _, _ = permute(
-        hidden_states,
-        dispatcher.local_map,
-        probs=local_probs,
-        num_out_tokens=count,
-        fused=dispatcher.s5000_fused_mapping,
-    )
+    assert dispatcher.s5000_fused_mapping and hidden_states.shape==(16384,2048)
+    dispatcher.hidden_shape_before_permute=(65536,2048)
+    hidden,local_probs,mapping=Fusion36.apply(hidden_states,local_probs,dispatcher.local_map,count,dispatcher.tp_ep_group)
     dispatcher.local_probs = local_probs
     dispatcher.reversed_local_input_permutation_mapping = mapping
     dispatcher.routing_map = None
@@ -106,7 +102,7 @@ def install(*, fused=False):
         self._count36=done,host
         self._routed36=True
         hit[0]+=1
-        hidden_states=_QDispatch36.apply(hidden_states,group)
+        assert hidden_states.dtype==torch.bfloat16
         return hidden_states,probs
     def token_combine(self,hidden_states):
         assert hidden_states.dtype==self.local_probs.dtype==torch.bfloat16
@@ -310,3 +306,54 @@ def qrs46(x,g,b):
 
 _four36=[0]*4
 atexit.register(lambda:print(f"GRAD4 rank={os.environ['RANK']} hits={_four36}",flush=True))
+
+@triton.jit
+def _inverse36(M,P,I,O):
+ t=tl.program_id(0)*512+tl.arange(0,512)
+ d=tl.load(M+t).to(tl.int32)
+ tl.store(I+d,t//32,d>=0)
+ tl.store(O+d,tl.load(P+t),d>=0)
+@triton.jit
+def _directdecode36(Y,I,X,B:tl.constexpr):
+ R:tl.constexpr=2048//B
+ dest=tl.program_id(0);src=tl.load(I+dest)
+ row=src//16384;within=src%16384
+ out=row*(B+4)*16384*R
+ idx=tl.arange(0,2048)
+ v=tl.load(Y+out+within*2048+idx).to(tl.float32)
+ scale=tl.load(Y.to(tl.pointer_type(tl.float32))+out//4+8388608+within*R+tl.arange(0,R))
+ tl.store(X+dest*2048+idx,tl.reshape(tl.reshape(v,(R,B))*scale[:,None],(2048,)))
+def fused36(y,m,p,n,nw):
+ i=p.new_empty(n,dtype=torch.int32);o=p.new_empty(n);x=y.new_empty((n,2048),dtype=torch.bfloat16)
+ _inverse36[(4096,)](m,p,i,o)
+ _directdecode36[(n,)](y,i,x,128,num_warps=nw)
+ return x,o
+
+_fh=[0,0]
+atexit.register(lambda:print(f"FUSED36 rank={os.environ['RANK']} hits={_fh}",flush=True))
+class Fusion36(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx,x,p,mask,n,g):
+        from qwen_te_permutation_prefix import make_row_id_map_prefix
+        from transformer_engine.pytorch import permutation as te
+        assert p.shape==mask.shape==(65536,32) and p.is_contiguous() and mask.is_contiguous()
+        ctx.g=g
+        z=pack36(x,128,1);y=z.new_empty(z.numel()*4)
+        dist.all_gather_into_tensor(y,z,group=g)
+        mt,m=make_row_id_map_prefix(mask,65536,32)
+        h,o=fused36(y,m,p,n,8)
+        if not _fh[0]:
+            a=_measuredq(x,g,0)
+            u,v=te.tex.moe_permute_mask(te.TE_DType[a.dtype],a,m,p,65536,32,n,2048)
+            assert torch.equal(h,u) and torch.equal(o,v)
+            te.use_musa_kernel=True
+        else:_qhits[0]+=1
+        ctx.save_for_backward(mt);ctx.mark_non_differentiable(mt);_fh[0]+=1
+        return h,o,mt
+    @staticmethod
+    def backward(ctx,dy,dp,_):
+        from transformer_engine.pytorch.permutation import tex,TE_DType
+        mt,=ctx.saved_tensors
+        dx,prob=tex.moe_unpermute_mask(TE_DType[dy.dtype],dy,mt,torch.empty(0),dp,65536,32,2048,torch.empty(0))
+        _fh[1]+=1
+        return _measuredq(dx,ctx.g,1),prob,None,None,None
