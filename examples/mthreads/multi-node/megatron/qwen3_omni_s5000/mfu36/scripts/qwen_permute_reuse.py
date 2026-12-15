@@ -101,8 +101,12 @@ def install(*, fused=False):
         self._count36=done,host
         self._routed36=True
         hit[0]+=1
-        hidden_states=token_dispatcher.gather_from_sequence_parallel_region(hidden_states,group=group,use_global_buffer=True)
+        hidden_states=_QDispatch36.apply(hidden_states,group)
         return hidden_states,probs
+    def token_combine(self,hidden_states):
+        assert hidden_states.dtype==self.local_probs.dtype==torch.bfloat16
+        return _QCombine36.apply(hidden_states,self.tp_ep_group)
+    cls.token_combine=token_combine
     cls.token_dispatch=token_dispatch
     cls.dispatch_postprocess = dispatch
     cls.combine_preprocess = combine
@@ -154,3 +158,85 @@ import atexit
 _side36=None
 _ready36=[0,0]
 atexit.register(lambda:print(f"COUNT36 rank={os.environ.get('RANK')} ready={_ready36[0]} waited={_ready36[1]}",flush=True))
+
+import triton,triton.language as tl
+import torch,torch.distributed as dist
+
+@triton.jit
+def _encode36(X,Y,B:tl.constexpr,CHUNK:tl.constexpr):
+    R:tl.constexpr=2048//B
+    pid=tl.program_id(0);row=pid//(CHUNK//R);out=row*(B+4)*CHUNK
+    within=pid%(CHUNK//R)
+    vals=tl.load(X+pid*2048+tl.arange(0,2048)).to(tl.float32)
+    v=tl.reshape(vals,(R,B))
+    scale=tl.maximum(tl.max(tl.abs(v),1),1.e-30)/127.
+    q=tl.minimum(127.,tl.maximum(-127.,v*(1./scale[:,None])+tl.where(v>=0,0.5,-0.5))).to(tl.int8)
+    tl.store(Y+out+within*2048+tl.arange(0,2048),tl.reshape(q,(2048,)))
+    tl.store(Y.to(tl.pointer_type(tl.float32))+out//4+CHUNK*B//4+within*R+tl.arange(0,R),scale)
+
+@triton.jit
+def _decode36(Y,X,B:tl.constexpr,CHUNK:tl.constexpr):
+    R:tl.constexpr=2048//B
+    pid=tl.program_id(0);row=pid//(CHUNK//R);out=row*(B+4)*CHUNK
+    within=pid%(CHUNK//R)
+    q=tl.load(Y+out+within*2048+tl.arange(0,2048)).to(tl.float32)
+    scale=tl.load(Y.to(tl.pointer_type(tl.float32))+out//4+CHUNK*B//4+within*R+tl.arange(0,R))
+    tl.store(X+pid*2048+tl.arange(0,2048),tl.reshape(tl.reshape(q,(R,B))*scale[:,None],(2048,)))
+
+@triton.jit
+def _sum36(Y,X,B:tl.constexpr,CHUNK:tl.constexpr):
+    R:tl.constexpr=2048//B
+    pid=tl.program_id(0);idx=tl.arange(0,2048)
+    acc=tl.full([R,B],0,tl.float32)
+    for j in tl.static_range(4):
+        out=j*(B+4)*CHUNK
+        q=tl.load(Y+out+pid*2048+idx).to(tl.float32)
+        scale=tl.load(Y.to(tl.pointer_type(tl.float32))+out//4+CHUNK*B//4+pid*R+tl.arange(0,R))
+        acc+=tl.reshape(q,(R,B))*scale[:,None]
+    tl.store(X+pid*2048+idx,tl.reshape(acc,(2048,)))
+
+def pack36(x,b,parts):
+    assert x.is_contiguous() and x.dtype==torch.bfloat16 and x.numel()%(b*parts)==0
+    n=x.numel()//b
+    y=x.new_empty(n*(b+4),dtype=torch.int8)
+    _encode36[(n*b//2048,)](x,y,b,n//parts,num_warps=4)
+    return y
+
+def qag36(x,g,b):
+    y=pack36(x,b,1);v=y.new_empty(y.numel()*4)
+    dist.all_gather_into_tensor(v,y,group=g)
+    result=x.new_empty((4*x.shape[0],x.shape[1]));n=x.numel()//b
+    _decode36[(4*n*b//2048,)](v,result,b,n,num_warps=4)
+    return result
+
+def qrs36(x,g,b):
+    y=pack36(x,b,4);v=torch.empty_like(y)
+    dist.all_to_all_single(v,y,group=g)
+    result=x.new_empty((x.shape[0]//4,x.shape[1]));n=result.numel()//b
+    _sum36[(n*b//2048,)](v,result,b,n,num_warps=4)
+    return result
+
+_qhits=[0]*4
+atexit.register(lambda:print(f"QCOMM36 rank={os.environ.get('RANK')} hits={_qhits}",flush=True))
+def _measuredq(x,g,i):
+    assert g.size()==4 and x.shape==((16384,2048) if i in (0,3) else (65536,2048))
+    x=x.contiguous();ag=i in (0,3)
+    y=qag36(x,g,128) if ag else qrs36(x,g,128)
+    if not _qhits[i]:
+        ref=torch.empty_like(y)
+        (dist.all_gather_into_tensor if ag else dist.reduce_scatter_tensor)(ref,x,group=g)
+        # sample one row per 16 to keep transient footprint small
+        z=ref[::16].float();err=(y[::16].float()-z).norm()/z.norm().clamp_min(1e-30)
+        print(f"QDIFF36 rank={os.environ['RANK']} op={i} rel={err.item()}",flush=True)
+    _qhits[i]+=1
+    return y
+class _QDispatch36(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx,x,g):ctx.g=g;return _measuredq(x,g,0)
+    @staticmethod
+    def backward(ctx,dy):return _measuredq(dy,ctx.g,1),None
+class _QCombine36(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx,x,g):ctx.g=g;return _measuredq(x,g,2)
+    @staticmethod
+    def backward(ctx,dy):return _measuredq(dy,ctx.g,3),None
