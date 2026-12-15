@@ -46,6 +46,7 @@ def _backward(operation, ctx, upstream):
 
 
 def install():
+    _install37()
     rank = os.environ.get('RANK', '?')
     try:
         from flash_attn.backends.musa import _resolve_extension_op
@@ -76,3 +77,52 @@ def install():
     backward._qwen_flash_direct_bwd = True
     FlashAttnFunc.backward = staticmethod(backward)
     atexit.register(lambda: print(f"QWEN_FLASH_DIRECT_BWD rank={rank} hits={hits}", flush=True))
+
+import torch,triton,triton.language as tl
+@triton.jit
+def _rmsjoint(X,D,S,W,Y,P,B:tl.constexpr):
+    pid=tl.program_id(0);r=pid*B+tl.arange(0,B);c=tl.arange(0,128);i=r[:,None]*128+c[None,:]
+    inv=tl.load(S+r).to(tl.float32)
+    z=tl.load(X+i).to(tl.float32)*inv[:,None]
+    g=tl.load(D+i).to(tl.float32)
+    a=g*tl.load(W+c).to(tl.float32)[None,:]
+    avg=tl.sum(z*a,1)*(1./128.)
+    tl.store(Y+i,(a-z*avg[:,None])*inv[:,None])
+    tl.store(P+pid*128+c,tl.sum(z*g,0))
+@triton.jit
+def _rmslast(P,Y,N:tl.constexpr,K:tl.constexpr):
+    c=tl.program_id(0)*K+tl.arange(0,K)
+    a=tl.full([128,K],0,tl.float32)
+    for j in range(N//128):
+        r=j*128+tl.arange(0,128)
+        a+=tl.load(P+r[:,None]*128+c[None,:])
+    tl.store(Y+c,tl.sum(a,0))
+def joint(d,x,s,w,b,nw):
+    n=x.shape[0]//b;dx=torch.empty_like(x);dw=torch.empty_like(w);p=x.new_empty((n,128),dtype=torch.float32)
+    _rmsjoint[(n,)](x,d,s,w,dx,p,b,num_warps=nw)
+    _rmslast[(32,)](p,dw,n,4,num_warps=4)
+    return dx,dw
+
+def _install37():
+    import transformer_engine.pytorch.ops.basic.rmsnorm as op
+    old=op.rmsnorm_bwd
+    hits=[0,0];rank=int(os.environ['RANK'])
+    def apply(d,x,s,w,margin,zero):
+        if not (x.shape in ((524288,128),(65536,128)) and not zero and d.shape==x.shape and w.shape==(128,) and x.dtype==d.dtype==w.dtype==torch.bfloat16 and s.dtype==torch.float32 and s.numel()==x.shape[0] and all(t.is_contiguous() for t in (x,d,s,w))):
+            return old(d,x,s,w,margin,zero)
+        j=int(x.shape[0]==65536)
+        dx,dw=joint(d,x,s,w,32,4)
+        if not hits[j]:
+            rx,rw=old(d,x,s,w,margin,zero)
+            assert (dx.dtype,dw.dtype)==(rx.dtype,rw.dtype)
+            num=den=0.
+            for a,b in zip(dx.split(8192),rx.split(8192)):
+                num+=(a.float()-b.float()).square().sum().item();den+=b.float().square().sum().item()
+            err=(num/max(den,1e-30))**0.5
+            ew=((dw.float()-rw.float()).norm()/rw.float().norm().clamp_min(1e-30)).item()
+            print(f"NORM37 rank={rank} part={j} dx={err} dw={ew}",flush=True)
+            assert err<0.001 and ew<0.005
+        hits[j]+=1
+        return dx,dw
+    op.rmsnorm_bwd=apply
+    atexit.register(lambda:print(f"NORM37 rank={rank} hits={hits}",flush=True))
