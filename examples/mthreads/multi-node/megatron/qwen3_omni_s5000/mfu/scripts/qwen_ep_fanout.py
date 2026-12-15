@@ -1,11 +1,9 @@
 """Fan out BF16 rows to local experts from EP4 peers in both directions."""
 import ctypes as C
 import os
-
+import qwen_compact_permutation as compact
 import torch
 from torch import distributed as dist
-
-import qwen_compact_permutation as compact
 
 
 def _library(path):
@@ -78,8 +76,9 @@ class Fanout:
         if self.warmup:
             self.warmup = False
             return False
-        supported = (group is self.group and x.shape == (16384, 2048) and x.dtype == torch.bfloat16
-                     and x.device == self.device and getattr(permutation, 'use_musa_kernel', None) is True)
+        supported = (
+            group is self.group and x.shape == (16384, 2048) and x.dtype == torch.bfloat16 and x.device == self.device
+            and getattr(permutation, 'use_musa_kernel', None) is True)
         if self.enabled is None:
             vote = x.new_tensor([int(supported)], dtype=torch.int32)
             dist.all_reduce(vote, op=dist.ReduceOp.MIN, group=self.group)
@@ -91,8 +90,8 @@ class Fanout:
 
     def publish(self, x):
         stream = torch.musa.current_stream(self.device)
-        if (self.writer is not None or x.shape != (16384, 2048) or x.dtype != torch.bfloat16
-                or x.device != self.device or not x.is_contiguous()):
+        if (self.writer is not None or x.shape != (16384, 2048) or x.dtype != torch.bfloat16 or x.device != self.device
+                or not x.is_contiguous()):
             raise RuntimeError('Unexpected EP4 publish state or buffer')
         if self.last_stream is not None and stream.musa_stream != self.last_stream:
             stream.wait_event(self.done)
@@ -112,9 +111,10 @@ class Fanout:
                     or not probs.is_contiguous()):
                 raise ValueError('Invalid compact EP4 probabilities')
             weights = probs.new_empty(rows)
-        self.check(self.lib.consume(self.handle, index.data_ptr(), None if probs is None else probs.data_ptr(),
-                                    output.data_ptr(), None if weights is None else weights.data_ptr(), rows,
-                                    stream.musa_stream))
+        self.check(
+            self.lib.consume(self.handle, index.data_ptr(), None if probs is None else probs.data_ptr(),
+                             output.data_ptr(), None if weights is None else weights.data_ptr(), rows,
+                             stream.musa_stream))
         self.done.record(stream)
         self.last_stream = stream.musa_stream
         self.writer = None

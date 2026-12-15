@@ -39,9 +39,9 @@ def dispatch_with_probs(dispatcher, hidden_states, probs, permute, use_fused):
                                                               dispatcher._qwen_fanout)
         dispatcher._qwen_fanout_index = index
     elif (dispatcher.s5000_fused_mapping and getattr(dispatcher, '_qwen_compact_permutation', False)
-            and dispatcher.local_map.shape[1] == 32 and dispatcher.local_map.dtype == torch.bool
-            and dispatcher.local_map.is_contiguous() and local_probs.is_contiguous()
-            and local_probs.dtype == torch.bfloat16 and hidden_states.shape[0] <= 262144):
+          and dispatcher.local_map.shape[1] == 32 and dispatcher.local_map.dtype == torch.bool
+          and dispatcher.local_map.is_contiguous() and local_probs.is_contiguous()
+          and local_probs.dtype == torch.bfloat16 and hidden_states.shape[0] <= 262144):
         from qwen_compact_permutation import CompactDispatch
 
         hidden, mapping, local_probs = CompactDispatch.apply(hidden_states, dispatcher.local_map, local_probs, count)

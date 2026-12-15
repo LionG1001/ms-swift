@@ -61,8 +61,8 @@ def build_mapping(mask, probs):
 def unpack_gradients(mapping, mask, dy, dp):
     tokens, _ = mask.shape
     empty = torch.empty(0)
-    dx, compact = tex.moe_unpermute_mask(TE_DType[dy.dtype], dy.contiguous(), mapping, empty, dp.contiguous(),
-                                         tokens, 8, dy.size(1), empty)
+    dx, compact = tex.moe_unpermute_mask(TE_DType[dy.dtype], dy.contiguous(), mapping, empty, dp.contiguous(), tokens,
+                                         8, dy.size(1), empty)
     dense = torch.empty(mask.shape, device=dp.device, dtype=dp.dtype)
     _unpack_grad[(triton.cdiv(tokens, 64), )](mask, compact, dense, tokens, 64)
     return dx, dense
