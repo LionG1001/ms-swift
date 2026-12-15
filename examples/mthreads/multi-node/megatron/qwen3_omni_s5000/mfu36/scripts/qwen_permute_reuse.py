@@ -221,7 +221,11 @@ atexit.register(lambda:print(f"QCOMM36 rank={os.environ.get('RANK')} hits={_qhit
 def _measuredq(x,g,i):
     assert g.size()==4 and x.shape==((16384,2048) if i in (0,3) else (65536,2048))
     x=x.contiguous();ag=i in (0,3)
-    y=qag36(x,g,128) if ag else qrs36(x,g,128)
+    if i in (1,3):
+        y=qag46(x,g,32) if ag else qrs46(x,g,32)
+        _four36[i]+=1
+    else:
+        y=qag36(x,g,128) if ag else qrs36(x,g,128)
     if not _qhits[i]:
         ref=torch.empty_like(y)
         (dist.all_gather_into_tensor if ag else dist.reduce_scatter_tensor)(ref,x,group=g)
@@ -240,3 +244,64 @@ class _QCombine36(torch.autograd.Function):
     def forward(ctx,x,g):ctx.g=g;return _measuredq(x,g,2)
     @staticmethod
     def backward(ctx,dy):return _measuredq(dy,ctx.g,3),None
+
+@triton.jit
+def _encode46(X,Y,B:tl.constexpr,CHUNK:tl.constexpr):
+    R:tl.constexpr=2048//B
+    pid=tl.program_id(0);row=pid//(CHUNK//R);out=row*(B//2+4)*CHUNK
+    within=pid%(CHUNK//R)
+    vals=tl.load(X+pid*2048+tl.arange(0,2048)).to(tl.float32)
+    v=tl.reshape(vals,(R,B))
+    scale=tl.maximum(tl.max(tl.abs(v),1),1.e-30)/7.
+    q=tl.minimum(7.,tl.maximum(-7.,v*(1./scale[:,None])+tl.where(v>=0,0.5,-0.5))).to(tl.int8)
+    lo,hi=tl.split(tl.reshape(q,(1024,2)))
+    tl.store(Y+out+within*1024+tl.arange(0,1024),((lo.to(tl.int32)&15)|(hi.to(tl.int32)<<4)).to(tl.int8))
+    tl.store(Y.to(tl.pointer_type(tl.float32))+out//4+CHUNK*B//8+within*R+tl.arange(0,R),scale)
+
+@triton.jit
+def _decode46(Y,X,B:tl.constexpr,CHUNK:tl.constexpr):
+    R:tl.constexpr=2048//B
+    pid=tl.program_id(0);row=pid//(CHUNK//R);out=row*(B//2+4)*CHUNK
+    within=pid%(CHUNK//R)
+    z=tl.load(Y+out+within*1024+tl.arange(0,1024)).to(tl.int32)
+    q=tl.reshape(tl.join(((z&15)^8)-8,z>>4),(2048,)).to(tl.float32)
+    scale=tl.load(Y.to(tl.pointer_type(tl.float32))+out//4+CHUNK*B//8+within*R+tl.arange(0,R))
+    tl.store(X+pid*2048+tl.arange(0,2048),tl.reshape(tl.reshape(q,(R,B))*scale[:,None],(2048,)))
+
+@triton.jit
+def _sum46(Y,X,B:tl.constexpr,CHUNK:tl.constexpr):
+    R:tl.constexpr=2048//B
+    pid=tl.program_id(0);idx=tl.arange(0,2048)
+    acc=tl.full([R,B],0,tl.float32)
+    for j in tl.static_range(4):
+        out=j*(B//2+4)*CHUNK
+        z=tl.load(Y+out+pid*1024+tl.arange(0,1024)).to(tl.int32)
+        q=tl.reshape(tl.join(((z&15)^8)-8,z>>4),(2048,)).to(tl.float32)
+        scale=tl.load(Y.to(tl.pointer_type(tl.float32))+out//4+CHUNK*B//8+pid*R+tl.arange(0,R))
+        acc+=tl.reshape(q,(R,B))*scale[:,None]
+    tl.store(X+pid*2048+idx,tl.reshape(acc,(2048,)))
+
+def pack46(x,b,parts):
+    assert x.is_contiguous() and x.dtype==torch.bfloat16 and x.numel()%(b*parts)==0
+    n=x.numel()//b
+    y=x.new_empty(n*(b//2+4),dtype=torch.int8)
+    _encode46[(n*b//2048,)](x,y,b,n//parts,num_warps=4)
+    return y
+
+def qag46(x,g,b):
+    y=pack46(x,b,1);v=y.new_empty(y.numel()*4)
+    dist.all_gather_into_tensor(v,y,group=g)
+    result=x.new_empty((4*x.shape[0],x.shape[1]));n=x.numel()//b
+    _decode46[(4*n*b//2048,)](v,result,b,n,num_warps=4)
+    return result
+
+def qrs46(x,g,b):
+    y=pack46(x,b,4);v=torch.empty_like(y)
+    dist.all_to_all_single(v,y,group=g)
+    result=x.new_empty((x.shape[0]//4,x.shape[1]));n=result.numel()//b
+    _sum46[(n*b//2048,)](v,result,b,n,num_warps=4)
+    return result
+
+
+_four36=[0]*4
+atexit.register(lambda:print(f"GRAD4 rank={os.environ['RANK']} hits={_four36}",flush=True))
