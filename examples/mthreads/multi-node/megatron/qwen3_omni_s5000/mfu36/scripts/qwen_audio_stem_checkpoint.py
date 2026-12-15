@@ -33,7 +33,15 @@ def _convolve(conv, chunk, packed_weight):
 
 def _first_two(encoder, chunk, packed_weights):
     first_activation = _first_gelu if packed_weights is not None and _first_gelu is not None else F.gelu
-    chunk = first_activation(encoder.conv2d1(chunk))
+    conv=encoder.conv2d1
+    if (packed_weights is not None and chunk.shape[1:]==(1,128,100) and not chunk.requires_grad and
+        conv.weight.shape==(480,1,3,3) and conv.stride==(2,2) and conv.padding==(1,1) and conv.dilation==(1,1)):
+        _counts36[0]+=1
+        chunk=alt(chunk.contiguous(),conv.weight,conv.bias)
+    else:
+        if not _counts36[1]:print(f"PATCHFALL36 shape={chunk.shape} grad={chunk.requires_grad} packed={packed_weights is not None}",flush=True)
+        _counts36[1]+=1
+        chunk = first_activation(encoder.conv2d1(chunk))
     return _convolve(encoder.conv2d2, chunk, None if packed_weights is None else packed_weights[0])
 
 
@@ -99,3 +107,16 @@ def install():
     original.__globals__['_qwen_pack_middle_weights'] = _pack_middle_weights
     original.__code__ = namespace['forward'].__code__
     original._qwen_stem_checkpoint = True
+
+import triton,triton.language as tl,atexit
+_counts36=[0,0]
+atexit.register(lambda:print(f"PATCH36 rank={os.environ.get('RANK')} counts={_counts36}",flush=True))
+@triton.jit
+def _patch36(x,y,N:tl.constexpr,K:tl.constexpr):
+ r=tl.program_id(0)*128+tl.arange(0,128)[:,None];k=tl.arange(0,K)[None,:]
+ f=(r//50%64)*2+k//3-1;t=(r%50)*2+k%3-1
+ v=tl.load(x+(r//3200)*12800+f*100+t,(r<N)&(f>=0)&(t>=0)&(k<9),0.)
+ tl.store(y+r*9+k,v,(r<N)&(k<9))
+def alt(x,w,b):
+ m=x.shape[0]*3200;patch=x.new_empty(m,9);_patch36[(triton.cdiv(m,128),)](x,patch,m,16)
+ return F.gelu(F.linear(patch,w.flatten(1),b)).view(-1,64,50,480).permute(0,3,1,2)
