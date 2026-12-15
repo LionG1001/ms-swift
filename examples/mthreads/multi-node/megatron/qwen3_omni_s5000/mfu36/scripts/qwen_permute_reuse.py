@@ -338,6 +338,7 @@ class Fusion36(torch.autograd.Function):
         z=pack36(x,128,1);y=z.new_empty(z.numel()*4)
         transfer=dist.all_gather_into_tensor(y,z,group=g,async_op=True)
         mt,o,i=joinrows36(mask,p,n)
+        c=tight(mt)
         transfer.wait()
         h=y.new_empty((n,2048),dtype=torch.bfloat16)
         _directdecode36[(n,)](y,i,h,128,num_warps=8)
@@ -353,7 +354,7 @@ class Fusion36(torch.autograd.Function):
             assert torch.equal(h,u) and torch.equal(o,v)
             te.use_musa_kernel=True
         else:_qhits[0]+=1
-        c=tight(mt)
+
         audit=_fh[0]<(18 if int(os.environ['RANK'])<8 else 30)
         ctx.save_for_backward(c,mt if audit else None);ctx.mark_non_differentiable(c,i,mt);_fh[0]+=1
         return h,o,c,i,mt if audit else mt.new_empty(0)
@@ -409,7 +410,7 @@ class Dual36(torch.autograd.Function):
             _gh[1]+=1
         v=torch.empty_like(y);dist.all_to_all_single(v,y,group=g)
         result=x.new_empty((16384,2048))
-        _sum36[(16384,)](v,result,128,262144,num_warps=4)
+        _sum36[(16384,)](v,result,128,262144,num_warps=8)
         if not _dh[0]:assert torch.equal(result,_measuredq(u,g,2))
         else:_qhits[2]+=1
         _dh[0]+=1;_gh[0]+=1
@@ -421,8 +422,13 @@ class Dual36(torch.autograd.Function):
         z=pack46(dy.contiguous(),32,1);y=z.new_empty(z.numel()*4)
         dist.all_gather_into_tensor(y,z,group=ctx.g)
         dx=dy.new_empty((i.numel(),2048))
-        _jump46[(i.numel(),)](y,i,dx,32,1048576,num_warps=4)
+        _jump46[(i.numel(),)](y,i,dx,32,1048576,num_warps=8)
         if not _dh[1]:
+            check=torch.empty_like(dx)
+            _jump46[(i.numel(),)](y,i,check,32,1048576,num_warps=4)
+            assert torch.equal(check,dx)
+            del check
+            print(f"JUMP46 rank={os.environ['RANK']} equal rows={i.numel()}",flush=True)
             prior=qagold46(dy.contiguous(),ctx.g,32)
             src=i[::32].long();target=prior.index_select(0,src).float()
             diff=(dx[::32].float()-target).norm()/target.norm().clamp_min(1e-30)
