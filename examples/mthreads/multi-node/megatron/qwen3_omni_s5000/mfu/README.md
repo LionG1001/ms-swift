@@ -37,3 +37,5 @@ The launcher prints the control and training directories. The trial contains the
 for script in launch_hosts.sh prepare_fixture.sh run_node.sh launch.sh; do bash -n "$script"; done
 python -B -m unittest discover -s tests -v
 ```
+
+See [EP4 row fanout on MUSA](docs/ep-fanout.md) for the optional two-way dispatcher, its hardware requirements and validation.
