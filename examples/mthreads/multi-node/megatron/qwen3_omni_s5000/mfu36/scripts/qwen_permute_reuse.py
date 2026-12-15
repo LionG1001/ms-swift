@@ -380,9 +380,18 @@ class Dual36(torch.autograd.Function):
         from transformer_engine.pytorch.permutation import tex,TE_DType
         assert x.shape==(i.numel(),2048) and x.is_contiguous() and mt.shape==(32,65536)
         ctx.save_for_backward(i);ctx.g=g
-        u,_=tex.moe_unpermute_mask(TE_DType[x.dtype],x,mt,torch.empty(0),torch.empty(0),65536,32,2048,torch.empty(0))
-        _dh[0]+=1
-        return _measuredq(u,g,2)
+        y=gpack(x,tight(mt),2048,4,False)
+        if _dh[0]<(18 if int(os.environ['RANK'])<8 else 30):
+            u,_=tex.moe_unpermute_mask(TE_DType[x.dtype],x,mt,torch.empty(0),torch.empty(0),65536,32,2048,torch.empty(0))
+            assert torch.equal(y,pack36(u,128,4))
+            _gh[1]+=1
+        v=torch.empty_like(y);dist.all_to_all_single(v,y,group=g)
+        result=x.new_empty((16384,2048))
+        _sum36[(16384,)](v,result,128,262144,num_warps=4)
+        if not _dh[0]:assert torch.equal(result,_measuredq(u,g,2))
+        else:_qhits[2]+=1
+        _dh[0]+=1;_gh[0]+=1
+        return result
     @staticmethod
     def backward(ctx,dy):
         i,=ctx.saved_tensors
@@ -424,3 +433,40 @@ def joinrows36(mask,p,n):
     _join36[(8192,)](mt,pre,p,i,o,num_warps=2)
     _jh[0]+=1
     return mt,o,i
+
+@triton.jit
+def _tight36(M,C):
+    r=tl.program_id(0)*64+tl.arange(0,64)
+    e=tl.arange(0,32)
+    v=tl.load(M+e[:,None]*65536+r[None,:]).to(tl.int32)
+    ok=(v>=0).to(tl.int32)
+    pos=tl.cumsum(ok,axis=0)-1
+    tl.store(C+r[None,:]*9+pos,v,ok>0)
+    tl.store(C+r*9+8,tl.sum(ok,0))
+@triton.jit
+def _gpack36(X,C,Y,K:tl.constexpr,CAST:tl.constexpr):
+    pid=tl.program_id(0)//(2048//K)
+    piece=tl.program_id(0)%(2048//K)
+    idx=tl.arange(0,K)
+    size=tl.load(C+pid*9+8)
+    acc=tl.full([K],0,tl.float32)
+    for j in range(0,size):
+        src=tl.load(C+pid*9+j)
+        acc+=tl.load(X+src*2048+piece*K+idx).to(tl.float32)
+        if CAST:
+            acc=acc.to(tl.bfloat16).to(tl.float32)
+    v=tl.reshape(acc.to(tl.bfloat16).to(tl.float32),(K//128,128))
+    scale=tl.maximum(tl.max(tl.abs(v),1),1.e-30)/127.
+    q=tl.minimum(127.,tl.maximum(-127.,v*(1./scale[:,None])+tl.where(v>=0,0.5,-0.5))).to(tl.int8)
+    out=(pid//16384)*34603008
+    row=pid%16384
+    tl.store(Y+out+row*2048+piece*K+idx,tl.reshape(q,(K,)))
+    tl.store(Y.to(tl.pointer_type(tl.float32))+out//4+8388608+row*16+piece*(K//128)+tl.arange(0,K//128),scale)
+def tight(mt):
+    c=mt.new_empty((65536,9),dtype=torch.int32);_tight36[(1024,)](mt,c,num_warps=4);return c
+def gpack(x,c,k,nw,cast):
+    y=x.new_empty(138412032,dtype=torch.int8)
+    _gpack36[(65536*(2048//k),)](x,c,y,k,cast,num_warps=nw);return y
+
+_gh=[0,0]
+atexit.register(lambda:print(f"GPACK36 rank={os.environ['RANK']} hits={_gh}",flush=True))
