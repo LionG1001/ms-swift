@@ -167,6 +167,33 @@ def install(*, wgrad=True, dgrad=False):
     from transformer_engine.pytorch.cpp_extensions import gemm
     from transformer_engine.pytorch.module import grouped_linear
 
+    # Only change traversal order at DDP buffer construction, after checkpoint load.
+    from megatron.core.distributed.distributed_data_parallel import DistributedDataParallel as DDP
+    orig_init = DDP.__init__
+    @wraps(orig_init)
+    def order_init(self,*args,**kwargs):
+        module = kwargs.get('module', args[2] if len(args)>2 else None)
+        if not isinstance(module, torch.nn.Module):
+            raise RuntimeError('DDP module argument not found')
+        names = [f'weight{i}' for i in range(_EXPERTS)]
+        changed = 0
+        for layer in module.modules():
+            params = layer._parameters
+            if not all(n in params for n in names):
+                continue
+            if tuple(params['weight0'].shape) not in _PROJECTIONS:
+                continue
+            if [n for n in params if n in names] != names:
+                raise RuntimeError('Unexpected expert order')
+            saved = {n:params[n] for n in names}
+            for n in reversed(names):
+                params[n]=params.pop(n)
+            assert all(params[n] is saved[n] for n in names)
+            changed += 1
+        print(f"ORDER36 rank={os.environ['RANK']} reordered={changed}",flush=True)
+        if changed not in (36,60):raise RuntimeError('unexpected expert projection count')
+        return orig_init(self,*args,**kwargs)
+    DDP.__init__ = order_init
     original_gemm = grouped_linear.general_grouped_gemm
     deferred = _defer_expert_order(counts) if wgrad and os.environ.get('QWEN_MATE_DEFER_WGRAD_ORDER') == '1' else None
     context = None
