@@ -19,12 +19,15 @@ def _backward(operation, ctx, upstream):
     q, k, v, output, lse, rng = ctx.saved_tensors
     q, k, v = (tensor.transpose(1, 2) for tensor in (q, k, v))
     dq, dk, dv = (torch.empty_like(tensor, memory_format=torch.contiguous_format) for tensor in (q, k, v))
+    if not getattr(_backward, 'reported',False):
+        print(f"STRIDE36 rank={os.environ['RANK']} out={output.stride()} dy={upstream.stride()}",flush=True)
+        _backward.reported=True
     gradients = operation(
-        upstream.transpose(1, 2).contiguous(),
+        upstream.transpose(1, 2),
         q,
         k,
         v,
-        output.transpose(1, 2).contiguous(),
+        output.transpose(1, 2),
         lse.contiguous(),
         dq,
         dk,
