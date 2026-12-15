@@ -19,6 +19,8 @@ class OptimizerStatePager:
         self.paged = []
         self.stream=torch.musa.Stream()
         self.pending=None
+        self.outgoing=None
+        self.sent=[0,0,0,0]
         self.stats=[0,0,0,0,0]
 
     def prefetch43(self,grad):
@@ -53,19 +55,32 @@ class OptimizerStatePager:
         if not copies:
             self.host = buffers
             return 0
-        # Keep the device allocations live until the DMA reads have completed.
-        try:
-            for _, _, value, host in copies:
-                host.copy_(value, non_blocking=True)
-        finally:
-            torch.musa.current_stream().synchronize()
+        assert self.outgoing is None
+        self.stream.wait_stream(torch.musa.current_stream())
+        with torch.musa.stream(self.stream):
+            for _,_,value,host in copies:host.copy_(value,non_blocking=True)
+            done=torch.musa.Event();done.record()
+        self.outgoing=(done,copies)
+        self.sent[0]+=1
         for state, name, value, host in copies:
             state[name] = host
             self.paged.append((state, name, value.device, host))
         self.host = buffers
         return sum(host.numel() * host.element_size() for host in buffers.values())
 
+    def release43(self):
+        if self.outgoing is not None:
+            event,copies=self.outgoing
+            self.sent[1]+=int(event.query())
+            event.synchronize()
+            if self.sent[0]==1:
+                for _,_,value,host in copies:
+                    assert torch.equal(value.cpu(),host)
+                    self.sent[2]+=1;self.sent[3]+=host.numel()*host.element_size()
+            self.outgoing=None
+
     def restore(self):
+        self.release43()
         if self.pending is not None:
             event,staged=self.pending
             self.stats[2]+=int(event.query())
@@ -133,7 +148,8 @@ def install(trainer, rank):
     atexit.register(lambda:print(f"ONCE42 rank={rank} hits={counters}",flush=True))
     pager = OptimizerStatePager(fused)
     import qwen_windowed_moe as window
-    if int(os.environ['RANK'])<8:window._pager43=pager
+    window._pager43=pager
+    atexit.register(lambda:print(f"OUT43 rank={rank} hits={pager.sent}",flush=True))
     atexit.register(lambda:print(f"PRE43 rank={rank} hits={pager.stats}",flush=True))
     original_train = trainer.train_step
     original_update = optimizer.step

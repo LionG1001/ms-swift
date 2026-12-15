@@ -57,6 +57,7 @@ def install():
         active, tail, local_limit = scheduled.get()
         if active is None or not self.training or not torch.is_grad_enabled():
             return original_moe(self, *args, **kwargs)
+        if mb43.get()==0 and self.layer_number in (8,32):_pager43.release43()
         if mb43.get()==31 and self.layer_number==10:
             x=args[0] if args else kwargs['hidden_states']
             assert x.requires_grad
