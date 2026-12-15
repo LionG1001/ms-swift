@@ -1,3 +1,4 @@
+import os
 """Keep BF16 Adam moments and master remainders off device during forward/backward."""
 
 import torch
@@ -16,6 +17,22 @@ class OptimizerStatePager:
         self.optimizers = tuple(optimizers)
         self.host = {}
         self.paged = []
+        self.stream=torch.musa.Stream()
+        self.pending=None
+        self.stats=[0,0,0,0,0]
+
+    def prefetch43(self,grad):
+        self.stats[0]+=1
+        if self.paged:
+            assert self.pending is None
+            staged=[(s,k,torch.empty_like(h,device=dev),h) for s,k,dev,h in self.paged]
+            self.stream.wait_stream(torch.musa.current_stream())
+            with torch.musa.stream(self.stream):
+                for s,k,value,h in staged:value.copy_(h,non_blocking=True)
+                event=torch.musa.Event();event.record()
+            self.pending=(event,staged)
+            self.stats[1]+=1
+        return grad
 
     def evict(self):
         self.restore()
@@ -49,6 +66,16 @@ class OptimizerStatePager:
         return sum(host.numel() * host.element_size() for host in buffers.values())
 
     def restore(self):
+        if self.pending is not None:
+            event,staged=self.pending
+            self.stats[2]+=int(event.query())
+            torch.musa.current_stream().wait_event(event)
+            for s,k,value,h in staged:
+                if self.stats[1]==1:
+                    assert torch.equal(value.cpu(),h)
+                    self.stats[3]+=1;self.stats[4]+=value.numel()*value.element_size()
+                s[k]=value
+            self.pending=None;self.paged.clear()
         if not self.paged:
             return
         # Stage all allocations before publishing them so a failed restore leaves
@@ -105,6 +132,9 @@ def install(trainer, rank):
     chunk._start_bucket_group_param_sync=counted
     atexit.register(lambda:print(f"ONCE42 rank={rank} hits={counters}",flush=True))
     pager = OptimizerStatePager(fused)
+    import qwen_windowed_moe as window
+    if int(os.environ['RANK'])<8:window._pager43=pager
+    atexit.register(lambda:print(f"PRE43 rank={rank} hits={pager.stats}",flush=True))
     original_train = trainer.train_step
     original_update = optimizer.step
     reported_bytes = None

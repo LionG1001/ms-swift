@@ -25,6 +25,7 @@ def install():
 
     scheduled = ContextVar('qwen_checkpoint_this_microbatch', default=(None, False, None))
     local_experts = ContextVar('qwen_checkpoint_local_experts', default=None)
+    mb43=ContextVar('mb43',default=None)
     original_step = schedules.forward_step
     original_moe = MoELayer.forward
     original_experts = TEGroupedMLP.forward
@@ -43,10 +44,12 @@ def install():
             active = window > 1 and index % window < selected_per_window
             tail = stages > 1 and window == 1 and tail_layers > 0
             local_limit = head_limit if stage == 0 else None
+        mtok=mb43.set(index)
         token = scheduled.set((active, tail, local_limit))
         try:
             return original_step(*args, **kwargs)
         finally:
+            mb43.reset(mtok)
             scheduled.reset(token)
 
     @wraps(original_moe)
@@ -54,6 +57,10 @@ def install():
         active, tail, local_limit = scheduled.get()
         if active is None or not self.training or not torch.is_grad_enabled():
             return original_moe(self, *args, **kwargs)
+        if mb43.get()==31 and self.layer_number==10:
+            x=args[0] if args else kwargs['hidden_states']
+            assert x.requires_grad
+            x.register_hook(_pager43.prefetch43)
         if 19 <= self.layer_number <= 48:
             if 'retained' not in reported:
                 print(f"RETAIN36 rank={os.environ['RANK']} first={self.layer_number} previous={self.experts.activation_recompute}",flush=True)
