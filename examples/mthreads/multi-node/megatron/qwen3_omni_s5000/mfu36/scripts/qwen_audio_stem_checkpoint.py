@@ -119,6 +119,34 @@ def install():
     original.__globals__['_qwen_pack_middle_weights'] = _pack_middle_weights
     original.__code__ = namespace['forward'].__code__
     original._qwen_stem_checkpoint = True
+    prev=original.__globals__['chunk_and_pad_features']
+    def vector_pad(input_features,feature_lens,n_window,kwargs=None):
+        if n_window!=50 or input_features.ndim!=2 or input_features.shape[0]!=128 or (kwargs and any(k in kwargs for k in ('padded_feature','chunk_lengths'))) or input_features.requires_grad:
+            pad_hits[1]+=1
+            return prev(input_features,feature_lens,n_window,kwargs=kwargs)
+        lengths=feature_lens.tolist()
+        if not lengths or min(lengths)<=0 or max(lengths)<100 or sum(lengths)!=input_features.shape[1]:
+            pad_hits[1]+=1
+            return prev(input_features,feature_lens,n_window,kwargs=kwargs)
+        chunks=[]
+        for length in lengths:
+            chunks.extend([100]*(length//100))
+            if length%100:chunks.append(length%100)
+        lens=torch.tensor(chunks,device=input_features.device,dtype=torch.long)
+        j=torch.arange(100,device=input_features.device)
+        offsets=(lens.cumsum(0)-lens)[:,None]+j
+        mask=j[None,:]>=lens[:,None]
+        idx=offsets.masked_fill(mask,0).flatten()
+        out=input_features.T.index_select(0,idx).view(len(chunks),100,128)
+        out.masked_fill_(mask[:,:,None],0)
+        result=out.transpose(1,2)
+        if pad_hits[0]==0:
+            ref,l=prev(input_features,feature_lens,n_window,kwargs=kwargs)
+            assert torch.equal(result,ref) and torch.equal(lens,l) and result.stride()==ref.stride()
+            print(f"PADEQ36 rank={os.environ['RANK']} lengths={lengths} chunks={len(chunks)} tail={chunks[-1]}",flush=True)
+        pad_hits[0]+=1
+        return result,lens
+    original.__globals__['chunk_and_pad_features']=vector_pad
 
 import triton,triton.language as tl,atexit
 _counts36=[0,0]
@@ -132,3 +160,6 @@ def _patch36(x,y,N:tl.constexpr,K:tl.constexpr):
 def alt(x,w,b):
  m=x.shape[0]*3200;patch=x.new_empty(m,9);_patch36[(triton.cdiv(m,128),)](x,patch,m,16)
  return F.gelu(F.linear(patch,w.flatten(1),b)).view(-1,64,50,480).permute(0,3,1,2)
+
+pad_hits=[0,0]
+atexit.register(lambda:print(f"PAD36 rank={os.environ['RANK']} hits={pad_hits}",flush=True))
