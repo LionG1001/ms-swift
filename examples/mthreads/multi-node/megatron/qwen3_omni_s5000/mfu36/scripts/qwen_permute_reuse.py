@@ -246,7 +246,7 @@ class _QCombine36(torch.autograd.Function):
 @triton.jit
 def _encode46(X,Y,B:tl.constexpr,CHUNK:tl.constexpr):
     R:tl.constexpr=2048//B
-    pid=tl.program_id(0);row=pid//(CHUNK//R);out=row*(B//2+4)*CHUNK
+    pid=tl.program_id(0);row=pid//(CHUNK//R);out=row*(B//2+2)*CHUNK
     within=pid%(CHUNK//R)
     vals=tl.load(X+pid*2048+tl.arange(0,2048)).to(tl.float32)
     v=tl.reshape(vals,(R,B))
@@ -254,16 +254,16 @@ def _encode46(X,Y,B:tl.constexpr,CHUNK:tl.constexpr):
     q=tl.minimum(7.,tl.maximum(-7.,v*(1./scale[:,None])+tl.where(v>=0,0.5,-0.5))).to(tl.int8)
     lo,hi=tl.split(tl.reshape(q,(1024,2)))
     tl.store(Y+out+within*1024+tl.arange(0,1024),((lo.to(tl.int32)&15)|(hi.to(tl.int32)<<4)).to(tl.int8))
-    tl.store(Y.to(tl.pointer_type(tl.float32))+out//4+CHUNK*B//8+within*R+tl.arange(0,R),scale)
+    tl.store(Y.to(tl.pointer_type(tl.bfloat16))+out//2+CHUNK*B//4+within*R+tl.arange(0,R),scale)
 
 @triton.jit
 def _decode46(Y,X,B:tl.constexpr,CHUNK:tl.constexpr):
     R:tl.constexpr=2048//B
-    pid=tl.program_id(0);row=pid//(CHUNK//R);out=row*(B//2+4)*CHUNK
+    pid=tl.program_id(0);row=pid//(CHUNK//R);out=row*(B//2+2)*CHUNK
     within=pid%(CHUNK//R)
     z=tl.load(Y+out+within*1024+tl.arange(0,1024)).to(tl.int32)
     q=tl.reshape(tl.join(((z&15)^8)-8,z>>4),(2048,)).to(tl.float32)
-    scale=tl.load(Y.to(tl.pointer_type(tl.float32))+out//4+CHUNK*B//8+within*R+tl.arange(0,R))
+    scale=tl.load(Y.to(tl.pointer_type(tl.bfloat16))+out//2+CHUNK*B//4+within*R+tl.arange(0,R))
     tl.store(X+pid*2048+tl.arange(0,2048),tl.reshape(tl.reshape(q,(R,B))*scale[:,None],(2048,)))
 
 @triton.jit
@@ -272,17 +272,17 @@ def _sum46(Y,X,B:tl.constexpr,CHUNK:tl.constexpr):
     pid=tl.program_id(0);idx=tl.arange(0,2048)
     acc=tl.full([R,B],0,tl.float32)
     for j in tl.static_range(4):
-        out=j*(B//2+4)*CHUNK
+        out=j*(B//2+2)*CHUNK
         z=tl.load(Y+out+pid*1024+tl.arange(0,1024)).to(tl.int32)
         q=tl.reshape(tl.join(((z&15)^8)-8,z>>4),(2048,)).to(tl.float32)
-        scale=tl.load(Y.to(tl.pointer_type(tl.float32))+out//4+CHUNK*B//8+pid*R+tl.arange(0,R))
+        scale=tl.load(Y.to(tl.pointer_type(tl.bfloat16))+out//2+CHUNK*B//4+pid*R+tl.arange(0,R))
         acc+=tl.reshape(q,(R,B))*scale[:,None]
     tl.store(X+pid*2048+idx,tl.reshape(acc,(2048,)))
 
 def pack46(x,b,parts):
     assert x.is_contiguous() and x.dtype==torch.bfloat16 and x.numel()%(b*parts)==0
     n=x.numel()//b
-    y=x.new_empty(n*(b//2+4),dtype=torch.int8)
+    y=x.new_empty(n*(b//2+2),dtype=torch.int8)
     _encode46[(n*b//2048,)](x,y,b,n//parts,num_warps=4)
     return y
 
@@ -362,7 +362,7 @@ class Fusion36(torch.autograd.Function):
         from transformer_engine.pytorch.permutation import tex,TE_DType
         c,mt=ctx.saved_tensors
         assert dy.is_contiguous() and dp.is_contiguous() and dp.dtype==dy.dtype==torch.bfloat16
-        prob=dp.new_zeros((65536,32));y=dy.new_empty(83886080,dtype=torch.int8)
+        prob=dp.new_zeros((65536,32));y=dy.new_empty(75497472,dtype=torch.int8)
         _bpack36[(65536,)](dy,c,dp,prob,y,num_warps=4)
         if mt is not None:
             dx,ref=tex.moe_unpermute_mask(TE_DType[dy.dtype],dy,mt,torch.empty(0),dp,65536,32,2048,torch.empty(0))
@@ -372,7 +372,13 @@ class Fusion36(torch.autograd.Function):
         v=torch.empty_like(y);dist.all_to_all_single(v,y,group=ctx.g)
         result=dy.new_empty((16384,2048))
         _sum46[(16384,)](v,result,32,1048576,num_warps=4)
-        if mt is not None:assert torch.equal(result,_measuredq(dx,ctx.g,1))
+        if mt is not None:
+            if not _bh[0]:
+                prior=qrsold46(dx,ctx.g,32)
+                target=prior.float();diff=(result.float()-target).norm()/target.norm().clamp_min(1e-30)
+                print(f"SCALE36 rank={os.environ['RANK']} op=1 rel={diff.item()}",flush=True)
+                del target,prior
+            assert torch.equal(result,_measuredq(dx,ctx.g,1))
         else:
             _qhits[1]+=1;_four36[1]+=1
         _fh[1]+=1;_bh[0]+=1
@@ -380,11 +386,11 @@ class Fusion36(torch.autograd.Function):
 @triton.jit
 def _jump46(Y,I,X,B:tl.constexpr,CHUNK:tl.constexpr):
     R:tl.constexpr=2048//B
-    dst=tl.program_id(0);pid=tl.load(I+dst);row=pid//(CHUNK//R);out=row*(B//2+4)*CHUNK
+    dst=tl.program_id(0);pid=tl.load(I+dst);row=pid//(CHUNK//R);out=row*(B//2+2)*CHUNK
     within=pid%(CHUNK//R)
     z=tl.load(Y+out+within*1024+tl.arange(0,1024)).to(tl.int32)
     q=tl.reshape(tl.join(((z&15)^8)-8,z>>4),(2048,)).to(tl.float32)
-    scale=tl.load(Y.to(tl.pointer_type(tl.float32))+out//4+CHUNK*B//8+within*R+tl.arange(0,R))
+    scale=tl.load(Y.to(tl.pointer_type(tl.bfloat16))+out//2+CHUNK*B//4+within*R+tl.arange(0,R))
     tl.store(X+dst*2048+tl.arange(0,2048),tl.reshape(tl.reshape(q,(R,B))*scale[:,None],(2048,)))
 
 
@@ -416,6 +422,12 @@ class Dual36(torch.autograd.Function):
         dist.all_gather_into_tensor(y,z,group=ctx.g)
         dx=dy.new_empty((i.numel(),2048))
         _jump46[(i.numel(),)](y,i,dx,32,1048576,num_warps=4)
+        if not _dh[1]:
+            prior=qagold46(dy.contiguous(),ctx.g,32)
+            src=i[::32].long();target=prior.index_select(0,src).float()
+            diff=(dx[::32].float()-target).norm()/target.norm().clamp_min(1e-30)
+            print(f"SCALE36 rank={os.environ['RANK']} op=3 rel={diff.item()}",flush=True)
+            del prior,target
         if not _dh[1]:
             ref=_measuredq(dy,ctx.g,3)
             for k in range(0,i.numel(),8192):
@@ -499,7 +511,7 @@ def _bpack36(X,C,D,P,Y):
         tl.store(P+pid*32+(pair>>20),tl.load(D+src))
         acc+=tl.load(X+src*2048+idx).to(tl.float32)
     v=tl.reshape(acc.to(tl.bfloat16).to(tl.float32),(64,32))
-    out=pid//16384*20971520;within=pid%16384
+    out=pid//16384*18874368;within=pid%16384
     B:tl.constexpr=32
     R:tl.constexpr=64
     CHUNK:tl.constexpr=1048576
@@ -507,5 +519,62 @@ def _bpack36(X,C,D,P,Y):
     q=tl.minimum(7.,tl.maximum(-7.,v*(1./scale[:,None])+tl.where(v>=0,0.5,-0.5))).to(tl.int8)
     lo,hi=tl.split(tl.reshape(q,(1024,2)))
     tl.store(Y+out+within*1024+tl.arange(0,1024),((lo.to(tl.int32)&15)|(hi.to(tl.int32)<<4)).to(tl.int8))
+    tl.store(Y.to(tl.pointer_type(tl.bfloat16))+out//2+CHUNK*B//4+within*R+tl.arange(0,R),scale)
+
+
+@triton.jit
+def _encodeold46(X,Y,B:tl.constexpr,CHUNK:tl.constexpr):
+    R:tl.constexpr=2048//B
+    pid=tl.program_id(0);row=pid//(CHUNK//R);out=row*(B//2+4)*CHUNK
+    within=pid%(CHUNK//R)
+    vals=tl.load(X+pid*2048+tl.arange(0,2048)).to(tl.float32)
+    v=tl.reshape(vals,(R,B))
+    scale=tl.maximum(tl.max(tl.abs(v),1),1.e-30)/7.
+    q=tl.minimum(7.,tl.maximum(-7.,v*(1./scale[:,None])+tl.where(v>=0,0.5,-0.5))).to(tl.int8)
+    lo,hi=tl.split(tl.reshape(q,(1024,2)))
+    tl.store(Y+out+within*1024+tl.arange(0,1024),((lo.to(tl.int32)&15)|(hi.to(tl.int32)<<4)).to(tl.int8))
     tl.store(Y.to(tl.pointer_type(tl.float32))+out//4+CHUNK*B//8+within*R+tl.arange(0,R),scale)
 
+@triton.jit
+def _decodeold46(Y,X,B:tl.constexpr,CHUNK:tl.constexpr):
+    R:tl.constexpr=2048//B
+    pid=tl.program_id(0);row=pid//(CHUNK//R);out=row*(B//2+4)*CHUNK
+    within=pid%(CHUNK//R)
+    z=tl.load(Y+out+within*1024+tl.arange(0,1024)).to(tl.int32)
+    q=tl.reshape(tl.join(((z&15)^8)-8,z>>4),(2048,)).to(tl.float32)
+    scale=tl.load(Y.to(tl.pointer_type(tl.float32))+out//4+CHUNK*B//8+within*R+tl.arange(0,R))
+    tl.store(X+pid*2048+tl.arange(0,2048),tl.reshape(tl.reshape(q,(R,B))*scale[:,None],(2048,)))
+
+@triton.jit
+def _sumold46(Y,X,B:tl.constexpr,CHUNK:tl.constexpr):
+    R:tl.constexpr=2048//B
+    pid=tl.program_id(0);idx=tl.arange(0,2048)
+    acc=tl.full([R,B],0,tl.float32)
+    for j in tl.static_range(4):
+        out=j*(B//2+4)*CHUNK
+        z=tl.load(Y+out+pid*1024+tl.arange(0,1024)).to(tl.int32)
+        q=tl.reshape(tl.join(((z&15)^8)-8,z>>4),(2048,)).to(tl.float32)
+        scale=tl.load(Y.to(tl.pointer_type(tl.float32))+out//4+CHUNK*B//8+pid*R+tl.arange(0,R))
+        acc+=tl.reshape(q,(R,B))*scale[:,None]
+    tl.store(X+pid*2048+idx,tl.reshape(acc,(2048,)))
+
+def packold46(x,b,parts):
+    assert x.is_contiguous() and x.dtype==torch.bfloat16 and x.numel()%(b*parts)==0
+    n=x.numel()//b
+    y=x.new_empty(n*(b//2+4),dtype=torch.int8)
+    _encodeold46[(n*b//2048,)](x,y,b,n//parts,num_warps=4)
+    return y
+
+def qagold46(x,g,b):
+    y=packold46(x,b,1);v=y.new_empty(y.numel()*4)
+    dist.all_gather_into_tensor(v,y,group=g)
+    result=x.new_empty((4*x.shape[0],x.shape[1]));n=x.numel()//b
+    _decodeold46[(4*n*b//2048,)](v,result,b,n,num_warps=4)
+    return result
+
+def qrsold46(x,g,b):
+    y=packold46(x,b,4);v=torch.empty_like(y)
+    dist.all_to_all_single(v,y,group=g)
+    result=x.new_empty((x.shape[0]//4,x.shape[1]));n=result.numel()//b
+    _sumold46[(n*b//2048,)](v,result,b,n,num_warps=4)
+    return result
