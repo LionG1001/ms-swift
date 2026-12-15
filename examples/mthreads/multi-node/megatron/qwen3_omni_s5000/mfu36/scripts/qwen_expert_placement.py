@@ -55,6 +55,8 @@ def install():
             raise ValueError(f"Unexpected Omni MoE layer number {layer_number}")
         if isinstance(dispatcher, MoEAllGatherTokenDispatcher) and not self.config.moe_permute_fusion:
             order = orders[layer_number - 1]
+            dispatcher._physical36 = order
+            dispatcher._logical36 = inverse_orders[layer_number - 1]
             dispatcher._qwen_logical_experts = tuple(order[slot] for slot in dispatcher.local_expert_indices)
             dispatcher._qwen_logical_expert_index = None
         else:
