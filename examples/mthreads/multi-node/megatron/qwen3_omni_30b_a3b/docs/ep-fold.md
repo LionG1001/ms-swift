@@ -4,7 +4,7 @@
 
 After the expert MLP, each rank unpermutes and sums all contributions from its local experts into a 65,536 × 2,048 BF16 buffer. Native ReduceScatter reads the resulting 256 MiB and returns 64 MiB to each source. The input-gradient path performs the same pair of operations and also restores the probability gradient.
 
-The optional `QWEN_EP_FOLD` path changes the destination of the local sum. It uses the [fanout](ep-fanout.md) IPC connections and the current compact expert index. No extra collective is needed for each layer. BF16 values travel between devices without quantization. The token and expert counts come from the live dispatcher.
+The folded reduction path changes the destination of the local sum. It uses the [fanout](ep-fanout.md) IPC connections and the current compact expert index. No extra collective is needed for each layer. BF16 values travel between devices without quantization. The token and expert counts come from the live dispatcher.
 
 ## Row layout and synchronization
 
@@ -28,19 +28,14 @@ If any group member observes an ambiguous row or an unsupported result, all four
 
 ## Run and verify
 
-The switch defaults to zero and requires the same hardware and layout as fanout. Use the same two-host fixture and two fresh trials. If #6 and #7 are present, enable their switches in both arms to reproduce the timing comparison.
+The hostfile recipe pairs folded reduction with peer exchange. Start the supported two-host configuration from the example directory.
 
 ```bash
 python -B -m unittest discover -s tests -v
-export PROFILE=0 STEPS=100 GLOBAL_BATCH=512 MICRO_BATCH=2 DEVICE_TFLOPS=500
-export QWEN_COMPACT_PERMUTATION=1 QWEN_LOCAL_ROUTE_PACKETS=1 QWEN_EP_FANOUT=1
-export QWEN_FIRST_STAGE_LAYERS=17 QWEN_LAST_STAGE_LAYERS=31
-export QWEN_MATE_REUSE_SPLITS=1 QWEN_FLAT_QK_BACKWARD=1
-QWEN_EP_FOLD=0 bash launch_hosts.sh hostfile
-QWEN_EP_FOLD=1 bash launch_hosts.sh hostfile
+bash launch_hosts.sh hostfile
 ```
 
-Verify that all ranks logged `calibrated=True` and check the final forward and backward counts. A negative calibration keeps fanout active with native reductions. Set `QWEN_EP_FOLD=0` to disable the new path and its extra allocation.
+Verify that all ranks logged `calibrated=True` and check the final forward and backward counts. A negative calibration keeps fanout active with native reductions. Use `QWEN_EP_FANOUT=0` to select the native exchange and reduction together. Compare with the parent revision for a fanout-only control.
 
 ## Isolated measurements
 

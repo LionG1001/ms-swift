@@ -74,15 +74,13 @@ class Fanout:
             if start <= self.rank < start + 8:
                 self.control = group
 
-        fold = os.environ.get('QWEN_EP_FOLD') == '1'
         self.fold_calls = [0, 0]
-        self.order = _reduction_order(self.group, self.device) if fold else None
-        if fold:
-            print(f'QWEN_EP_FOLD rank={self.rank} calibrated={self.order is not None}', flush=True)
+        self.order = _reduction_order(self.group, self.device)
+        print(f'QWEN_EP_FOLD rank={self.rank} calibrated={self.order is not None}', flush=True)
         self.lib = _library(os.environ['QWEN_EP_FANOUT_LIBRARY'])
         self.handle = C.c_void_p()
         token = C.create_string_buffer(self.lib.handle_size())
-        self.check(self.lib.create_arena(C.byref(self.handle), device, int(fold), token))
+        self.check(self.lib.create_arena(C.byref(self.handle), device, 1, token))
         peers = [None] * 8
         dist.all_gather_object(peers, (device, token.raw), group=self.control)
         if [p[0] for p in peers] != list(range(8)):
