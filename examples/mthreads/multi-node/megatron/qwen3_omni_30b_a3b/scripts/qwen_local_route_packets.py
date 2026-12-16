@@ -116,10 +116,11 @@ def install(cls, gather):
     original = cls.token_dispatch
     streams = {}
     reported = False
+    first_reported = False
 
     @wraps(original)
     def dispatch(self, hidden, probs):
-        nonlocal reported
+        nonlocal reported, first_reported
         config = self.config
         if (hidden.device.type != 'musa' or hidden.dtype != torch.bfloat16 or probs.dtype != torch.bfloat16
                 or self.routing_map.dtype != torch.bool or self.tp_size != 1 or self.ep_size != 4
@@ -150,7 +151,8 @@ def install(cls, gather):
         arena = getattr(self, '_qwen_fanout', None)
         publish = arena is not None and arena.eligible(self.tp_ep_group, hidden)
         early = publish and arena.early_map
-        if early:
+        first = early and os.environ.get('QWEN_COUNTS_FIRST') == '1'
+        if early and not first:
             gathered = hidden.contiguous()
             arena.publish(gathered)
             self._qwen_published = True
@@ -167,10 +169,22 @@ def install(cls, gather):
             host = torch.empty_like(totals, device='cpu', pin_memory=True)
             host.copy_(totals, non_blocking=True)
             ready = aux.record_event()
-            if early:
+            if early and not first:
                 arena.prepare_mapping(local_map, local_probs, counts)
         self._qwen_local_packet = (local_map, host, ready)
-        if publish and not early:
+        if first:
+            # Submit the pinned copy before peer writes. The host can prepare
+            # the split list while publication and compaction run on device.
+            torch.musa.current_stream(device).wait_event(ready)
+            gathered = hidden.contiguous()
+            arena.publish(gathered)
+            self._qwen_published = True
+            with torch.musa.stream(aux):
+                arena.prepare_mapping(local_map, local_probs, counts)
+            if not first_reported:
+                print(f"QWEN_COUNTS_FIRST rank={os.environ.get('RANK', '?')} active", flush=True)
+                first_reported = True
+        elif publish and not early:
             gathered = hidden.contiguous()
             arena.publish(gathered)
             self._qwen_published = True
