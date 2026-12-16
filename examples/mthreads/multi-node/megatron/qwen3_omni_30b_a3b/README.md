@@ -17,13 +17,13 @@ Enter one reachable training address per line, rank 0 first. The launcher also a
 
 **Docker hosts.** From a host controller, the same command uses SSH and the pinned Docker image. Configure `WORK`, the input paths and SSH user in [configs/hosts.sh](configs/hosts.sh). When launching from a local checkout, set `REMOTE_PACKAGE_DIR` to the shared copy of the example on the workers. To prepare a fixture on a Docker host, run `bash prepare_fixture.sh` with an optional 16 kHz mono PCM16 WAV. Kubernetes selects the Pod launcher automatically. Set `LAUNCH_BACKEND=pod` or `docker` to select it explicitly.
 
+[MATE row-count reuse](docs/mate-splits.md) uses counts from sparse dispatch in both expert gradient projections.
+
 **Pipeline communication.** The pinned training-suite image runs ms-swift's default batched P2P inside each training process. It uses the WORLD process group with the opposite pipeline rank as the peer. Allow access to RDMA devices on both nodes. MCCL selects the RoCE interfaces automatically. Set `MCCL_SOCKET_IFNAME` to a reachable bootstrap interface. The launcher reserves only the rendezvous port. Dataset caches use a local temporary directory on each node, so the shared volume does not need to support dataset locks.
 
 The hostfile launcher defaults to a 100-step run with sparse local routing packets and compact expert permutation enabled. Profiling, checkpoint saves, and evaluation are disabled for this run. Use steps 6–100 and 81–100 with the same per-GPU FLOP denominator when comparing runs.
 
 The launcher prints the control and training directories. The trial contains the effective configuration in `trial.env`, node logs in `project/logs/` and step metrics in `project/results/`.
-
-The optional [MATE row-count reuse](docs/mate-splits.md) uses counts from sparse dispatch in both expert gradient projections.
 
 ## 中文启动
 

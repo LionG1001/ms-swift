@@ -70,7 +70,7 @@ class ExpertSplitsTest(unittest.TestCase):
         ready = Mock()
         ready.synchronize.side_effect = lambda: host.fill_(1)
         splits = torch.ones(32, dtype=torch.int32)
-        dispatcher = SimpleNamespace(_qwen_local_packet=(mask, host, ready, splits))
+        dispatcher = SimpleNamespace(_qwen_local_packet=(mask, host, ready), _qwen_local_splits=splits)
         hidden = torch.randn(32, 4)
         probs = torch.eye(32)
         permute = Mock(return_value=(hidden, probs, None, None, None))
@@ -80,6 +80,7 @@ class ExpertSplitsTest(unittest.TestCase):
         self.assertIs(weights, probs)
         self.assertIs(rows, host)
         self.assertIsNone(dispatcher._qwen_local_packet)
+        self.assertIsNone(dispatcher._qwen_local_splits)
         self.assertIs(self.cache.get([1] * 32, self.device), splits)
 
 

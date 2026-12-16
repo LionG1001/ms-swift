@@ -154,9 +154,12 @@ def install(cls, gather, *, keep_splits=False):
             host.copy_(totals, non_blocking=True)
             # At most 4 * 65,536 tokens per local expert. Keep the CPU counts in
             # their original dtype and include the INT32 cast in the same event.
-            splits = totals.to(torch.int32) if keep_splits else None
+            if keep_splits:
+                if getattr(self, '_qwen_physical', False):
+                    totals = totals.flip([0])
+                self._qwen_local_splits = totals.to(torch.int32)
             ready = aux.record_event()
-        self._qwen_local_packet = (local_map, host, ready, splits)
+        self._qwen_local_packet = (local_map, host, ready)
         gathered = gather(hidden, group=self.tp_ep_group, use_global_buffer=True)
         if not reported:
             print(f"QWEN_LOCAL_ROUTE_PACKETS rank={os.environ.get('RANK', '?')} active", flush=True)

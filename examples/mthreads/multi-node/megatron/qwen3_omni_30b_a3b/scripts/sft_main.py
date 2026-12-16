@@ -179,8 +179,7 @@ def main():
     mate_wgrad = os.environ.get('QWEN_MATE_WGRAD') == '1'
     mate_dgrad = os.environ.get('QWEN_MATE_DGRAD') == '1'
     splits = None
-    if ((mate_wgrad or mate_dgrad) and os.environ.get('QWEN_LOCAL_ROUTE_PACKETS') == '1'
-            and os.environ.get('QWEN_MATE_REUSE_SPLITS') == '1'):
+    if (mate_wgrad or mate_dgrad) and os.environ.get('QWEN_LOCAL_ROUTE_PACKETS') == '1':
         from qwen_mate_splits import ExpertSplits
 
         splits = ExpertSplits()

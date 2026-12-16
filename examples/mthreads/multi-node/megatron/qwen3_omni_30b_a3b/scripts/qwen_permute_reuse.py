@@ -21,10 +21,8 @@ def dispatch_with_probs(dispatcher, hidden_states, probs, permute, use_fused, sp
     packet = getattr(dispatcher, '_qwen_local_packet', None)
     if packet is not None:
         dispatcher._qwen_local_packet = None
-        dispatcher.local_map, counts, copied, splits = packet
+        dispatcher.local_map, counts, copied = packet
         copied.synchronize()
-        if split_cache is not None:
-            split_cache.publish(counts, splits)
         local_probs = probs
     else:
         dispatcher.local_map = local_expert_columns(dispatcher, dispatcher.routing_map)
@@ -53,6 +51,10 @@ def dispatch_with_probs(dispatcher, hidden_states, probs, permute, use_fused, sp
     dispatcher.local_probs = local_probs
     dispatcher.reversed_local_input_permutation_mapping = mapping
     dispatcher.routing_map = None
+    if packet is not None and split_cache is not None:
+        # Use the final row order consumed by the grouped GEMMs.
+        split_cache.publish(counts, dispatcher._qwen_local_splits)
+        dispatcher._qwen_local_splits = None
     return hidden, counts, local_probs
 
 

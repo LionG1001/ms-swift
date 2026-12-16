@@ -19,17 +19,16 @@ From the example directory, prepare the same two-node hostfile and inputs for bo
 
 ```bash
 python -B -m unittest discover -s tests -v
-PROFILE=0 STEPS=100 QWEN_MATE_REUSE_SPLITS=0 bash launch_hosts.sh hostfile
-PROFILE=0 STEPS=100 QWEN_MATE_REUSE_SPLITS=1 bash launch_hosts.sh hostfile
+bash launch_hosts.sh hostfile
 ```
 
-The switch defaults to zero. It requires local route packets and at least one MATE gradient path. The hostfile launcher enables both by default. Look for `QWEN_MATE_REUSE_SPLITS` at process exit. Compare hits plus misses with the sum of the four MATE projection counters. Evictions count old publications and do not imply misses. Inspect loss, gradient norms and memory on all ranks before comparing steps 6–100 and 81–100.
+Reuse follows local route packets and at least one MATE gradient path. The hostfile launcher enables both by default. Look for `QWEN_MATE_REUSE_SPLITS` at process exit. Compare hits plus misses with the sum of the four MATE projection counters. Evictions count old publications and do not imply misses. Inspect loss, gradient norms and memory on all ranks before comparing steps 6–100 and 81–100.
 
 ## 中文原理
 
 稀疏分发已在设备上算出本地 32 个专家分别接收多少行。FC1 和 FC2 改变特征宽度，行边界保持一致，因此两层的输入梯度和权重梯度都能复用这组计数。末段每卡每步最多省去 3,968 次小张量上传。收益来自减少反向路径上的主机提交和等待，GEMM 算法和 BF16 累加顺序保持原样。
 
-辅助流保留原有的 INT64 主机副本，并在同一完成事件之前生成 INT32 设备副本。主线程等到原有事件完成后才发布。查找时同时匹配设备、32 个专家的行数和顺序，允许多个微批交错反传。缓存按发布顺序保留最近 128 个键。命中时登记反向消费流，防止提前回收。未命中时按原路径上传。按上面的命令分别跑开关两组，在每个 rank 的退出日志中核对命中次数、回退次数及四种梯度投影的总数。
+辅助流保留原有的 INT64 主机副本，并在同一完成事件之前生成 INT32 设备副本。主线程等到原有事件完成后才发布。查找时同时匹配设备、32 个专家的行数和顺序，允许多个微批交错反传。缓存按发布顺序保留最近 128 个键。命中时登记反向消费流，防止提前回收。未命中时按原路径上传。在父版本和当前版本分别运行上述命令，在每个 rank 的退出日志中核对命中次数、回退次数及四种梯度投影的总数。
 
 ## Measurements
 
@@ -59,6 +58,6 @@ All 100 logged losses and gradient norms were finite. Full training trajectories
 
 ## 百步结果
 
-固定音频和文本输入、训练日程及 MFU 核算口径，开关打开后，第 6–100 步平均每步 54.403 秒，MFU 为 29.485%。相对两次原版对照，吞吐分别变化 +0.92% 和 +0.09%。每个 rank 都跑满 100 步，没有显存分配重试或 OOM。八卡固定输入回放逐项一致。完整训练的 loss 和梯度范数全程有限，但轨迹存在差异，具体数值见上表。默认保持关闭。
+固定音频和文本输入、训练日程及 MFU 核算口径，复用计数后，第 6–100 步平均每步 54.403 秒，MFU 为 29.485%。相对两次原版对照，吞吐分别变化 +0.92% 和 +0.09%。每个 rank 都跑满 100 步，没有显存分配重试或 OOM。八卡固定输入回放逐项一致。完整训练的 loss 和梯度范数全程有限，但轨迹存在差异，具体数值见上表。默认保持关闭。
 
 真实训练额外核对了 344,064 组行数。第 1、7 步首个微批共 3,072 次专家梯度投影，使用原版上传方式重算的结果逐位相同。相对较快对照的吞吐提升只有 0.09%，小于两次对照之间的差异。
