@@ -192,6 +192,10 @@ def main():
         from qwen_mrope import install as install_qwen_mrope
 
         install_qwen_mrope()
+    if os.environ.get('QWEN_WIDE_NORM') == '1':
+        from qwen_wide_norm import install as install_wide_norm
+
+        install_wide_norm()
     if os.environ.get('QWEN_FLASH_DIRECT_BWD') == '1':
         from qwen_flash_direct_bwd import install as install_qwen_flash_direct_bwd
 
