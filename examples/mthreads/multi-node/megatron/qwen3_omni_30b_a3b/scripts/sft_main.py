@@ -204,6 +204,9 @@ def main():
         from qwen_weighted_swiglu import install as install_qwen_weighted_swiglu
 
         install_qwen_weighted_swiglu()
+        if os.environ.get('QWEN_FC2_REPLAY') == '1':
+            import qwen_fc2_replay
+            qwen_fc2_replay.install()
     install_layernorm_checkpoint()
     _enable_profiler()
     _cap_stdio()
