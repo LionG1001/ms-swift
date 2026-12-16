@@ -22,10 +22,9 @@ Run from this example with fresh trial directories on two eight-device hosts wit
 
 ```bash
 python -B -m unittest discover -s tests -v
-export PROFILE=0 STEPS=100 MICRO_BATCH=2 GLOBAL_BATCH=512 DEVICE_TFLOPS=500
-export QWEN_COMPACT_PERMUTATION=1 QWEN_LOCAL_ROUTE_PACKETS=1
+bash launch_hosts.sh hostfile
+# Control run in a separate work directory
 QWEN_EP_FANOUT=0 bash launch_hosts.sh hostfile
-QWEN_EP_FANOUT=1 bash launch_hosts.sh hostfile
 ```
 
 The hostfile launcher selects peer exchange for the supported two-sample compact packet recipe. A standalone worker keeps the conservative default until the launcher supplies the recipe. Keep the example's TP1, EP4, PP2, top-8, 128 experts, 2,048 hidden dimensions, BF16 and fixed 16,384 tokens per source. The launcher checks the microbatch and dispatch prerequisites. The first dispatch runs natively to initialize TE. Each EP group then votes once on the row format, device and layout. A negative vote keeps the group on the native path. Unsupported topology, missing IPC access and changes to an active exchange layout fail the run.
@@ -38,16 +37,7 @@ The CPU tests enumerate all eight-card publish and consume addresses and check t
 
 For the replay, A used native exchange and B enabled fanout. In BAABABBA order each visit used three warmups and twelve measured iterations. Taking the slowest of eight ranks for each iteration and then the median per visit gave 55.393–55.462 ms for A and 49.744–50.334 ms for B. The MUSA arena uses additional physical memory beyond the allocator counters.
 
-The end-to-end timing uses the PR5 delivery base plus both independent optimizations in this fork's #6 and #7. Use the same split reuse and Q/K handling in both arms. This independent branch contributes only the fanout switch and the shared idle-device check. When integrating #6, keep its four-element packet including the splits and the fanout branch that follows the packet assignment.
-
-```bash
-export QWEN_MATE_REUSE_SPLITS=1 QWEN_FLAT_QK_BACKWARD=1
-export PROFILE=0 STEPS=100 MICRO_BATCH=2 GLOBAL_BATCH=512 DEVICE_TFLOPS=500
-export QWEN_FIRST_STAGE_LAYERS=17 QWEN_LAST_STAGE_LAYERS=31
-export QWEN_LOCAL_ROUTE_PACKETS=1 QWEN_COMPACT_PERMUTATION=1
-QWEN_EP_FANOUT=0 bash launch_hosts.sh hostfile
-QWEN_EP_FANOUT=1 bash launch_hosts.sh hostfile
-```
+The historical end-to-end timing used the PR5 delivery base plus #6 and #7. To isolate fanout, keep the companion changes identical and compare the commands above on this branch before adding folded reduction or physical weight views.
 
 ## Two-node results
 
