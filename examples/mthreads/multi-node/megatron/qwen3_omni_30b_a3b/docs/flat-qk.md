@@ -35,7 +35,7 @@ QKV 投影每个 token 有 4 组，每组依次放 8 个 Q 头、1 个 K 头和 
 
 ## Measurements
 
-The control used PR5 at `2ff86428`. All trials used the same prepared two-node environment and the same idle-column parser. Each ran 100 steps on 16 X10000 devices with BF16 audio and text training, 8,192 tokens, GBS 512, microbatch 2, EP4, PP2 (17/31), WORLD pipeline communication and profiling disabled. The model and fixture hashes matched. The effective training settings differed only by `QWEN_FLAT_QK_BACKWARD=1`. MFU uses total model FLOPs divided by total elapsed step time and 500 TFLOP/s per device.
+The control used PR5 at `2ff86428`. All trials used the same prepared two-node environment and the same idle-column parser. Each ran 100 steps on 16 X10000 devices with BF16 audio and text training, 8,192 tokens, GBS 512, microbatch 2, EP4, PP2 (17/31), WORLD pipeline communication and profiling disabled. The model and fixture hashes matched. Only the Q/K backward implementation changed in the historical comparison. MFU uses total model FLOPs divided by total elapsed step time and 500 TFLOP/s per device.
 
 | Trial | Steps 6–100 s/step | MFU | Steps 81–100 s/step | MFU | Peak sampled MiB by node |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -61,6 +61,6 @@ All 100 logged losses and gradient norms were finite. Full training trajectories
 
 ## 百步结果
 
-固定音频和文本输入、训练日程及 MFU 核算口径，开关打开后，第 6–100 步平均每步 54.188 秒，MFU 为 29.602%。相对两次原版对照，吞吐分别变化 +1.32% 和 +0.49%。每个 rank 都跑满 100 步，没有显存分配重试或 OOM。八卡回放的前向逐位一致。反向有 BF16 舍入差异，固定上游梯度时 dQKV 的最大相对 L2 误差为 6.09e-06。完整训练的 loss 和梯度范数全程有限，但轨迹存在差异，具体数值见上表。适用时自动启用。
+固定音频和文本输入、训练日程及 MFU 核算口径，使用融合反向后，第 6–100 步平均每步 54.188 秒，MFU 为 29.602%。相对两次原版对照，吞吐分别变化 +1.32% 和 +0.49%。每个 rank 都跑满 100 步，没有显存分配重试或 OOM。八卡回放的前向逐位一致。反向有 BF16 舍入差异，固定上游梯度时 dQKV 的最大相对 L2 误差为 6.09e-06。完整训练的 loss 和梯度范数全程有限，但轨迹存在差异，具体数值见上表。适用时自动启用。
 
 末 20 步相对较快对照每步慢 0.032 秒。物理显存采样的最小余量为 1,678 MiB。更换数据或重新划分流水层数时需要重新验证显存。
