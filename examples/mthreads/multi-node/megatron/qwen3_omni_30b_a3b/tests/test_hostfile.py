@@ -110,6 +110,16 @@ class HostfileTests(unittest.TestCase):
             self.assertEqual(settings['WORK'], self.settings['WORK'])
         self.assertEqual(starts[0]['settings']['TRIAL'], starts[1]['settings']['TRIAL'])
 
+    def test_fanout_follows_supported_host_recipe(self):
+        cases = [({}, '1'), (dict(MICRO_BATCH='1'), '0'), (dict(QWEN_LOCAL_ROUTE_PACKETS='0'), '0'),
+                 (dict(QWEN_COMPACT_PERMUTATION='0'), '0'), (dict(QWEN_EP_FANOUT='0'), '0')]
+        for options, value in cases:
+            with self.subTest(options=options):
+                result = self.launch('--check', **options)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual([c['settings']['QWEN_EP_FANOUT'] for c in self.calls()], [value, value])
+                self.calls_file.unlink()
+
     def test_pod_hostfile_and_preflight_gate(self):
         self.hostfile.write_text('192.0.2.11\n192.0.2.10 slots=8\n')
         mpi = self.root / 'mpirun'
