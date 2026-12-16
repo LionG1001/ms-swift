@@ -38,6 +38,8 @@ for script in launch_hosts.sh prepare_fixture.sh run_node.sh launch.sh; do bash 
 python -B -m unittest discover -s tests -v
 ```
 
-See [EP4 row fanout on MUSA](docs/ep-fanout.md) for the optional two-way dispatcher, its hardware requirements and validation.
-See [expert projections in storage order](docs/physical-ep.md) for the optional layout change and numerical caveats.
-See [MATE expert forward projections](docs/mate-forward.md) for the optional BF16 forward path, validation and rollback.
+The hostfile launcher enables [EP4 peer exchange](docs/ep-fanout.md) with two samples per microbatch, compact permutation and local packets. Use `QWEN_EP_FANOUT=0` on hosts without full peer access.
+
+EP4 peer exchange uses [contiguous expert weight views](docs/physical-ep.md) for eligible BF16 projections.
+
+The default expert forward uses TE in logical order. See [MATE expert projections](docs/mate-forward.md) for an experimental BF16 backend and its numerical differences.

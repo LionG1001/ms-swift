@@ -1,8 +1,8 @@
 """Check MATE dispatch and storage views without the training image."""
-import os
 import sys
 import torch
 import unittest
+from collections import Counter
 from contextlib import ExitStack
 from pathlib import Path
 from types import SimpleNamespace
@@ -27,27 +27,16 @@ class ForwardTests(unittest.TestCase):
     def setUp(self):
         stack = ExitStack()
         self.addCleanup(stack.close)
-        original = Mock(return_value='TE')
-        grouped = SimpleNamespace(general_grouped_gemm=original)
         self.ragged = Mock()
-        stubs = {
-            'mate.gemm': SimpleNamespace(ragged_k_moe_gemm_16bit=None, ragged_m_moe_gemm_16bit=self.ragged),
-            'transformer_engine.pytorch.cpp_extensions':
-            SimpleNamespace(gemm=SimpleNamespace(_empty_tensor=lambda: None)),
-            'transformer_engine.pytorch.module': SimpleNamespace(grouped_linear=grouped),
-        }
+        stubs = {'mate.gemm': SimpleNamespace(ragged_m_moe_gemm_16bit=self.ragged)}
         stack.enter_context(patch.dict(sys.modules, stubs))
-        stack.enter_context(patch.dict(os.environ, QWEN_MATE_FORWARD='1', QWEN_MATE_DEFER_WGRAD_ORDER='0'))
-        stack.enter_context(patch.object(mate.atexit, 'register'))
-        stack.enter_context(patch.object(mate, 'current_context', return_value=7))
         stack.enter_context(patch.object(mate, '_PROJECTIONS', {(3, 5): 'fc1', (5, 2): 'fc2'}))
         # Only the split upload is mocked. Run view construction with actual storage offsets.
         self.upload = Mock(return_value='splits')
         stack.enter_context(
             patch.object(mate, 'torch', SimpleNamespace(tensor=self.upload, bfloat16=torch.bfloat16,
                                                         int32=torch.int32)))
-        self.counts = mate.install(dgrad=True)
-        self.call = grouped.general_grouped_gemm
+        self.counts = Counter()
         self.rows = [0, 2, 0, 1] * 8
 
     def fixture(self, m=3, k=5):
@@ -62,15 +51,14 @@ class ForwardTests(unittest.TestCase):
     def test_views_and_zero_splits(self):
         for (m, k), key in mate._PROJECTIONS.items():
             args = self.fixture(m, k)
-            out, aux, unused = self.call(*args, m_splits=self.rows, single_output=True, use_bias=False)
-            self.assertIs(out, args[2])
-            self.assertEqual(aux + unused, [None] * 64)
+            options = dict(m_splits=self.rows, single_output=True, use_bias=False)
+            self.assertTrue(mate.project_forward(*args[:3], args[3:], options, self.counts))
             x, w, s, y = self.ragged.call_args.args
             self.assertEqual(w.shape, (32, m, k))
             self.assertEqual(x.shape, (sum(self.rows), k))
             self.assertEqual(x.data_ptr(), args[1][1].data_ptr())
             self.assertEqual(w.data_ptr(), args[0][0].data_ptr())
-            self.assertIs(y, out[0])
+            self.assertIs(y, args[2][0])
             self.assertEqual(s, 'splits')
             self.upload.assert_called_with(self.rows, dtype=torch.int32, device=device)
             self.assertEqual(self.ragged.call_args.kwargs,
@@ -83,10 +71,8 @@ class ForwardTests(unittest.TestCase):
         def fallback(tensors, **opts):
             opts.setdefault('m_splits', self.rows)
             opts.setdefault('single_output', True)
-            self.assertEqual(self.call(*tensors, **opts), 'TE')
+            self.assertFalse(mate.project_forward(*tensors[:3], tensors[3:], opts, self.counts))
 
-        with patch.dict(os.environ, QWEN_MATE_FORWARD='0'):
-            fallback(args)
         fallback(args, layout='NN')
         fallback(args, single_output=False)
         fallback(args, m_splits=[0] * 32)

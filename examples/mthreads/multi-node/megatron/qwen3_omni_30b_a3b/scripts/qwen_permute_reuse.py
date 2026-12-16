@@ -28,13 +28,14 @@ def dispatch_with_probs(dispatcher, hidden_states, probs, permute, use_fused):
         dispatcher.local_map = local_expert_columns(dispatcher, dispatcher.routing_map)
         local_probs = local_expert_columns(dispatcher, probs)
         counts = dispatcher.local_map.sum(dim=0).cpu()
+    count = counts.sum().item()
+    dispatcher.s5000_fused_mapping = use_fused and count > 0
+    # Keep logical counts available for traffic accounting until the peer layout is selected.
     reverse = getattr(dispatcher, '_qwen_physical', False)
     if reverse:
         if not getattr(dispatcher, '_qwen_published', False):
             raise RuntimeError('Physical expert order requires a valid peer dispatch on every microbatch')
         counts = counts.flip([0])
-    count = counts.sum().item()
-    dispatcher.s5000_fused_mapping = use_fused and count > 0
     if getattr(dispatcher, '_qwen_published', False):
         from qwen_ep_fanout import FromPeers
 
@@ -121,11 +122,7 @@ def install(*, fused=False):
     cls.combine_preprocess = combine
     if os.environ.get('QWEN_EP_FANOUT') == '1':
         from qwen_ep_fanout import install_combine
-
-        install_combine(cls)
-    if os.environ.get('QWEN_PHYSICAL_EP') == '1':
-        if os.environ.get('QWEN_EP_FANOUT') != '1':
-            raise ValueError('QWEN_PHYSICAL_EP requires QWEN_EP_FANOUT=1')
         from qwen_physical_ep import install as install_physical
 
+        install_combine(cls)
         install_physical()
