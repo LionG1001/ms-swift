@@ -24,6 +24,7 @@ Run from this example with fresh trial directories on two eight-device hosts wit
 python -B -m unittest discover -s tests -v
 export PROFILE=0 STEPS=100 MICRO_BATCH=2 GLOBAL_BATCH=512 DEVICE_TFLOPS=500
 export QWEN_COMPACT_PERMUTATION=1 QWEN_LOCAL_ROUTE_PACKETS=1
+export QWEN_PHYSICAL_EP=0  # Isolate fanout for this comparison.
 QWEN_EP_FANOUT=0 bash launch_hosts.sh hostfile
 QWEN_EP_FANOUT=1 bash launch_hosts.sh hostfile
 ```
@@ -45,6 +46,7 @@ export QWEN_MATE_REUSE_SPLITS=1 QWEN_FLAT_QK_BACKWARD=1
 export PROFILE=0 STEPS=100 MICRO_BATCH=2 GLOBAL_BATCH=512 DEVICE_TFLOPS=500
 export QWEN_FIRST_STAGE_LAYERS=17 QWEN_LAST_STAGE_LAYERS=31
 export QWEN_LOCAL_ROUTE_PACKETS=1 QWEN_COMPACT_PERMUTATION=1
+export QWEN_PHYSICAL_EP=0  # Isolate fanout for this comparison.
 QWEN_EP_FANOUT=0 bash launch_hosts.sh hostfile
 QWEN_EP_FANOUT=1 bash launch_hosts.sh hostfile
 ```
