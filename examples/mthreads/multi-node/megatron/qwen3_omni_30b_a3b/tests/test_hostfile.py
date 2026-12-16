@@ -110,12 +110,11 @@ class HostfileTests(unittest.TestCase):
             self.assertEqual(settings['WORK'], self.settings['WORK'])
         self.assertEqual(starts[0]['settings']['TRIAL'], starts[1]['settings']['TRIAL'])
 
-    def test_flat_qk_opt_in_on_both_nodes(self):
-        for options, value in [({}, '0'), ({'QWEN_FLAT_QK_BACKWARD': '1'}, '1')]:
-            result = self.launch('--check', **options)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual([c['settings']['QWEN_FLAT_QK_BACKWARD'] for c in self.calls()], [value, value])
-            self.calls_file.unlink()
+    def test_flat_qk_uses_recipe(self):
+        result = self.launch('--check')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for call in self.calls():
+            self.assertNotIn('QWEN_FLAT_QK_BACKWARD', call['settings'])
 
     def test_pod_hostfile_and_preflight_gate(self):
         self.hostfile.write_text('192.0.2.11\n192.0.2.10 slots=8\n')
