@@ -147,19 +147,34 @@ def install(cls, gather):
             streams[device] = torch.musa.Stream(device=device)
         aux = streams[device]
         aux.wait_stream(torch.musa.current_stream(device))
-        with torch.musa.stream(aux):
-            local_map.record_stream(aux)
-            totals = local_map.sum(dim=0)
-            host = torch.empty_like(totals, device='cpu', pin_memory=True)
-            host.copy_(totals, non_blocking=True)
-            ready = aux.record_event()
-        self._qwen_local_packet = (local_map, host, ready)
         arena = getattr(self, '_qwen_fanout', None)
-        if arena is not None and arena.eligible(self.tp_ep_group, hidden):
+        publish = arena is not None and arena.eligible(self.tp_ep_group, hidden)
+        early = publish and arena.early_map
+        if early:
             gathered = hidden.contiguous()
             arena.publish(gathered)
             self._qwen_published = True
-        else:
+        with torch.musa.stream(aux):
+            local_map.record_stream(aux)
+            if early:
+                from qwen_compact_permutation import block_counts
+
+                local_probs.record_stream(aux)
+                counts = block_counts(local_map)
+                totals = counts.sum(dim=1)
+            else:
+                totals = local_map.sum(dim=0)
+            host = torch.empty_like(totals, device='cpu', pin_memory=True)
+            host.copy_(totals, non_blocking=True)
+            ready = aux.record_event()
+            if early:
+                arena.prepare_mapping(local_map, local_probs, counts)
+        self._qwen_local_packet = (local_map, host, ready)
+        if publish and not early:
+            gathered = hidden.contiguous()
+            arena.publish(gathered)
+            self._qwen_published = True
+        elif not publish:
             gathered = gather(hidden, group=self.tp_ep_group, use_global_buffer=True)
         if not reported:
             print(f"QWEN_LOCAL_ROUTE_PACKETS rank={os.environ.get('RANK', '?')} active", flush=True)
