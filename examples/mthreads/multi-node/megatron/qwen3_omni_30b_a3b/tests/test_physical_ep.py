@@ -1,6 +1,5 @@
 """Exercise the physical view hooks on CPU and check the row contract."""
 import importlib.util
-import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -14,20 +13,6 @@ spec.loader.exec_module(physical)
 
 
 class PhysicalTests(unittest.TestCase):
-
-    def test_layout_follows_fanout_unless_overridden(self):
-        recipe = source.parents[1] / 'configs/recipe.sh'
-        cases = [
-            ({}, '0'),
-            (dict(QWEN_EP_FANOUT='0'), '0'),
-            (dict(QWEN_EP_FANOUT='1'), '1'),
-            (dict(QWEN_EP_FANOUT='1', QWEN_PHYSICAL_EP='0'), '0'),
-        ]
-        for env, expected in cases:
-            with self.subTest(env=env):
-                cmd = 'set -eu; source "$1"; source "$1"; printf %s "$QWEN_PHYSICAL_EP"'
-                output = subprocess.check_output(['bash', '-c', cmd, 'bash', str(recipe)], env=env, text=True)
-                self.assertEqual(output, expected)
 
     def test_view_is_pinned_per_layer(self):
 

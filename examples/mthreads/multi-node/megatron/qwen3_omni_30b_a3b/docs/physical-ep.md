@@ -10,7 +10,7 @@ The [layer hook](../scripts/qwen_physical_ep.py) checks both bias-free projectio
 
 For logical slot e, the physical slot is 31 − e. Reverse the list handed to each grouped linear and the vector of segment lengths. The [compact row map](../scripts/qwen_compact_permutation.py) uses that same physical slot when computing the exclusive offset of a segment. It keeps token order within each segment and the logical slot order used for summation. The router, parameter registration, DDP buffers and optimizer ownership stay in place. There is no fixed list of frequent experts.
 
-The layout follows `QWEN_EP_FANOUT` by default. For the EP4 recipe use `QWEN_EP_FANOUT=1` with compact permutation and local route packets. Set `QWEN_PHYSICAL_EP=0` to disable only this optimization. Without fanout the layout remains off. When combining it with split reuse and adaptive placement, record traffic in logical order before reversing counts, and reverse the corresponding device splits before publishing them to the cache.
+The layout follows `QWEN_EP_FANOUT` by default. For the EP4 recipe use `QWEN_EP_FANOUT=1` with compact permutation and local route packets. Use `QWEN_EP_FANOUT=0` to revert the peer exchange and physical layout together. Compare against the fanout parent to isolate the layout. Without fanout the layout remains off. When combining it with split reuse and adaptive placement, record traffic in logical order before reversing counts, and reverse the corresponding device splits before publishing them to the cache.
 
 ## Preserve the logical forward order
 
@@ -30,7 +30,7 @@ In a separate three-step training run without comparison hooks, the initial loss
 
 ## Short training comparison with the forward fix
 
-Both runs used the same code, two S5000 hosts with eight devices each, BF16, PP2 (17/31), TP1, EP4, sequence length 8192, global batch 512 and microbatch 2. The integration enabled split reuse, flat Q/K backward, peer fanout, fused reduction and adaptive placement. Only `QWEN_PHYSICAL_EP` changed. We used TE for the forward pass and MATE for backward. We stopped after 20 steps of the 100-step cosine schedule and used 500 TFLOP/s per device.
+Both runs used the same code, two S5000 hosts with eight devices each, BF16, PP2 (17/31), TP1, EP4, sequence length 8192, global batch 512 and microbatch 2. The integration enabled split reuse, flat Q/K backward, peer fanout, fused reduction and adaptive placement. The measurement used a layout-only override before the layout became part of the fanout recipe. We used TE for the forward pass and MATE for backward. We stopped after 20 steps of the 100-step cosine schedule and used 500 TFLOP/s per device.
 
 | Layout | Mean seconds, steps 6–20 | MFU | Initial loss | Initial gradient norm | Mean loss, steps 6–20 | Final loss |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -60,4 +60,4 @@ All 16 ranks completed 100 steps without allocator retries or OOMs. Both nodes e
 
 两组专家投影都满足连续布局时，按实际存储顺序读取权重，并把行数和分段偏移同步调整。逻辑专家编号和参数注册顺序保留。与修改 DDP 参数登记顺序的方案解决同一类拷贝开销，不能重复计算收益。
 
-修复后，前向分组矩阵乘按逻辑专家顺序调用，直接写入物理顺序的输出切片。反向仍按物理顺序读取连续权重。在同输入逐投影对照中，FC1 和 FC2 出现差异的组数分别从 230/352 和 196/352 降至 0/352。修复版按百步日程跑前 20 步，第 6–20 步 MFU 从 34.2893% 提升到 34.5195%。上表的百步 MFU 对应修复前的版本。启用 EP4 fanout 时默认开启连续布局，可设置 `QWEN_PHYSICAL_EP=0` 单独关闭。长期收敛和下游精度仍需验证。
+修复后，前向分组矩阵乘按逻辑专家顺序调用，直接写入物理顺序的输出切片。反向仍按物理顺序读取连续权重。在同输入逐投影对照中，FC1 和 FC2 出现差异的组数分别从 230/352 和 196/352 降至 0/352。修复版按百步日程跑前 20 步，第 6–20 步 MFU 从 34.2893% 提升到 34.5195%。上表的百步 MFU 对应修复前的版本。连续布局随 EP4 fanout 自动选择，可设置 `QWEN_EP_FANOUT=0` 一起关闭。长期收敛和下游精度仍需验证。

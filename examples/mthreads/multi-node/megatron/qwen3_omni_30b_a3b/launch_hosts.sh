@@ -15,6 +15,10 @@ package=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 source "$package/configs/hosts.sh"
 # The long-run delivery uses the same two routing optimizations and step count as the validated run.
 : "${STEPS:=100}" "${QWEN_COMPACT_PERMUTATION:=1}" "${QWEN_LOCAL_ROUTE_PACKETS:=1}"
+# The EP4 peer exchange needs the fixed two-sample local packet layout.
+if [[ ${MICRO_BATCH:-2} == 2 && $QWEN_COMPACT_PERMUTATION == 1 && $QWEN_LOCAL_ROUTE_PACKETS == 1 ]]; then
+    : "${QWEN_EP_FANOUT:=1}"
+fi
 source "$package/configs/recipe.sh"
 remote_package=${REMOTE_PACKAGE_DIR:-$package}
 

@@ -38,5 +38,6 @@ for script in launch_hosts.sh prepare_fixture.sh run_node.sh launch.sh; do bash 
 python -B -m unittest discover -s tests -v
 ```
 
-See [EP4 row fanout on MUSA](docs/ep-fanout.md) for the optional two-way dispatcher, its hardware requirements and validation.
-EP4 fanout enables [contiguous expert weight views](docs/physical-ep.md) by default. Set `QWEN_PHYSICAL_EP=0` to keep fanout and disable the layout optimization.
+The hostfile launcher enables [EP4 peer exchange](docs/ep-fanout.md) with two samples per microbatch, compact permutation and local packets. Use `QWEN_EP_FANOUT=0` on hosts without full peer access.
+
+EP4 peer exchange uses [contiguous expert weight views](docs/physical-ep.md) for eligible BF16 projections.
