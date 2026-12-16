@@ -1,0 +1,39 @@
+# Qwen3-Omni-30B-A3B on two MUSA nodes
+
+The default recipe trains the language and audio parameters in BF16, with the vision tower and aligner frozen. It uses a fixed 8192-token audio SFT fixture, global batch size 512, microbatch size 2, EP4, and two pipeline stages with 17 and 31 decoder layers.
+
+## Launch
+
+From the shared example directory, edit [hostfile](hostfile) and start the job once:
+
+```bash
+vi hostfile
+bash launch_hosts.sh hostfile
+```
+
+Enter one reachable training address per line, rank 0 first. The launcher also accepts `HOST slots=8`. It checks both nodes before starting 100 steps. Run `bash launch_hosts.sh --check hostfile` to perform only the checks.
+
+**Prepared training Pods.** Run the command inside either of two eight-GPU training-suite Pods. Mount the example, model and fixture at the same paths on both Pods. The launcher uses Open MPI 5 and passwordless SSH with registered host keys to start one torchrun supervisor per Pod. Configure the SSH port (`POD_SSH_PORT`, default 22) in [configs/hosts.sh](configs/hosts.sh) and the bootstrap interface (`MCCL_SOCKET_IFNAME`) in [configs/recipe.sh](configs/recipe.sh). The default Pod workspace is the shared example directory. Place the model at `models/Qwen3-Omni-30B-A3B-Instruct` and the prepared fixture at `fixtures/qwen`, or set `MODEL_DIR` and `DATA_DIR`. The image or `AUDIO_DEPS_DIR` must provide the audio dependencies.
+
+**Docker hosts.** From a host controller, the same command uses SSH and the pinned Docker image. Configure `WORK`, the input paths and SSH user in [configs/hosts.sh](configs/hosts.sh). When launching from a local checkout, set `REMOTE_PACKAGE_DIR` to the shared copy of the example on the workers. To prepare a fixture on a Docker host, run `bash prepare_fixture.sh` with an optional 16 kHz mono PCM16 WAV. Kubernetes selects the Pod launcher automatically. Set `LAUNCH_BACKEND=pod` or `docker` to select it explicitly.
+
+**Pipeline communication.** The pinned training-suite image runs ms-swift's default batched P2P inside each training process. It uses the WORLD process group with the opposite pipeline rank as the peer. Allow access to RDMA devices on both nodes. MCCL selects the RoCE interfaces automatically. Set `MCCL_SOCKET_IFNAME` to a reachable bootstrap interface. The launcher reserves only the rendezvous port. Dataset caches use a local temporary directory on each node, so the shared volume does not need to support dataset locks.
+
+The hostfile launcher defaults to a 100-step run with sparse local routing packets and compact expert permutation enabled. Profiling, checkpoint saves, and evaluation are disabled for this run. Use steps 6–100 and 81–100 with the same per-GPU FLOP denominator when comparing runs.
+
+The launcher prints the control and training directories. The trial contains the effective configuration in `trial.env`, node logs in `project/logs/` and step metrics in `project/results/`.
+
+## 中文启动
+
+进入共享示例目录，编辑 `hostfile`，每行一个训练节点地址，第一行为 rank 0。执行 `bash launch_hosts.sh hostfile` 即可启动两机 16 卡。只做预检时执行 `bash launch_hosts.sh --check hostfile`。
+
+在已配置好的两个 training-suite Pod 中，可从任一 Pod 发起。在宿主机上使用同一入口启动 Docker。首次部署时，在 `configs/hosts.sh` 配置共享路径和 SSH 端口，并在 `configs/recipe.sh` 中确认引导网口 `MCCL_SOCKET_IFNAME`。两台机器都需要可用的 RDMA 设备和免密 SSH。后续更换同配置机器只需修改 `hostfile`。
+
+固定镜像中的 ms-swift 在训练进程内使用 WORLD 组，只向配对的流水线 rank 收发张量。MCCL 自动选择 RoCE 网卡。启动脚本只预留分布式初始化端口 `PORT`。每台机器在本地临时目录中缓存数据集。
+
+## Local checks
+
+```bash
+for script in launch_hosts.sh prepare_fixture.sh run_node.sh launch.sh; do bash -n "$script"; done
+python -B -m unittest discover -s tests -v
+```

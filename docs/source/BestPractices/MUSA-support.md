@@ -229,3 +229,7 @@ swift export \
     --adapters output/Qwen3.5-4B-lora/vx-xxx/checkpoint-xxx \
     --merge_lora true
 ```
+
+## Qwen3-Omni 双机训练
+
+在共享示例目录编辑 `hostfile`，然后执行 `bash launch_hosts.sh hostfile`。同一入口支持已准备好的 training-suite Pod 和 Docker 宿主机。默认使用镜像中 ms-swift 的 WORLD 组进行流水线点对点通信。训练进程直接收发张量，MCCL 自动选择 RoCE 网卡。 [环境准备与预检](../../../examples/mthreads/multi-node/megatron/qwen3_omni_30b_a3b/README.md)
