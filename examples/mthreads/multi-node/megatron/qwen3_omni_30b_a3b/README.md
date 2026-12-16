@@ -39,3 +39,4 @@ python -B -m unittest discover -s tests -v
 ```
 
 See [EP4 row fanout on MUSA](docs/ep-fanout.md) for the optional two-way dispatcher, its hardware requirements and validation.
+See [expert projections in storage order](docs/physical-ep.md) for the optional layout change and numerical caveats.

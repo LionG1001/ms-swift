@@ -28,6 +28,11 @@ def dispatch_with_probs(dispatcher, hidden_states, probs, permute, use_fused):
         dispatcher.local_map = local_expert_columns(dispatcher, dispatcher.routing_map)
         local_probs = local_expert_columns(dispatcher, probs)
         counts = dispatcher.local_map.sum(dim=0).cpu()
+    reverse = getattr(dispatcher, '_qwen_physical', False)
+    if reverse:
+        if not getattr(dispatcher, '_qwen_published', False):
+            raise RuntimeError('Physical expert order requires a valid peer dispatch on every microbatch')
+        counts = counts.flip([0])
     count = counts.sum().item()
     dispatcher.s5000_fused_mapping = use_fused and count > 0
     if getattr(dispatcher, '_qwen_published', False):
@@ -36,7 +41,7 @@ def dispatch_with_probs(dispatcher, hidden_states, probs, permute, use_fused):
         dispatcher._qwen_published = False
         dispatcher.hidden_shape_before_permute = torch.Size((dispatcher.local_map.shape[0], hidden_states.shape[1]))
         hidden, local_probs, index, mapping = FromPeers.apply(hidden_states, dispatcher.local_map, local_probs, count,
-                                                              dispatcher._qwen_fanout)
+                                                              (dispatcher._qwen_fanout, reverse))
         dispatcher._qwen_fanout_index = index
     elif (dispatcher.s5000_fused_mapping and getattr(dispatcher, '_qwen_compact_permutation', False)
           and dispatcher.local_map.shape[1] == 32 and dispatcher.local_map.dtype == torch.bool
@@ -118,3 +123,9 @@ def install(*, fused=False):
         from qwen_ep_fanout import install_combine
 
         install_combine(cls)
+    if os.environ.get('QWEN_PHYSICAL_EP') == '1':
+        if os.environ.get('QWEN_EP_FANOUT') != '1':
+            raise ValueError('QWEN_PHYSICAL_EP requires QWEN_EP_FANOUT=1')
+        from qwen_physical_ep import install as install_physical
+
+        install_physical()
