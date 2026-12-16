@@ -28,6 +28,10 @@ def dispatch_with_probs(dispatcher, hidden_states, probs, permute, use_fused):
         dispatcher.local_map = local_expert_columns(dispatcher, dispatcher.routing_map)
         local_probs = local_expert_columns(dispatcher, probs)
         counts = dispatcher.local_map.sum(dim=0).cpu()
+    traffic = getattr(dispatcher, '_qwen_traffic', None)
+    if traffic is not None:
+        for i, value in enumerate(counts.tolist()):
+            traffic[i] += value
     count = counts.sum().item()
     dispatcher.s5000_fused_mapping = use_fused and count > 0
     if (dispatcher.s5000_fused_mapping and getattr(dispatcher, '_qwen_compact_permutation', False)

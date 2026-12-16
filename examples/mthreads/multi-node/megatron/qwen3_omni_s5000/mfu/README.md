@@ -37,3 +37,7 @@ The launcher prints the control and training directories. The trial contains the
 for script in launch_hosts.sh prepare_fixture.sh run_node.sh launch.sh; do bash -n "$script"; done
 python -B -m unittest discover -s tests -v
 ```
+
+## Optional expert placement
+
+[Adaptive EP4 placement](docs/adaptive-ep.md) uses the previous step’s traffic. It is disabled by default and changes BF16 summation order.
