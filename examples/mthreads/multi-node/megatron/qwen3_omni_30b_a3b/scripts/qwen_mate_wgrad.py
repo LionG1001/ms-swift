@@ -171,6 +171,31 @@ def install(*, wgrad=True, dgrad=False):
     deferred = _defer_expert_order(counts) if wgrad and os.environ.get('QWEN_MATE_DEFER_WGRAD_ORDER') == '1' else None
     context = None
 
+    def project_forward(weights, activations, out, args, options):
+        rows = options.get('m_splits')
+        if (len(args) != 2 or args[1] != torch.bfloat16 or any(q is not None for q in (args[0] or ()))
+                or not options.get('single_output')
+                or any(options.get(key) for key in ('use_bias', 'gelu', 'D_dtype', 'accumulate'))
+                or options.get('layout', 'TN') != 'TN' or not isinstance(rows, (tuple, list)) or len(rows) != _EXPERTS
+                or len(weights) != _EXPERTS or len(activations) != _EXPERTS or len(out) != 1 or not any(rows)):
+            return False
+        shape = tuple(weights[0].shape)
+        y = out[0]
+        if (shape not in _PROJECTIONS or y.dtype != torch.bfloat16 or y.device.type != 'musa' or not y.is_contiguous()
+                or y.shape != (sum(rows), shape[0]) or any(t.device != y.device or t.dtype != y.dtype
+                                                           for t in (weights[0], activations[0]))
+                or any(w.shape != shape for w in weights) or any(t.shape != (n, shape[1])
+                                                                 for n, t in zip(rows, activations, strict=True))
+                or not _adjacent(weights) or not _adjacent(activations)):
+            return False
+        # The list is already in the same order as the incoming row segments.
+        w = weights[0].detach().as_strided((_EXPERTS, *shape), (weights[0].numel(), shape[1], 1))
+        x = activations[0].as_strided((y.shape[0], shape[1]), (shape[1], 1))
+        splits = torch.tensor(rows, dtype=torch.int32, device=x.device)
+        ragged_m_moe_gemm_16bit(x, w, splits, y, gemm_mode='per_expert', major_b_mode='K', backend='mubin')
+        counts['forward_' + _PROJECTIONS[shape]] += 1
+        return True
+
     def project_input_gradient(weights, activations, out, args, options):
         rows = options.get('m_splits')
         if (len(args) != 2 or args[1] != torch.bfloat16 or any(q is not None for q in (args[0] or ()))
@@ -215,6 +240,11 @@ def install(*, wgrad=True, dgrad=False):
         nonlocal context
         layout = kwargs.get('layout')
         if not kwargs.get('grad'):
+            if os.environ.get('QWEN_MATE_FORWARD') == '1' and project_forward(hidden, dy, out, args, kwargs):
+                if dgrad and context is None:
+                    context = current_context()
+                empty = gemm._empty_tensor()
+                return out, [empty] * _EXPERTS, [empty] * _EXPERTS
             result = original_gemm(hidden, dy, out, *args, **kwargs)
             if dgrad and context is None and len(hidden) == _EXPERTS and hidden[0].device.type == 'musa':
                 context = current_context()
