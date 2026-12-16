@@ -23,6 +23,10 @@ The hostfile launcher defaults to a 100-step run with sparse local routing packe
 
 The launcher prints the control and training directories. The trial contains the effective configuration in `trial.env`, node logs in `project/logs/` and step metrics in `project/results/`.
 
+## Expert placement
+
+[Adaptive EP4 placement](docs/adaptive-ep.md) uses the previous step’s traffic. It follows the existing `QWEN_EXPERT_PLACEMENT` setting and can change BF16 summation order.
+
 ## 中文启动
 
 进入共享示例目录，编辑 `hostfile`，每行一个训练节点地址，第一行为 rank 0。执行 `bash launch_hosts.sh hostfile` 即可启动两机 16 卡。只做预检时执行 `bash launch_hosts.sh --check hostfile`。
@@ -37,7 +41,3 @@ The launcher prints the control and training directories. The trial contains the
 for script in launch_hosts.sh prepare_fixture.sh run_node.sh launch.sh; do bash -n "$script"; done
 python -B -m unittest discover -s tests -v
 ```
-
-## Expert placement
-
-[Adaptive EP4 placement](docs/adaptive-ep.md) uses the previous step’s traffic. It follows the existing `QWEN_EXPERT_PLACEMENT` setting and can change BF16 summation order.
