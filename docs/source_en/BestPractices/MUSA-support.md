@@ -233,4 +233,4 @@ swift export \
 
 ## Two-node Qwen3-Omni training
 
-Edit `hostfile` in the shared example directory, then run `bash launch_hosts.sh hostfile` from a prepared training-suite Pod or a Docker host controller. The pinned ms-swift uses the WORLD group for pipeline P2P inside each training process. MCCL selects the RoCE interfaces automatically. [Setup and preflight](../../../examples/mthreads/multi-node/megatron/qwen3_omni_s5000/mfu/README.md)
+Edit `hostfile` in the shared example directory, then run `bash launch_hosts.sh hostfile` from a prepared training-suite Pod or a Docker host controller. The pinned ms-swift uses the WORLD group for pipeline P2P inside each training process. MCCL selects the RoCE interfaces automatically. [Setup and preflight](../../../examples/mthreads/multi-node/megatron/qwen3_omni_30b_a3b/README.md)
