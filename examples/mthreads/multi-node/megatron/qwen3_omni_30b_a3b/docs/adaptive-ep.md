@@ -20,13 +20,13 @@ Move costs include two weight transfers, one gradient transfer and temporary pac
 
 ## Reproduce
 
-From the example directory with the two hosts configured, run the control with the flag set to 0 and repeat with 1.
+The normal hostfile recipe installs adaptive balancing with expert placement. Set `QWEN_EXPERT_PLACEMENT=0` to disable both placement stages. To isolate the historical adaptive-only effect, compare with the parent revision.
 
 ```bash
-QWEN_ADAPTIVE_EP=1 STEPS=100 PROFILE=0 bash launch_hosts.sh hostfile
+bash launch_hosts.sh hostfile
 ```
 
-The measured stack also enables QWEN_MATE_REUSE_SPLITS, QWEN_FLAT_QK_BACKWARD, QWEN_EP_FANOUT and QWEN_EP_FOLD from the companion changes in both arms. The placement code can run independently. Check one QWEN_ADAPTIVE_EP record per step per rank. The original and actual fields compare the layer averages of maximum / mean rows for two assignments of the **same** observed traffic. They do not measure elapsed time.
+The historical comparison used split reuse, flat Q/K backward, peer fanout and folded reduction in both arms. The placement code can run independently. Check one QWEN_ADAPTIVE_EP record per step per rank. The original and actual fields compare the layer averages of maximum / mean rows for two assignments of the **same** observed traffic. They do not measure elapsed time.
 
 ## Numerical checks
 
@@ -53,4 +53,4 @@ Loss and gradient norms were finite throughout. Both adaptive runs started at lo
 
 逐层统计上一步各专家处理的行数，在下一步临时互换同一 EP 组内少量专家的两个权重矩阵。每层最多交换四对，梯度同步前将权重和累积梯度送回原主卡。无需保存数据集相关的专家名单，负载变化快时上一步的预测也可能失准。
 
-两轮百步达到 33.711% 和 33.758% MFU。较慢候选相对较快对照提升吞吐 1.88%。跨卡分组会改变 BF16 加法顺序，单层输出或输入梯度的最大相对 L2 误差约为 0.24%。默认关闭，使用前还需独立验证收敛和精度。
+两轮百步达到 33.711% 和 33.758% MFU。较慢候选相对较快对照提升吞吐 1.88%。跨卡分组会改变 BF16 加法顺序，单层输出或输入梯度的最大相对 L2 误差约为 0.24%。随专家放置一起启用，长期收敛和任务精度仍需单独验证。

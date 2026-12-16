@@ -38,6 +38,6 @@ for script in launch_hosts.sh prepare_fixture.sh run_node.sh launch.sh; do bash 
 python -B -m unittest discover -s tests -v
 ```
 
-## Optional expert placement
+## Expert placement
 
-[Adaptive EP4 placement](docs/adaptive-ep.md) uses the previous step’s traffic. It is disabled by default and changes BF16 summation order.
+[Adaptive EP4 placement](docs/adaptive-ep.md) uses the previous step’s traffic. It follows the existing `QWEN_EXPERT_PLACEMENT` setting and can change BF16 summation order.

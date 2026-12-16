@@ -165,11 +165,10 @@ def main():
 
     patch_megatron_logits.install()
     if os.environ.get('QWEN_EXPERT_PLACEMENT') == '1':
+        from qwen_adaptive_ep import install as install_adaptive_ep
         from qwen_expert_placement import install as install_expert_placement
 
         install_expert_placement()
-    if os.environ.get('QWEN_ADAPTIVE_EP') == '1':
-        from qwen_adaptive_ep import install as install_adaptive_ep
 
         # MATE wraps these hooks next, restoring physical gradient order first.
         install_adaptive_ep()
