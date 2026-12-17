@@ -41,3 +41,5 @@ python -B -m unittest discover -s tests -v
 [EP4 row restoration and reduction](docs/ep-fold.md) automatically calibrates the BF16 reduction order when peer exchange starts.
 
 The hostfile launcher enables [EP4 peer exchange](docs/ep-fanout.md) with two samples per microbatch, compact permutation and local packets. Use `QWEN_EP_FANOUT=0` on hosts without full peer access.
+
+[Direct prefix publication for EP4](docs/push-rows.md) optionally sends part of each input to peers while publishing relay stripes. It is disabled by default.

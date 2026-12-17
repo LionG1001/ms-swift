@@ -14,11 +14,19 @@ def _use_local_rows(peers):
     return all(p[2] for p in peers)
 
 
+def _push_enabled(peers, pushed):
+    # The two local EP groups share relay storage and must agree on its boundary.
+    if len(peers) != 8 or any(p[4] != pushed or p[5] != pushed or (pushed and not p[2]) for p in peers):
+        raise RuntimeError('EP4 push layout mismatch')
+    return pushed
+
+
 def _library(path):
     lib = C.CDLL(path)
     ptr, integer = C.c_void_p, C.c_int
     signatures = {
         'handle_size': (C.c_size_t, []),
+        'pushed_layout': (integer, []),
         'fanout_error': (C.c_char_p, [integer]),
         'create_arena': (integer, [C.POINTER(ptr), integer, integer, ptr]),
         'connect_arena': (integer, [ptr, ptr]),
@@ -99,7 +107,11 @@ class Fanout:
         peers = [None] * 8
         request = os.environ.get('QWEN_SELF_ROWS') == '1'
         skip_empty = os.environ.get('QWEN_SKIP_EMPTY_FOLD') == '1' and self.order is not None
-        dist.all_gather_object(peers, (device, token.raw, request, skip_empty), group=self.control)
+        pushed = bool(self.lib.pushed_layout())
+        expected_push = os.environ.get('QWEN_PUSH_ROWS') == '1'
+        dist.all_gather_object(
+            peers, (device, token.raw, request, skip_empty, pushed, expected_push), group=self.control)
+        self.push_rows = _push_enabled(peers, pushed)
         self.skip_empty = all(p[3] for p in peers)
         self.fold_checks = [0, 0]
         print(f'QWEN_SKIP_EMPTY_FOLD rank={self.rank} active={self.skip_empty}', flush=True)
@@ -277,6 +289,8 @@ class Fanout:
         if self.order is not None:
             print(
                 f'QWEN_EP_FOLD rank={self.rank} forward={self.fold_calls[0]} backward={self.fold_calls[1]}', flush=True)
+        if self.push_rows:
+            print(f'QWEN_PUSH_ROWS rank={self.rank} forward={self.calls[0]} backward={self.calls[1]}', flush=True)
         if self.local_rows:
             if self.local_input is not None:
                 raise RuntimeError('Unconsumed EP4 rows')

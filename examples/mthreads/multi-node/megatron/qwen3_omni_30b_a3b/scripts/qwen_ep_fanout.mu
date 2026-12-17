@@ -32,6 +32,36 @@ struct State {
         if (status != musaSuccess) return int(status); \
     } while (0)
 
+#if OMNI_PUSH_ROWS
+// Reuse the local EP group's idle fold slots for three incoming prefixes.
+// The opposite group can write only into the relay stripe or its own fold relay.
+constexpr int pushed_rows = rows / 8;
+static_assert(original_rows == rows / 2 && original_rows >= local_rows);
+template <int direct, int pushed>
+__global__ void multi_publish(Remote p, int rank, const uint4* x) {
+    constexpr int stripe = (rows - direct) / width;
+    static_assert(width * pushed <= width * rows);
+    static_assert(pushed < direct && (rows - direct) % width == 0);
+    const int lane = rank % width, first = rank - lane;
+    const int peer = blockIdx.y % width;
+    int count;
+    uint4* dst;
+    if (blockIdx.y < width) {
+        count = stripe;
+        x += (direct + ((peer + lane) % width) * stripe) * cols;
+        dst = p.box[width - first + peer] + (direct + lane * stripe) * cols;
+    } else if (peer == lane) {
+        // Preserve the full direct interval for the independent scatter reference.
+        count = direct;
+        dst = p.box[rank];
+    } else {
+        count = pushed;
+        dst = p.box[first + peer] + (rows + lane * pushed) * cols;
+    }
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < count * cols; i += gridDim.x * blockDim.x) dst[i] = x[i];
+}
+#endif
+
 template <int direct>
 __global__ void publish_rows(Remote p, int rank, const uint4* x) {
     constexpr int stripe = (rows - direct) / width;
@@ -81,6 +111,10 @@ __global__ void scatter(Remote p, int first, int lane, const int64_t* index, con
         const uint4* x;
         if (read_local && src == lane)
             x = input + row * cols;
+#if OMNI_PUSH_ROWS
+        else if (read_local && row < pushed_rows)
+            x = p.box[first + lane] + (rows + src * pushed_rows + row) * cols;
+#endif
         else if (row < direct)
             x = p.box[first + src] + row * cols;
         else {
@@ -206,6 +240,13 @@ __global__ void final_sum(Remote p, int rank, const uint8_t* order, uint4* y, co
 }
 }  // namespace
 
+extern "C" int pushed_layout() {
+#if OMNI_PUSH_ROWS
+    return 1;
+#else
+    return 0;
+#endif
+}
 extern "C" size_t handle_size() { return sizeof(musaIpcMemHandle_t); }
 extern "C" const char* fanout_error(int code) {
     return code == bad ? "Invalid fanout device, shape, epoch or topology" : musaGetErrorString(musaError_t(code));
@@ -257,7 +298,17 @@ extern "C" int publish(State* s, const uint4* input, musaStream_t stream) {
     return publish_impl<original_rows>(s, input, stream);
 }
 extern "C" int publish_local(State* s, const uint4* input, musaStream_t stream) {
+#if OMNI_PUSH_ROWS
+    if (!input || uintptr_t(input) % 16 || s->epoch == UINT32_MAX || s->capacity != rows + extra) return bad;
+    if (s->epoch) wait_group<<<1, 1, 0, stream>>>(s->peers, s->rank, s->epoch, false);
+    ++s->epoch;
+    multi_publish<original_rows, pushed_rows><<<dim3(48, 8), cols, 0, stream>>>(s->peers, s->rank, input);
+    TRY(musaGetLastError());
+    signal<<<1, 1, 0, stream>>>(&s->peers.flags[s->rank]->ready, s->epoch);
+    return musaGetLastError();
+#else
     return publish_impl<local_rows>(s, input, stream);
+#endif
 }
 
 template <int direct, bool read_local>
@@ -296,7 +347,11 @@ extern "C" int consume(State* s, const int64_t* idx, const uint16_t* probs, uint
 }
 extern "C" int consume_local(State* s, const int64_t* idx, const uint16_t* probs, uint4* y, uint16_t* out, int n,
                              musaStream_t stream, const uint4* input, uint4* ref, uint16_t* ref_p) {
+#if OMNI_PUSH_ROWS
+    return consume_impl<original_rows, true>(s, idx, probs, y, out, n, stream, input, ref, ref_p);
+#else
     return consume_impl<local_rows, true>(s, idx, probs, y, out, n, stream, input, ref, ref_p);
+#endif
 }
 template <bool sparse>
 static int fold_impl(State* s, const int64_t* idx, const uint4* x, const uint16_t* dp, uint16_t* packed,
