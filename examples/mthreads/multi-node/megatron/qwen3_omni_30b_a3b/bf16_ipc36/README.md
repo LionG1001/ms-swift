@@ -1,6 +1,10 @@
 # Qwen3-Omni-30B-A3B · BF16 IPC
 
-## 双机 16 卡 S5000：BF16 MoE 分发与专家重排融合
+## 双机 16 卡 S5000：联合平衡 FC1 / FC2 专家权重梯度
+
+当前目录使用 [ab80 专家顺序](JOINT_PLACEMENT.md)，单次十步训练稳态 **44.38006 s/步，94,509 packed token/s**。以单卡 500 TFLOP/s 折算，Omni MFU 为 **36.14%**，Megatron 标准 Transformer 公式为 **32.89%**。下表和原型精度结果为调整顺序前的历史记录。请从逻辑专家编号的 HF 权重启动，不要跨顺序直接续载物理分片或优化器状态。
+
+## 历史基线：BF16 MoE 分发与专家重排融合
 
 在同机八卡间用 MUSA IPC 发布 BF16 源行，Triton 按路由直接写入专家输入布局。前向激活和反向梯度共用读取逻辑，保留两路校准 BF16 归约。与 #13 相比，运行脚本的变化集中在分发和训练结束回调；不依赖 #13 合入。独立目录 `examples/mthreads/multi-node/megatron/qwen3_omni_30b_a3b/bf16_ipc36`，父目录的百步配方不变。
 
