@@ -153,6 +153,61 @@ __global__ void collect(Remote p, int rank, const int64_t* index, const uint4* i
     }
 }
 
+template <int lanes, int ahead>
+__global__ void collect_rows(Remote p, int rank, const int64_t *index, const uint4 *input, const uint16_t *dp,
+                             uint16_t *packed) {
+    // Four independent rows per CTA. Each subgroup handles four 64-vector
+    // segments of a 2048-element BF16 row, without shared memory.
+    static_assert(cols == 256 && lanes == 64 && ahead > 0 && ahead <= slots);
+    int col = threadIdx.x % lanes, part = threadIdx.x / lanes;
+    int lane = rank % width, first = rank - lane;
+    for (int pos = blockIdx.x * (256 / lanes) + part; pos < width * rows; pos += gridDim.x * (256 / lanes)) {
+        int dest = (pos + lane) % width;
+        int row = pos / width;
+        int token = dest * rows + row;
+        const auto *map = index + slots * token;
+        auto *slot = address(p, first, lane, dest, row);
+        // Match TE's local FP32 accumulation in expert order, including an
+        // explicit zero write for tokens with no matching local expert.
+        int targets[slots];
+#pragma unroll
+        for (int q = 0; q < slots; ++q) targets[q] = map[q];
+#pragma unroll
+        for (int segment = 0; segment < 256 / lanes; ++segment) {
+            int column = col + segment * lanes;
+            // Issue the first reads together, but add in the original order.
+            uint4 saved[ahead] = {};
+#pragma unroll
+            for (int j = 0; j < ahead; ++j) {
+                int target = targets[j];
+                if (target >= 0) saved[j] = input[target * cols + column];
+            }
+            float2 acc[4] = {};
+#pragma unroll
+            for (int j = 0; j < slots; ++j) {
+                int target = targets[j];
+                if (target < 0) break;
+                auto data = __builtin_bit_cast(Pack, j < ahead ? saved[j] : input[target * cols + column]);
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    auto v = __bfloat1622float2(data.pair[k]);
+                    acc[k].x += v.x;
+                    acc[k].y += v.y;
+                }
+            }
+            Pack result{};
+#pragma unroll
+            for (int k = 0; k < 4; ++k)
+                result.pair[k] = static_cast<__mt_bfloat162_raw>(__floats2bfloat162_rn(acc[k].x, acc[k].y));
+            slot[column] = __builtin_bit_cast(uint4, result);
+        }
+        if (dp && col < slots) {
+            int target = map[col];
+            packed[token * slots + col] = target >= 0 ? dp[target] : 0;
+        }
+    }
+}
+
 __global__ void final_sum(Remote p, int rank, const uint8_t* order, uint4* y) {
     int dest = rank % width, first = rank - dest;
     for (int row = blockIdx.x; row < rows; row += gridDim.x) {
@@ -248,7 +303,11 @@ extern "C" int fold_rows(State* s, const int64_t* idx, const uint4* x, const uin
     for (auto& ptr : p.box) ptr += rows * cols;
     if (s->epoch) wait_group<<<1, 1, 0, stream>>>(p, s->rank, s->epoch, false);
     ++s->epoch;
+#if QWEN_EP_FOLD_PREFETCH
+    collect_rows<64, 3><<<960, cols, 0, stream>>>(p, s->rank, idx, x, dp, packed);
+#else
     collect<<<480, cols, 0, stream>>>(p, s->rank, idx, x, dp, packed);
+#endif
     TRY(musaGetLastError());
     signal<<<1, 1, 0, stream>>>(&p.flags[s->rank]->ready, s->epoch);
     wait_group<<<1, 1, 0, stream>>>(p, s->rank, s->epoch, true);
