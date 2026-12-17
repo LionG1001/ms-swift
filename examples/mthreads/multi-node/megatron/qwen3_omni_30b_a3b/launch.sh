@@ -62,6 +62,15 @@ export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
 export TMPDIR="$(mktemp -d /tmp/omni-sft.XXXXXXXX)"
 export HF_HOME="$TMPDIR/hf"
 export MODELSCOPE_CACHE="$HF_HOME/modelscope"
+case "$QWEN_EXPERT_FORWARD" in
+    te) ;;
+    mate)
+        if [[ $QWEN_EP_FANOUT != 1 ]]; then
+            echo 'MATE expert forward requires EP4 peer exchange' >&2
+            exit 2
+        fi ;;
+    *) echo 'QWEN_EXPERT_FORWARD must be te or mate' >&2; exit 2 ;;
+esac
 if [[ "$QWEN_EP_FANOUT" == 1 ]]; then
     if [[ "$MICRO_BATCH" != 2 || "$QWEN_COMPACT_PERMUTATION" != 1 || "$QWEN_LOCAL_ROUTE_PACKETS" != 1 ]]; then
         echo 'QWEN_EP_FANOUT requires MBS 2 with compact permutation and local route packets' >&2
