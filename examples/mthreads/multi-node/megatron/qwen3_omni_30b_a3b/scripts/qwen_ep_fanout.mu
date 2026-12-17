@@ -10,7 +10,8 @@
 
 namespace {
 constexpr int cards = 8, width = 4, rows = 16384, cols = 256, slots = 8;
-constexpr int direct = rows / 2, stripe = direct / width;
+constexpr int original_rows = rows / 2, local_rows = 7 * (rows / 16);
+static_assert(local_rows < original_rows && (rows - local_rows) % width == 0);
 constexpr int bad = -1;
 struct Signals {
     unsigned ready, consumed, timeout;
@@ -31,7 +32,9 @@ struct State {
         if (status != musaSuccess) return int(status); \
     } while (0)
 
+template <int direct>
 __global__ void publish_rows(Remote p, int rank, const uint4* x) {
+    constexpr int stripe = (rows - direct) / width;
     int lane = rank % width;
     int peer = blockIdx.y;
     int count = peer == width ? direct : stripe;
@@ -63,9 +66,10 @@ __global__ void signal(unsigned* address, unsigned epoch) {
     value.store(epoch, musa::std::memory_order_release);
 }
 
-template <bool with_probs>
+template <bool with_probs, int direct, bool read_local>
 __global__ void scatter(Remote p, int first, int lane, const int64_t* index, const uint16_t* probs, uint4* y,
-                        uint16_t* out) {
+                        uint16_t* out, const uint4* input) {
+    constexpr int stripe = (rows - direct) / width;
     for (int pos = blockIdx.x; pos < width * rows; pos += gridDim.x) {
         int src = (pos + lane) % width;
         // Interleave the 16 equal row stripes across the grid, only changing CTA order.
@@ -75,7 +79,9 @@ __global__ void scatter(Remote p, int first, int lane, const int64_t* index, con
         const auto* dst = index + slots * token;
         if (dst[0] < 0) continue;
         const uint4* x;
-        if (row < direct)
+        if (read_local && src == lane)
+            x = input + row * cols;
+        else if (row < direct)
             x = p.box[first + src] + row * cols;
         else {
             int section = (row - direct) / stripe;
@@ -214,30 +220,59 @@ extern "C" int connect_arena(State* s, const char* handles) {
         }
     return 0;
 }
-extern "C" int publish(State* s, const uint4* input, musaStream_t stream) {
+template <int direct>
+static int publish_impl(State* s, const uint4* input, musaStream_t stream) {
     if (!input || uintptr_t(input) % 16 || s->epoch == UINT32_MAX) return bad;
     if (s->epoch) wait_group<<<1, 1, 0, stream>>>(s->peers, s->rank, s->epoch, false);
     ++s->epoch;
-    publish_rows<<<dim3(64, 5), 256, 0, stream>>>(s->peers, s->rank, input);
+    publish_rows<direct><<<dim3(64, 5), 256, 0, stream>>>(s->peers, s->rank, input);
     signal<<<1, 1, 0, stream>>>(&s->peers.flags[s->rank]->ready, s->epoch);
     return musaGetLastError();
 }
-extern "C" int consume(State* s, const int64_t* idx, const uint16_t* probs, uint4* y, uint16_t* out, int n,
-                       musaStream_t stream) {
-    if (!s->epoch || !idx || n < 0 || n > rows * width * slots || (n && (!y || uintptr_t(y) % 16)) ||
-        (n && probs && !out))
-        return bad;
+extern "C" int publish(State* s, const uint4* input, musaStream_t stream) {
+    return publish_impl<original_rows>(s, input, stream);
+}
+extern "C" int publish_local(State* s, const uint4* input, musaStream_t stream) {
+    return publish_impl<local_rows>(s, input, stream);
+}
+
+template <int direct, bool read_local>
+static int dispatch_rows(State* s, const int64_t* idx, const uint16_t* probs, uint4* y, uint16_t* out,
+                         musaStream_t stream, const uint4* input) {
     int first = s->rank / width * width;
+    if (probs)
+        scatter<true, direct, read_local><<<480, cols, 0, stream>>>(
+            s->peers, first, s->rank % width, idx, probs, y, out, input);
+    else
+        scatter<false, direct, read_local><<<480, cols, 0, stream>>>(
+            s->peers, first, s->rank % width, idx, nullptr, y, out, input);
+    return musaGetLastError();
+}
+
+template <int direct, bool read_local>
+static int consume_impl(State* s, const int64_t* idx, const uint16_t* probs, uint4* y, uint16_t* out, int n,
+                        musaStream_t stream, const uint4* input, uint4* ref, uint16_t* ref_p) {
+    if (!s->epoch || !idx || n < 0 || n > rows * width * slots || (n && (!y || uintptr_t(y) % 16)) ||
+        (n && probs && !out) || (read_local && (!input || uintptr_t(input) % 16)) ||
+        (ref && (uintptr_t(ref) % 16 || (probs && !ref_p))))
+        return bad;
     wait_group<<<1, 1, 0, stream>>>(s->peers, s->rank, s->epoch, true);
     if (n) {
-        if (probs)
-            scatter<true><<<480, cols, 0, stream>>>(s->peers, first, s->rank % width, idx, probs, y, out);
-        else
-            scatter<false><<<480, cols, 0, stream>>>(s->peers, first, s->rank % width, idx, probs, y, out);
-        TRY(musaGetLastError());
+        TRY((dispatch_rows<direct, read_local>(s, idx, probs, y, out, stream, input)));
+        // The reference reads the published rows before any peer can reuse the buffer.
+        if (ref) TRY((dispatch_rows<direct, false>(s, idx, probs, ref, ref_p, stream, nullptr)));
     }
     signal<<<1, 1, 0, stream>>>(&s->peers.flags[s->rank]->consumed, s->epoch);
     return musaGetLastError();
+}
+
+extern "C" int consume(State* s, const int64_t* idx, const uint16_t* probs, uint4* y, uint16_t* out, int n,
+                       musaStream_t stream) {
+    return consume_impl<original_rows, false>(s, idx, probs, y, out, n, stream, nullptr, nullptr, nullptr);
+}
+extern "C" int consume_local(State* s, const int64_t* idx, const uint16_t* probs, uint4* y, uint16_t* out, int n,
+                             musaStream_t stream, const uint4* input, uint4* ref, uint16_t* ref_p) {
+    return consume_impl<local_rows, true>(s, idx, probs, y, out, n, stream, input, ref, ref_p);
 }
 extern "C" int fold_rows(State* s, const int64_t* idx, const uint4* x, const uint16_t* dp, uint16_t* packed,
                          const uint8_t* order, uint4* y, int n, musaStream_t stream) {
@@ -275,13 +310,13 @@ extern "C" int release_arena(State* s) {
 }
 
 // The first 2 MiB of each rank's direct publication region are private
-// to the corresponding EP4 group. Peer relays touch only the second half.
+// to the corresponding EP4 group. Peer relays start at 28 or 32 MiB.
 // Reuse this address range *between* activation and fold exchanges.
 namespace {
 constexpr int ag_words = rows * slots * sizeof(int32_t) / sizeof(uint4);
 constexpr int rs_words = rows * slots * sizeof(uint16_t) / sizeof(uint4);
-static_assert(ag_words * width <= direct * cols);
-static_assert(rs_words * width <= direct * cols);
+static_assert(ag_words * width <= local_rows * cols);
+static_assert(rs_words * width <= local_rows * cols);
 
 template<bool reduce>
 __global__ void packet_send(Remote p, int rank, const uint4* input) {
