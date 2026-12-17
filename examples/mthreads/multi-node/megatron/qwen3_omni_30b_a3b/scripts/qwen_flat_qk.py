@@ -56,7 +56,9 @@ class FlatQKNorm(torch.autograd.Function):
         ctx.save_for_backward(q, k, wq, wk, iq, ik)
         ctx.shape = packed.shape
         # Match the K strides expected by TE's disjoint Q/K/V layout check.
-        if os.environ.get('QWEN_MROPE_BATCH_FIRST') == '1':
+        if os.environ.get('QWEN_ATTENTION_BHSD') == '1' and os.environ.get('QWEN_MROPE_BATCH_FIRST') == '1':
+            v = v.permute(1, 2, 0, 3).contiguous().permute(2, 0, 1, 3)
+        elif os.environ.get('QWEN_MROPE_BATCH_FIRST') == '1':
             v = v.transpose(0, 1).contiguous().transpose(0, 1)
         else:
             v = v.contiguous()

@@ -19,12 +19,18 @@ def _backward(operation, ctx, upstream):
     q, k, v, output, lse, rng = ctx.saved_tensors
     q, k, v = (tensor.transpose(1, 2) for tensor in (q, k, v))
     dq, dk, dv = (torch.empty_like(tensor, memory_format=torch.contiguous_format) for tensor in (q, k, v))
+    strided = os.environ.get('QWEN_ATTENTION_BHSD') == '1'
+    if strided:
+        if not all(a.is_contiguous() for a in (q, k, v)):
+            raise RuntimeError(f"Expected head-major attention, got {q.stride()} {k.stride()} {v.stride()}")
+        if not (upstream.transpose(0, 1).is_contiguous() and output.transpose(0, 1).is_contiguous()):
+            raise RuntimeError(f"Unexpected output layout: {upstream.stride()} {output.stride()}")
     gradients = operation(
-        upstream.transpose(1, 2).contiguous(),
+        upstream.transpose(1, 2) if strided else upstream.transpose(1, 2).contiguous(),
         q,
         k,
         v,
-        output.transpose(1, 2).contiguous(),
+        output.transpose(1, 2) if strided else output.transpose(1, 2).contiguous(),
         lse.contiguous(),
         dq,
         dk,
