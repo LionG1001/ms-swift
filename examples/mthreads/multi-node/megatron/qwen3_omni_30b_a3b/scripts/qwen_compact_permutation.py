@@ -45,19 +45,35 @@ def _unpack_grad(mask, compact, dense, tokens, TILE: tl.constexpr):
     tl.store(dense + pos, values, valid)
 
 
+def build_mapping(mask, probs):
+    tokens = mask.shape[0]
+    tile = 64
+    blocks = triton.cdiv(tokens, tile)
+    counts = torch.empty((32, blocks), device=mask.device, dtype=torch.int32)
+    _block_counts[(blocks, 32)](mask, counts, tokens, blocks, tile)
+    prefix = torch.cumsum(counts.flatten(), dim=0, dtype=torch.int32)
+    mapping = torch.full((tokens, 8), -1, device=mask.device, dtype=torch.int64)
+    packed_probs = torch.empty((tokens, 8), device=mask.device, dtype=probs.dtype)
+    _compact[(blocks, )](mask, probs, prefix, mapping, packed_probs, tokens, blocks, tile)
+    return mapping, packed_probs
+
+
+def unpack_gradients(mapping, mask, dy, dp):
+    tokens, _ = mask.shape
+    empty = torch.empty(0)
+    dx, compact = tex.moe_unpermute_mask(TE_DType[dy.dtype], dy.contiguous(), mapping, empty, dp.contiguous(), tokens,
+                                         8, dy.size(1), empty)
+    dense = torch.empty(mask.shape, device=dp.device, dtype=dp.dtype)
+    _unpack_grad[(triton.cdiv(tokens, 64), )](mask, compact, dense, tokens, 64)
+    return dx, dense
+
+
 class CompactDispatch(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, x, mask, probs, routed_rows):
         tokens, width = x.shape
-        tile = 64
-        blocks = triton.cdiv(tokens, tile)
-        counts = torch.empty((32, blocks), device=x.device, dtype=torch.int32)
-        _block_counts[(blocks, 32)](mask, counts, tokens, blocks, tile)
-        prefix = torch.cumsum(counts.flatten(), dim=0, dtype=torch.int32)
-        mapping = torch.full((tokens, 8), -1, device=x.device, dtype=torch.int64)
-        packed_probs = torch.empty((tokens, 8), device=x.device, dtype=probs.dtype)
-        _compact[(blocks, )](mask, probs, prefix, mapping, packed_probs, tokens, blocks, tile)
+        mapping, packed_probs = build_mapping(mask, probs)
         y, p = tex.moe_permute_mask(TE_DType[x.dtype], x, mapping, packed_probs, tokens, 8, routed_rows, width)
         transpose = mapping.T.contiguous()
         ctx.mark_non_differentiable(transpose)
@@ -67,10 +83,5 @@ class CompactDispatch(torch.autograd.Function):
     @staticmethod
     def backward(ctx, dy, _index_grad, dp):
         mapping, mask = ctx.saved_tensors
-        tokens, _ = mask.shape
-        empty = torch.empty(0)
-        dx, compact = tex.moe_unpermute_mask(TE_DType[dy.dtype], dy.contiguous(), mapping, empty, dp.contiguous(),
-                                             tokens, 8, dy.size(1), empty)
-        dense = torch.empty(mask.shape, device=dp.device, dtype=dp.dtype)
-        _unpack_grad[(triton.cdiv(tokens, 64), )](mask, compact, dense, tokens, 64)
+        dx, dense = unpack_gradients(mapping, mask, dy, dp)
         return dx, None, dense, None

@@ -190,6 +190,50 @@ exec /usr/bin/python3 "$@"
         self.assertFalse((root / 'source.sha256.pending').exists())
         self.assertNotEqual(self.run_script('launch.sh', MASTER_PORT='29870').returncode, 0)
 
+    def test_fanout_requires_compatible_dispatch(self):
+        for index, option in enumerate(['MICRO_BATCH', 'QWEN_LOCAL_ROUTE_PACKETS', 'QWEN_COMPACT_PERMUTATION']):
+            settings = dict(MICRO_BATCH='2', QWEN_LOCAL_ROUTE_PACKETS='1', QWEN_COMPACT_PERMUTATION='1')
+            settings[option] = '1' if option == 'MICRO_BATCH' else '0'
+            with self.subTest(option=option):
+                result = self.run_script(
+                    'launch.sh', MASTER_PORT='29870', TRIAL=f'bad_{index}', QWEN_EP_FANOUT='1', **settings)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn('QWEN_EP_FANOUT requires', result.stderr)
+                self.assertFalse(self.exec_file.exists())
+
+    def test_fanout_matches_all_published_rows(self):
+        # Reproduce publish_rows and scatter separately, including relay slots
+        # in the other EP group. Every source must be reconstructed exactly once.
+        rows, direct, stripe = 16384, 8192, 2048
+        boxes = [[None] * rows for _ in range(8)]
+        for rank in range(8):
+            lane = rank % 4
+            boxes[rank][:direct] = range(rank * rows, rank * rows + direct)
+            for peer in range(4):
+                board = (4 if rank < 4 else 0) + peer
+                dst = direct + lane * stripe
+                src = rank * rows + direct + ((peer + lane) % 4) * stripe
+                self.assertEqual(boxes[board][dst:dst + stripe], [None] * stripe)
+                boxes[board][dst:dst + stripe] = range(src, src + stripe)
+
+        for rank in range(8):
+            first = rank // 4 * 4
+            seen = bytearray(4 * rows)
+            for position in range(4 * rows):
+                src = (position + rank) % 4
+                ordinal = position // 4
+                row = (ordinal % 16) * (rows // 16) + ordinal // 16
+                if row < direct:
+                    value = boxes[first + src][row]
+                else:
+                    section = (row - direct) // stripe
+                    board = 4 - first + (section - src) % 4
+                    value = boxes[board][src * stripe + row - section * stripe]
+                token = src * rows + row
+                self.assertEqual(value, first * rows + token)
+                seen[token] += 1
+            self.assertEqual(seen, bytes([1]) * (4 * rows))
+
     def test_rank_one_checks_settings_inputs_and_staged_sources(self):
         self.assertEqual(self.run_script('launch.sh', MASTER_PORT='29870').returncode, 0)
         settings = self.run_script('launch.sh', MASTER_PORT='29870', NODE_RANK='1', MICRO_BATCH='1')

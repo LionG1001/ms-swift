@@ -160,7 +160,13 @@ def install(cls, gather, *, keep_splits=False):
                 self._qwen_local_splits = totals.to(torch.int32)
             ready = aux.record_event()
         self._qwen_local_packet = (local_map, host, ready)
-        gathered = gather(hidden, group=self.tp_ep_group, use_global_buffer=True)
+        arena = getattr(self, '_qwen_fanout', None)
+        if arena is not None and arena.eligible(self.tp_ep_group, hidden):
+            gathered = hidden.contiguous()
+            arena.publish(gathered)
+            self._qwen_published = True
+        else:
+            gathered = gather(hidden, group=self.tp_ep_group, use_global_buffer=True)
         if not reported:
             print(f"QWEN_LOCAL_ROUTE_PACKETS rank={os.environ.get('RANK', '?')} active", flush=True)
             reported = True

@@ -30,10 +30,18 @@ def dispatch_with_probs(dispatcher, hidden_states, probs, permute, use_fused, sp
         counts = dispatcher.local_map.sum(dim=0).cpu()
     count = counts.sum().item()
     dispatcher.s5000_fused_mapping = use_fused and count > 0
-    if (dispatcher.s5000_fused_mapping and getattr(dispatcher, '_qwen_compact_permutation', False)
-            and dispatcher.local_map.shape[1] == 32 and dispatcher.local_map.dtype == torch.bool
-            and dispatcher.local_map.is_contiguous() and local_probs.is_contiguous()
-            and local_probs.dtype == torch.bfloat16 and hidden_states.shape[0] <= 262144):
+    if getattr(dispatcher, '_qwen_published', False):
+        from qwen_ep_fanout import FromPeers
+
+        dispatcher._qwen_published = False
+        dispatcher.hidden_shape_before_permute = torch.Size((dispatcher.local_map.shape[0], hidden_states.shape[1]))
+        hidden, local_probs, index, mapping = FromPeers.apply(hidden_states, dispatcher.local_map, local_probs, count,
+                                                              dispatcher._qwen_fanout)
+        dispatcher._qwen_fanout_index = index
+    elif (dispatcher.s5000_fused_mapping and getattr(dispatcher, '_qwen_compact_permutation', False)
+          and dispatcher.local_map.shape[1] == 32 and dispatcher.local_map.dtype == torch.bool
+          and dispatcher.local_map.is_contiguous() and local_probs.is_contiguous()
+          and local_probs.dtype == torch.bfloat16 and hidden_states.shape[0] <= 262144):
         from qwen_compact_permutation import CompactDispatch
 
         hidden, mapping, local_probs = CompactDispatch.apply(hidden_states, dispatcher.local_map, local_probs, count)
@@ -110,3 +118,7 @@ def install(*, fused=False, split_cache=None):
 
     cls.dispatch_postprocess = dispatch
     cls.combine_preprocess = combine
+    if os.environ.get('QWEN_EP_FANOUT') == '1':
+        from qwen_ep_fanout import install_combine
+
+        install_combine(cls)

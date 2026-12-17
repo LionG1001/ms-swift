@@ -41,3 +41,5 @@ The launcher prints the control and training directories. The trial contains the
 for script in launch_hosts.sh prepare_fixture.sh run_node.sh launch.sh; do bash -n "$script"; done
 python -B -m unittest discover -s tests -v
 ```
+
+The hostfile launcher enables [EP4 peer exchange](docs/ep-fanout.md) with two samples per microbatch, compact permutation and local packets. Use `QWEN_EP_FANOUT=0` on hosts without full peer access.

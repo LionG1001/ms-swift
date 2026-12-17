@@ -209,6 +209,11 @@ class S5000MegatronCallback(MegatronCallback):
             )
 
     def on_train_begin(self):
+        self._fanout = None
+        if os.environ.get('QWEN_EP_FANOUT') == '1':
+            from qwen_ep_fanout import Fanout
+
+            self._fanout = Fanout()
         if os.environ.get('QWEN_OPTIMIZER_STATE_PAGING') == '1':
             from qwen_optimizer_state_paging import install as install_state_paging
 
@@ -243,6 +248,8 @@ class S5000MegatronCallback(MegatronCallback):
 
     def on_step_end(self):
         _sync()
+        if self._fanout is not None:
+            self._fanout.check_completion()
         wall1 = time.perf_counter()
         t1 = time.time()
         gc_timing = self._gc_timing.end_step() if self._gc_timing is not None else None
@@ -348,6 +355,8 @@ class S5000MegatronCallback(MegatronCallback):
         )
 
     def on_train_end(self):
+        if self._fanout is not None:
+            self._fanout.close()
         if self._gc_timing is not None:
             self._gc_timing.close()
         (self.out_dir / f"metrics_rank{self.rank}.json").write_text(
