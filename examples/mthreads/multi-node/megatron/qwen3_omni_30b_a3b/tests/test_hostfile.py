@@ -77,6 +77,12 @@ class HostfileTests(unittest.TestCase):
     def calls(self):
         return [json.loads(line) for line in self.calls_file.read_text().splitlines()]
 
+    def test_split_reuse_follows_recipe(self):
+        result = self.launch('--check')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for call in self.calls():
+            self.assertNotIn('QWEN_MATE_REUSE_SPLITS', call['settings'])
+
     def test_dry_run_and_invalid_hostfile_do_not_connect(self):
         result = self.launch('--dry-run')
         self.assertEqual(result.returncode, 0, result.stderr)

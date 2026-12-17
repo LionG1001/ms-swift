@@ -32,7 +32,7 @@ done
 [[ -s "$MODEL_DIR/model.safetensors.index.json" && -s "$DATA_DIR/train.jsonl" && -s "$DATA_DIR/manifest.json" ]]
 if ! mthreads-gmi | awk '
     $1 ~ /^[0-7]$/ && $2 == "MTT" && $3 == "S5000" && $NF ~ /^0MiB\(/ { idle[$1] = 1 }
-    $1 ~ /^[0-7]$/ && $2 == "X10000" && /[[:space:]]0%[[:space:]]+[0-3]MiB\(81920MiB\)[[:space:]]*$/ { idle[$1] = 1 }
+    $1 ~ /^[0-7]$/ && $2 == "X10000" && /[|[:space:]]0%[[:space:]]+[0-3]MiB\(81920MiB\)[[:space:]]*$/ { idle[$1] = 1 }
     /No running processes found/ { empty = 1 }
     END { exit !(length(idle) == 8 && empty) }
 '; then

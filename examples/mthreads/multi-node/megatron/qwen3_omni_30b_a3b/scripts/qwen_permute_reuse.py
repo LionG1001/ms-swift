@@ -16,7 +16,7 @@ def local_expert_columns(dispatcher, values):
     return values.index_select(1, index)
 
 
-def dispatch_with_probs(dispatcher, hidden_states, probs, permute, use_fused):
+def dispatch_with_probs(dispatcher, hidden_states, probs, permute, use_fused, split_cache=None):
     dispatcher.hidden_shape_before_permute = hidden_states.shape
     packet = getattr(dispatcher, '_qwen_local_packet', None)
     if packet is not None:
@@ -51,17 +51,21 @@ def dispatch_with_probs(dispatcher, hidden_states, probs, permute, use_fused):
     dispatcher.local_probs = local_probs
     dispatcher.reversed_local_input_permutation_mapping = mapping
     dispatcher.routing_map = None
+    if packet is not None and split_cache is not None:
+        # Use the final row order consumed by the grouped GEMMs.
+        split_cache.publish(counts, dispatcher._qwen_local_splits)
+        dispatcher._qwen_local_splits = None
     return hidden, counts, local_probs
 
 
-def install(*, fused=False):
+def install(*, fused=False, split_cache=None):
     from megatron.core.transformer.moe import token_dispatcher
 
     cls = token_dispatcher.MoEAllGatherTokenDispatcher
     if os.environ.get('QWEN_LOCAL_ROUTE_PACKETS') == '1':
         from qwen_local_route_packets import install as install_packets
 
-        install_packets(cls, token_dispatcher.gather_from_sequence_parallel_region)
+        install_packets(cls, token_dispatcher.gather_from_sequence_parallel_region, keep_splits=split_cache is not None)
     original_dispatch = cls.dispatch_postprocess
     original_combine = cls.combine_preprocess
     compact = os.environ.get('QWEN_COMPACT_PERMUTATION') == '1'
@@ -91,7 +95,7 @@ def install(*, fused=False):
         if not reported and os.environ.get('RANK', '0') == '0':
             print(f"QWEN_PERMUTE_REUSE active: AllGather mask+probability permutation, fused={use_fused}", flush=True)
             reported = True
-        return dispatch_with_probs(self, hidden_states, probs, token_dispatcher.permute, use_fused)
+        return dispatch_with_probs(self, hidden_states, probs, token_dispatcher.permute, use_fused, split_cache)
 
     def combine(self, hidden_states):
         if not getattr(self, 's5000_fused_mapping', False):
