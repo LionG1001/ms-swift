@@ -28,3 +28,18 @@ class FoldTests(unittest.TestCase):
         for board in occupied:
             self.assertEqual(sum(board), 4 * rows)
             self.assertTrue(all(board[4 * rows:]))
+
+    def test_four_rows_per_block(self):
+        blocks, lanes, threads = 960, 64, 256
+        groups = threads // lanes
+        positions = bytearray(4 * 16384)
+        for block in range(blocks):
+            for group in range(groups):
+                for pos in range(block * groups + group, len(positions), blocks * groups):
+                    positions[pos] += 1
+        self.assertEqual(positions, bytes([1]) * len(positions))
+        for group in range(groups):
+            ids = range(group * lanes, (group + 1) * lanes)
+            columns = [tid % lanes + segment * lanes for segment in range(groups) for tid in ids]
+            self.assertEqual(columns, list(range(256)))
+            self.assertEqual([tid % lanes for tid in ids if tid % lanes < 8], list(range(8)))

@@ -68,7 +68,8 @@ if [[ "$QWEN_EP_FANOUT" == 1 ]]; then
         exit 2
     fi
     export QWEN_EP_FANOUT_LIBRARY="$TMPDIR/ep-fanout.so"
-    /usr/local/musa/bin/mcc -O2 -std=c++17 -fPIC -shared --offload-arch=mp_31 -DMARCH_TYPE=310 \
+    [[ $QWEN_EP_FOLD_PREFETCH == 0 || $QWEN_EP_FOLD_PREFETCH == 1 ]] || exit 2
+    /usr/local/musa/bin/mcc "-DQWEN_EP_FOLD_PREFETCH=$QWEN_EP_FOLD_PREFETCH" -O2 -std=c++17 -fPIC -shared --offload-arch=mp_31 -DMARCH_TYPE=310 \
         "$run/project/scripts/qwen_ep_fanout.mu" -L/usr/local/musa/lib -lmusart -o "$QWEN_EP_FANOUT_LIBRARY"
 fi
 export TRITON_CACHE_DIR="$TMPDIR/triton" TORCH_EXTENSIONS_DIR="$TMPDIR/torch_extensions"
