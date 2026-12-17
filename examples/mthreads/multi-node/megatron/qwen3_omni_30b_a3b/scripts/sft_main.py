@@ -199,6 +199,10 @@ def main():
         from qwen_mrope import install as install_qwen_mrope
 
         install_qwen_mrope()
+    from qwen_flat_qk import install as install_flat_qk
+
+    # The adapter checks the training shape, dtype and RMSNorm contract per call.
+    install_flat_qk()
     if os.environ.get('QWEN_FLASH_DIRECT_BWD') == '1':
         from qwen_flash_direct_bwd import install as install_qwen_flash_direct_bwd
 

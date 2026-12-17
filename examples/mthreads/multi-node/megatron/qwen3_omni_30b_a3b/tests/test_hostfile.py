@@ -141,6 +141,12 @@ sys.exit(4 if os.environ.get('BUSY') and args[-1] == '--pod-check' else 0)
             self.assertEqual(hosts, '192.0.2.11 slots=1\n192.0.2.10 slots=1\n')
             self.assertEqual((master, steps), ('192.0.2.11', '100'))
 
+    def test_flat_qk_uses_recipe(self):
+        result = self.launch('--check')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for call in self.calls():
+            self.assertNotIn('QWEN_FLAT_QK_BACKWARD', call['settings'])
+
     def test_failure_requests_stop_for_this_trial(self):
         result = self.launch(FAIL_RANK_ONE='1')
         self.assertNotEqual(result.returncode, 0)
