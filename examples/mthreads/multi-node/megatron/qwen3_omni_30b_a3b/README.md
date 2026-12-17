@@ -37,3 +37,6 @@ The launcher prints the control and training directories. The trial contains the
 for script in launch_hosts.sh prepare_fixture.sh run_node.sh launch.sh; do bash -n "$script"; done
 python -B -m unittest discover -s tests -v
 ```
+
+The optional [Adam state prefetch](docs/drain-prefetch.md) starts the first
+pipeline stage's restore during its last backward pass. It defaults to off.
