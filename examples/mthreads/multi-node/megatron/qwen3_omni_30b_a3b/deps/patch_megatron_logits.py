@@ -34,6 +34,9 @@ def _batch_with_cpu_positions(original):
                 and cpu_labels is not prior_labels and cpu_labels.device.type == 'cpu' and cpu_labels.ndim == 2
                 and cpu_labels.shape == labels.shape):
             positions = cpu_labels.transpose(0, 1).reshape(-1).ne(-100).nonzero(as_tuple=False).flatten()
+            if os.environ.get('QWEN_LAST_COMPACT') == '1' and int(os.environ['RANK']) >= 8:
+                import qwen_last_plan as last_plan
+                last_plan.enqueue(labels, positions)
             setattr(labels, _positions_attr, positions.to(labels.device, non_blocking=True))
         return batch
 
@@ -47,6 +50,10 @@ def _postprocess(self, hidden_states, input_ids, position_ids, labels, *args, **
         return _orig(self, hidden_states, input_ids, position_ids, labels, *args, **kwargs)
 
     seq, batch, _ = hidden_states.shape
+    compact = os.environ.get('QWEN_LAST_COMPACT') == '1' and seq == 1024 and batch == 2
+    if compact:
+        assert self.post_process and labels.shape == (2, 8192) and getattr(labels, _positions_attr, None) is not None
+        seq = 8192
     if labels.shape != (batch, seq):
         return _orig(self, hidden_states, input_ids, position_ids, labels, *args, **kwargs)
 
@@ -64,7 +71,12 @@ def _postprocess(self, hidden_states, input_ids, position_ids, labels, *args, **
         kind = 'cpu'
     if _counts is not None:
         _counts[kind] += 1
-    sliced_h = hidden_states.reshape(seq * batch, -1).index_select(0, index)
+    if compact:
+        import qwen_last_plan as last_plan
+        mapped = last_plan.end(labels).mapped
+        sliced_h = hidden_states.flatten(0, 1).index_select(0, mapped)
+    else:
+        sliced_h = hidden_states.reshape(seq * batch, -1).index_select(0, index)
     n = index.numel()
     sliced_h = sliced_h.view(n, 1, -1)
     sliced_labels = labels.transpose(0, 1).reshape(-1).index_select(0, index).view(1, n)

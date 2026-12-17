@@ -167,7 +167,7 @@ def install(cls, gather):
         # unless their corresponding forward was recomputed.
         peer = getattr(self, '_qwen_fanout', None)
         use_ipc = peer is not None and peer.route_ipc
-        if use_ipc and (self.tp_ep_group is not peer.group or probs.shape[0] != 16384):
+        if use_ipc and (self.tp_ep_group is not peer.group or probs.shape[0] != peer.rows):
             raise RuntimeError('EP4 packet topology or size changed after voting')
         local_map, local_probs = LocalRoutes.apply(self.routing_map.contiguous(), probs.contiguous(), cached[1],
                                                    self.tp_ep_group, peer if use_ipc else None)

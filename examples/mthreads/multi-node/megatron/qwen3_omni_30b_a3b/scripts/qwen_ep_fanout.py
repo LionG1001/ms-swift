@@ -69,7 +69,7 @@ def _reduction_order(group, device):
 
 class Fanout:
 
-    def __init__(self):
+    def __init__(self, parent=None):
         from megatron.core import parallel_state
         from megatron.core.transformer.moe.token_dispatcher import MoEAllGatherTokenDispatcher
 
@@ -81,7 +81,10 @@ class Fanout:
         if (dist.get_world_size() != 16 or device != self.rank % 8
                 or dist.get_process_group_ranks(self.group) != list(range(first, first + 4))):
             raise ValueError('Expected two hosts with contiguous, node-local EP4 groups')
-        for start in (0, 8):
+        self.rows = 16384 if parent is None else 2048
+        if parent is not None:
+            self.control = parent.control
+        for start in ((0, 8) if parent is None else ()):
             group = dist.new_group(list(range(start, start + 8)), backend='gloo')
             if start <= self.rank < start + 8:
                 self.control = group
@@ -90,9 +93,16 @@ class Fanout:
         self.route_ipc = False
         self.packet_calls = [0, 0]
         self.packet_checks = [0, 0]
-        self.order = _reduction_order(self.group, self.device)
-        print(f'QWEN_EP_FOLD rank={self.rank} calibrated={self.order is not None}', flush=True)
-        self.lib = _library(os.environ['QWEN_EP_FANOUT_LIBRARY'])
+        if parent is None:
+            self.order = _reduction_order(self.group, self.device)
+            print(f'QWEN_EP_FOLD rank={self.rank} calibrated={self.order is not None}', flush=True)
+            self.lib = _library(os.environ['QWEN_EP_FANOUT_LIBRARY'])
+        else:
+            import qwen_last_plan as last_plan
+            if parent.order is None or self.rank < 8 or self.rows != 2 * last_plan.N:
+                raise RuntimeError('Missing EP calibration for compact last block')
+            self.order = parent.order[:self.rows]
+            self.lib = _library(os.environ['LAST_EP_LIBRARY'])
         self.handle = C.c_void_p()
         token = C.create_string_buffer(self.lib.handle_size())
         self.check(self.lib.create_arena(C.byref(self.handle), device, 1, token))
@@ -102,11 +112,13 @@ class Fanout:
         dist.all_gather_object(peers, (device, token.raw, request, skip_empty), group=self.control)
         self.skip_empty = all(p[3] for p in peers)
         self.fold_checks = [0, 0]
-        print(f'QWEN_SKIP_EMPTY_FOLD rank={self.rank} active={self.skip_empty}', flush=True)
+        if parent is None:
+            print(f'QWEN_SKIP_EMPTY_FOLD rank={self.rank} active={self.skip_empty}', flush=True)
         self.local_rows = _use_local_rows(peers)
         self.local_input = None
         self.local_checks = [0, 0]
-        print(f'QWEN_SELF_ROWS rank={self.rank} active={self.local_rows}', flush=True)
+        if parent is None:
+            print(f'QWEN_SELF_ROWS rank={self.rank} active={self.local_rows}', flush=True)
         self.check(self.lib.connect_arena(self.handle, b''.join(p[1] for p in peers)))
         self.done = torch.musa.Event()
         self.last_stream = None
@@ -115,7 +127,15 @@ class Fanout:
         self.warmup = True
         self.enabled = None
         self.dispatcher = MoEAllGatherTokenDispatcher
-        self.dispatcher._qwen_fanout = self
+        self.small = None
+        if parent is None:
+            self.dispatcher._qwen_fanout = self
+            if self.rank >= 8 and os.environ.get('QWEN_LAST_COMPACT') == '1':
+                self.small = Fanout(self)
+        else:
+            # First use in layer 48 only after the original EP4 vote in layer 19.
+            self.warmup = False
+            self.enabled = self.route_ipc = True
 
     def check(self, code):
         if code:
@@ -131,8 +151,8 @@ class Fanout:
             self.warmup = False
             return False
         supported = (
-            group is self.group and x.shape == (16384, 2048) and x.dtype == torch.bfloat16 and x.device == self.device
-            and getattr(permutation, 'use_musa_kernel', None) is True)
+            group is self.group and x.shape == (self.rows, 2048) and x.dtype == torch.bfloat16
+            and x.device == self.device and getattr(permutation, 'use_musa_kernel', None) is True)
         if self.enabled is None:
             # All lanes must select the same transport, even if one requested a fallback.
             requested = os.environ.get('QWEN_ROUTE_IPC') == '1'
@@ -148,7 +168,7 @@ class Fanout:
 
     def packets(self, x, y, *, reduce):
         dtype = torch.bfloat16 if reduce else torch.int32
-        src, dst = (65536, 16384) if reduce else (16384, 65536)
+        src, dst = (4 * self.rows, self.rows) if reduce else (self.rows, 4 * self.rows)
         if (self.writer is not None or x.shape != (src, 8) or y.shape != (dst, 8)
                 or any(t.device != self.device or t.dtype != dtype or not t.is_contiguous() for t in (x, y))):
             raise RuntimeError('Invalid EP route packet buffers or pending publish')
@@ -162,8 +182,8 @@ class Fanout:
 
     def publish(self, x):
         stream = torch.musa.current_stream(self.device)
-        if (self.writer is not None or x.shape != (16384, 2048) or x.dtype != torch.bfloat16 or x.device != self.device
-                or not x.is_contiguous()):
+        if (self.writer is not None or x.shape != (self.rows, 2048) or x.dtype != torch.bfloat16
+                or x.device != self.device or not x.is_contiguous()):
             raise RuntimeError('Unexpected EP4 publish state or buffer')
         if self.last_stream is not None and stream.musa_stream != self.last_stream:
             stream.wait_event(self.done)
@@ -180,7 +200,7 @@ class Fanout:
 
     def fanout(self, index, rows, probs=None):
         stream = torch.musa.current_stream(self.device)
-        if (index.shape != (65536, 8) or index.dtype != torch.int64 or not index.is_contiguous()
+        if (index.shape != (4 * self.rows, 8) or index.dtype != torch.int64 or not index.is_contiguous()
                 or index.device != self.device or stream.musa_stream != self.writer):
             raise RuntimeError('Unexpected EP4 consume state or row mapping')
         output = torch.empty((rows, 2048), device=self.device, dtype=torch.bfloat16)
@@ -223,10 +243,22 @@ class Fanout:
             self.check_completion()
             self.local_checks[direction] += 1
 
-    def fold(self, index, x, dp=None):
+    def fold(self, index, x, dp=None, *, order=None):
+        if order is None:
+            order = self.order
+        direction = int(dp is not None)
+        if self.rows != 16384 and not self.fold_calls[direction]:
+            # New last-layer shape. Complete local first-use work before a peer begins spinning.
+            import time
+            torch.musa.synchronize(self.device)
+            self.check_completion()
+            ready = time.monotonic()
+            print(f'LAST_ARRIVE rank={self.rank} backward={direction} t={ready:.6f}', flush=True)
+            dist.barrier(group=self.control)
+            print(f'LAST_RELEASE rank={self.rank} backward={direction} wait={time.monotonic() - ready:.6f}', flush=True)
         stream = torch.musa.current_stream(self.device)
         if (self.order is None or self.writer is not None or x.ndim != 2 or x.shape[1] != 2048
-                or x.dtype != torch.bfloat16 or x.device != self.device or index.shape != (65536, 8)
+                or x.dtype != torch.bfloat16 or x.device != self.device or index.shape != (4 * self.rows, 8)
                 or index.dtype != torch.int64 or not index.is_contiguous() or index.device != self.device):
             raise RuntimeError('Unexpected EP4 reduction state or buffer')
         x = x.contiguous()
@@ -236,7 +268,7 @@ class Fanout:
                 raise ValueError('Unexpected EP4 probability gradient')
             dp = dp.contiguous()
             packed = dp.new_empty(index.shape)
-        y = x.new_empty((16384, 2048))
+        y = x.new_empty((self.rows, 2048))
         if self.last_stream is not None and stream.musa_stream != self.last_stream:
             stream.wait_event(self.done)
         before = (self.handle, index.data_ptr(), x.data_ptr(), None if dp is None else dp.data_ptr())
@@ -244,9 +276,7 @@ class Fanout:
         fn = self.lib.fold_nonempty if self.skip_empty else self.lib.fold_rows
         if dp is not None and not dp.numel():
             packed.zero_()
-        self.check(
-            fn(*before, None if packed is None else packed.data_ptr(), self.order.data_ptr(), y.data_ptr(), *after))
-        direction = int(dp is not None)
+        self.check(fn(*before, None if packed is None else packed.data_ptr(), order.data_ptr(), y.data_ptr(), *after))
         if self.skip_empty and self.fold_checks[direction] < 4:
             # All peers enter a second, complete epoch, including empty expert ranks.
             ref = torch.empty_like(y)
@@ -254,7 +284,7 @@ class Fanout:
             if dp is not None and not dp.numel():
                 ref_p.zero_()
             self.check(
-                self.lib.fold_rows(*before, None if ref_p is None else ref_p.data_ptr(), self.order.data_ptr(),
+                self.lib.fold_rows(*before, None if ref_p is None else ref_p.data_ptr(), order.data_ptr(),
                                    ref.data_ptr(), *after))
             self.check_completion()
             if not torch.equal(y.view(torch.int16), ref.view(torch.int16)):
@@ -274,6 +304,27 @@ class Fanout:
             raise TimeoutError(f'EP4 peer timeout at exchange {epoch.value}')
 
     def close(self):
+        if self.small is not None:
+            arena = self.small
+            import qwen_last_fa as last_fa
+            import qwen_last_plan as last_plan
+            if last_plan.active is not None or last_plan.pending or last_plan.used != last_fa.counts[0]:
+                raise RuntimeError('Incomplete last layer batches')
+            torch.musa.synchronize(self.device)
+            arena.check_completion()
+            assert arena.writer is None and arena.local_input is None
+            assert arena.calls == arena.fold_calls == arena.packet_calls == last_fa.counts
+            assert arena.fold_checks == [4, 4] and arena.skip_empty
+            assert arena.local_checks == [4, 4] and arena.packet_checks == [32, 32]
+            print(
+                f'LAST_END rank={self.rank} fa={last_fa.counts} ep={arena.calls} fold={arena.fold_calls} '
+                f'fold_checks={arena.fold_checks} sparse={last_fa.sparse} packets={arena.packet_calls} '
+                f'local_checks={arena.local_checks} packet_checks={arena.packet_checks}',
+                flush=True)
+            dist.barrier(group=self.control)
+            arena.check(arena.lib.disconnect_arena(arena.handle))
+            dist.barrier(group=self.control)
+            arena.check(arena.lib.release_arena(arena.handle))
         if self.order is not None:
             print(
                 f'QWEN_EP_FOLD rank={self.rank} forward={self.fold_calls[0]} backward={self.fold_calls[1]}', flush=True)
@@ -307,6 +358,7 @@ class FromPeers(torch.autograd.Function):
         ctx.group = arena.group
         ctx.mark_non_differentiable(index, transposed)
         ctx.arena = arena
+        ctx.forward_order = arena.order
         ctx.save_for_backward(index if arena.order is not None else transposed, mask)
         return y, p, index, transposed
 
@@ -317,7 +369,7 @@ class FromPeers(torch.autograd.Function):
         mapping, mask = ctx.saved_tensors
         tokens = mask.shape[0]
         if ctx.arena.order is not None:
-            local, packed = ctx.arena.fold(mapping, dy, dp)
+            local, packed = ctx.arena.fold(mapping, dy, dp, order=ctx.forward_order)
             dense = dp.new_empty(mask.shape)
             compact._unpack_grad[((tokens + 63) // 64, )](mask, packed, dense, tokens, 64)
             return local, None, dense, None, None
