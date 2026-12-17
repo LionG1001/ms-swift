@@ -1,0 +1,296 @@
+{
+  "fresh_execution": false,
+  "source": "Recomputed from sz36 runs; ab72 is the Git replay of 81862d9. asr7216 is ab71.",
+  "runs": {
+    "ab66": {
+      "primary_seconds": [
+        45.7846129310783,
+        45.59823811997194,
+        45.67067858797964,
+        45.70815590105485,
+        45.63817386899609
+      ],
+      "slowest_seconds": [
+        45.785962719935924,
+        45.599130028975196,
+        45.671988631016575,
+        45.709037263994105,
+        45.63898783607874
+      ],
+      "mean_s": 45.679971881816165,
+      "slowest_mean_s": 45.68102129600011,
+      "mfu_pct": 35.11595856823508,
+      "packed_tokens_s": 91819.32096743754,
+      "retries": 0,
+      "ooms": 0
+    },
+    "ab68": {
+      "primary_seconds": [
+        44.555354267009534,
+        44.380865450017154,
+        44.51652289798949,
+        44.46036444802303,
+        44.43937483499758
+      ],
+      "slowest_seconds": [
+        44.5560320999939,
+        44.382905232021585,
+        44.51793869200628,
+        44.46199107100256,
+        44.44067911093589
+      ],
+      "mean_s": 44.470496379607354,
+      "slowest_mean_s": 44.471909241192044,
+      "mfu_pct": 36.071016304994146,
+      "packed_tokens_s": 94316.55460278073,
+      "retries": 0,
+      "ooms": 0,
+      "ipc": {
+        "fresh_execution": false,
+        "source": "ab68",
+        "log_sha": [
+          "e6704f436912a0fa1c694a7654630d9e09bc13ef2ab71dfb694e11bb3c93b63d",
+          "84b10d2a5031af019dcda02e430e4779d088de60c6b043e17d440b754ef4de63"
+        ],
+        "primary": 44.470496379607354,
+        "slowest": 44.471909241192044,
+        "mfu": 36.071016304994146,
+        "tokens_s": 94316.55460278073,
+        "ipc_closed": 16,
+        "correctness_comparisons": 768
+      }
+    },
+    "ab69": {
+      "primary_seconds": [
+        44.56109951704275,
+        44.44146349700168,
+        44.499007688020356,
+        44.50551224895753,
+        44.53969410399441
+      ],
+      "slowest_seconds": [
+        44.56172177300323,
+        44.442367020994425,
+        44.50014321296476,
+        44.50719310902059,
+        44.54054296098184
+      ],
+      "mean_s": 44.50935541100334,
+      "slowest_mean_s": 44.51039361539297,
+      "mfu_pct": 36.03952439184156,
+      "packed_tokens_s": 94234.21124097225,
+      "retries": 0,
+      "ooms": 0,
+      "ipc": {
+        "fresh_execution": false,
+        "source": "ab69",
+        "log_sha": [
+          "d2c4e6239db3db173f39288deff387cace4b458e29138b349c0cf2a7ae5005fc",
+          "f90d72a10f63bf5bcf1c792db08a1ec68894811050b65218ae54da5a4a77adee"
+        ],
+        "primary": 44.50935541100334,
+        "slowest": 44.51039361539297,
+        "mfu": 36.03952439184156,
+        "tokens_s": 94234.21124097225,
+        "ipc_closed": 16,
+        "correctness_comparisons": 768
+      }
+    },
+    "ab72": {
+      "primary_seconds": [
+        44.43140497105196,
+        44.45666003797669,
+        44.493613546015695,
+        44.47845862200484,
+        44.4318313569529
+      ],
+      "slowest_seconds": [
+        44.43215308501385,
+        44.457812006934546,
+        44.49462985096034,
+        44.48035124503076,
+        44.432569496915676
+      ],
+      "mean_s": 44.458393706800415,
+      "slowest_mean_s": 44.45950313697104,
+      "mfu_pct": 36.08083572651963,
+      "packed_tokens_s": 94342.22989838776,
+      "retries": 0,
+      "ooms": 0,
+      "ipc": {
+        "fresh_execution": false,
+        "source": "ab72",
+        "log_sha": [
+          "d54a0309e76607e0dfc9de872a53666af33e9473166673ae1f9fa9ea0f851411",
+          "cf06067bb1477b29a1ea3894a9d57e82ff9686ffce319b727576add67184b126"
+        ],
+        "primary": 44.458393706800415,
+        "slowest": 44.45950313697104,
+        "mfu": 36.08083572651963,
+        "tokens_s": 94342.22989838776,
+        "ipc_closed": 16,
+        "correctness_comparisons": 768
+      }
+    }
+  },
+  "speech_pairs": [
+    {
+      "runs": [
+        "asr7204",
+        "asr7216"
+      ],
+      "words": 4012,
+      "tokens": 4594,
+      "edits": [
+        49,
+        49
+      ],
+      "wer_pct": [
+        1.2213359920239282,
+        1.2213359920239282
+      ],
+      "nll": [
+        0.5140105861254961,
+        0.5147929017615146
+      ],
+      "wer_delta_pt": 0.0,
+      "wer_delta95_pt": [
+        0.0,
+        0.0
+      ],
+      "nll_delta_pct": 0.15219835099418155,
+      "nll_delta95_pct": [
+        -0.4977669187675282,
+        0.8254057134998272
+      ],
+      "speech_groups": 40,
+      "bootstrap": "paired speaker 10000"
+    },
+    {
+      "runs": [
+        "asr7209",
+        "asr7216"
+      ],
+      "words": 4012,
+      "tokens": 4594,
+      "edits": [
+        48,
+        49
+      ],
+      "wer_pct": [
+        1.1964107676969093,
+        1.2213359920239282
+      ],
+      "nll": [
+        0.5078416228915672,
+        0.5147929017615146
+      ],
+      "wer_delta_pt": 0.024925224327018942,
+      "wer_delta95_pt": [
+        0.0,
+        0.0781657113079729
+      ],
+      "nll_delta_pct": 1.3687887240057206,
+      "nll_delta95_pct": [
+        0.6455439689298625,
+        2.0971029773982686
+      ],
+      "speech_groups": 40,
+      "bootstrap": "paired speaker 10000"
+    },
+    {
+      "runs": [
+        "asr7214",
+        "asr7216"
+      ],
+      "words": 4012,
+      "tokens": 4594,
+      "edits": [
+        49,
+        49
+      ],
+      "wer_pct": [
+        1.2213359920239282,
+        1.2213359920239282
+      ],
+      "nll": [
+        0.48652924753266197,
+        0.5147929017615146
+      ],
+      "wer_delta_pt": 0.0,
+      "wer_delta95_pt": [
+        -0.09896091044037605,
+        0.09932952570151478
+      ],
+      "nll_delta_pct": 5.8092405281257475,
+      "nll_delta95_pct": [
+        4.197012684732515,
+        7.6311615578756875
+      ],
+      "speech_groups": 40,
+      "bootstrap": "paired speaker 10000"
+    },
+    {
+      "runs": [
+        "asr7215",
+        "asr7216"
+      ],
+      "words": 4012,
+      "tokens": 4594,
+      "edits": [
+        51,
+        49
+      ],
+      "wer_pct": [
+        1.271186440677966,
+        1.2213359920239282
+      ],
+      "nll": [
+        0.5153482203891795,
+        0.5147929017615146
+      ],
+      "wer_delta_pt": -0.049850448654037885,
+      "wer_delta95_pt": [
+        -0.16133369185264856,
+        0.0
+      ],
+      "nll_delta_pct": -0.1077559998646116,
+      "nll_delta95_pct": [
+        -0.6697861445255526,
+        0.44146615198750183
+      ],
+      "speech_groups": 40,
+      "bootstrap": "paired speaker 10000"
+    }
+  ],
+  "sha256": {
+    "scripts/qwen_audio_gelu.py": "bb7ae6e08af6a7a1f30924bec5b7d23336f92e63866b9d9133500542055a01b3",
+    "scripts/qwen_audio_qkv.py": "b4e2ecf0034601968c3d5f905f7822efc2c6aaaab5ed9b574cd8b73eb2e20627",
+    "scripts/qwen_audio_stem_checkpoint.py": "49935d9d9c5c44dd86b7599b762f5f598d0ed82adeeae3ac6aa61973517b123d",
+    "scripts/qwen_cpu_pin.py": "09461a436a5d7c7e68b5ee4fc2015ebbd2f9fc344d639ff3cd69514c8749f420",
+    "scripts/qwen_expert_placement.json": "b542b529bcce8f4454ee4d16f4de74cca4f2e6047372f53d525d866bc1d2754a",
+    "scripts/qwen_expert_placement.py": "216b0ff4c315eb5abfb645ed0a3b339b676d648076b497a0f0547fa07308570f",
+    "scripts/qwen_flash_direct_bwd.py": "7078075bc90d69d53cc47e47bfb46d559256a7f4ded486f54c8f4a79d54c5a9f",
+    "scripts/qwen_flash_direct_output.py": "d8b50b6d078b5760676eb6e50074172c9799404aac289d88bbb5764adf97dfd8",
+    "scripts/qwen_gc_timing.py": "15cd9055428b9432771162125d5672be33c32a937bfd0e3133a75105ae359f4c",
+    "scripts/qwen_gloo_p2p.py": "7b2d28de7d418e88225368da808c380fb54bc6f08f701d578028ea4b9eaa39cc",
+    "scripts/qwen_layernorm_checkpoint.py": "34a17b84699421bd8462589dc60b3c8c79227c02460f2953e715e9469124c460",
+    "scripts/qwen_mate_wgrad.py": "28f98a6a10699a07c9e14bf284e8e3774dd474bcfa1a377e48309395dab9528d",
+    "scripts/qwen_mrope.py": "67227344a02fcffbfa6217fe75cf8172106161f67ba9a31e2be64dff774cb03c",
+    "scripts/qwen_no_core_attn_recompute.py": "ddecce2f0b0ae0d27f5a06cd960a615fa95edce1e49f8e86027f6ccf04cf8ae9",
+    "scripts/qwen_optimizer_state_paging.py": "b830f98721545c74217ff80c1989baf1a368e51d7eca98833c31e0136d4a78c9",
+    "scripts/qwen_permute_reuse.py": "191f2cb7240ea80cf289bbf18713593110336e0d8a74f24c137e3e26b646b273",
+    "scripts/qwen_roce_p2p.py": "f6b51d116f7a13f01d2840cb9f3bc8bce57918e0ab7204837fefd364ef85a939",
+    "scripts/qwen_skip_rank1.py": "6f42e2b508cd0da0bee54fae70d8c8c728b610a9c7c306dfd547d89aab1e52fc",
+    "scripts/qwen_tcp_p2p.py": "fe17c44a3374eb341dc4f4e1d074a96e133706e8c8da0fac75046471225fde1f",
+    "scripts/qwen_te_permutation_prefix.py": "f6beba09e53548bbe47ddb88ed4f9bb0d353e7e7f61e4ecc074335c35fd86760",
+    "scripts/qwen_weighted_swiglu.py": "a71c383b84cd70c93ff5b2218951406c92117bc76fb20dacf7ea42d0039b5db0",
+    "scripts/qwen_windowed_moe.py": "ae7388582ec45a4fbb661d310d4af7c35bcd21d0df9f3c1106bde66054df434a",
+    "scripts/run_train_megatron.sh": "71be6267d0beea057affce096ce99995ec8c5d8d9dde8fe2b540ccbb5d8b2b58",
+    "scripts/s5000_megatron_callback.py": "b79a83a56aae765a0a818e65fe1960ec175be6013946c4c6bfb6d70f57b39e49",
+    "scripts/s5000_profiler_callback.py": "a4d354f1cd079d681197206f7dd3d5168c2f36b7be5082e9b3ab2583cd33ff69",
+    "scripts/sft_main.py": "7795f2a9cdf23521d48ce5783606df509e2ffa9f8b3c134fc7e06d260d8f6ad8",
+    "deps/flops_mbu.py": "e7669d0647fecae24c6f832b772f8c7aed1c3cfae4bb91e94068382333225423",
+    "deps/patch_megatron_logits.py": "1eb2475403aad98f465709ec81a57d3d237dfac93261becf13e08ab7e238acf8"
+  }
+}
