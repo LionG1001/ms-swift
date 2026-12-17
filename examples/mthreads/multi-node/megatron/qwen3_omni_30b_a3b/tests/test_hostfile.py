@@ -105,6 +105,7 @@ class HostfileTests(unittest.TestCase):
             self.assertEqual(settings['QWEN_FIRST_STAGE_LAYERS'], '17')
             self.assertEqual(settings['QWEN_LAST_STAGE_LAYERS'], '31')
             self.assertEqual(settings['QWEN_COMPACT_PERMUTATION'], '1')
+            self.assertNotIn('QWEN_PHYSICAL_EP', settings)
             self.assertEqual(settings['QWEN_LOCAL_ROUTE_PACKETS'], '1')
             self.assertNotIn('QWEN_EP_FOLD', settings)
             self.assertEqual(settings['RUN_TIMEOUT_SECONDS'], '11200')

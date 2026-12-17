@@ -202,8 +202,9 @@ class Fanout:
 class FromPeers(torch.autograd.Function):
 
     @staticmethod
-    def forward(ctx, x, mask, probs, rows, arena):
-        index, packed = compact.build_mapping(mask, probs)
+    def forward(ctx, x, mask, probs, rows, layout):
+        arena, reverse = layout
+        index, packed = compact.build_mapping(mask, probs, reverse)
         y, p = arena.fanout(index, rows, packed)
         transposed = index.T.contiguous()
         ctx.group = arena.group
