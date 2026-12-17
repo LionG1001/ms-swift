@@ -27,6 +27,7 @@ def _library(path):
         'publish_local': (integer, [ptr, ptr, ptr]),
         'consume_local': (integer, [ptr, ptr, ptr, ptr, ptr, integer, ptr, ptr, ptr, ptr]),
         'consume': (integer, [ptr, ptr, ptr, ptr, ptr, integer, ptr]),
+        'fold_nonempty': (integer, [ptr, ptr, ptr, ptr, ptr, ptr, ptr, integer, ptr]),
         'fold_rows': (integer, [ptr, ptr, ptr, ptr, ptr, ptr, ptr, integer, ptr]),
         'read_timeout': (integer, [ptr, C.POINTER(C.c_uint)]),
         'disconnect_arena': (integer, [ptr]),
@@ -97,7 +98,11 @@ class Fanout:
         self.check(self.lib.create_arena(C.byref(self.handle), device, 1, token))
         peers = [None] * 8
         request = os.environ.get('QWEN_SELF_ROWS') == '1'
-        dist.all_gather_object(peers, (device, token.raw, request), group=self.control)
+        skip_empty = os.environ.get('QWEN_SKIP_EMPTY_FOLD') == '1' and self.order is not None
+        dist.all_gather_object(peers, (device, token.raw, request, skip_empty), group=self.control)
+        self.skip_empty = all(p[3] for p in peers)
+        self.fold_checks = [0, 0]
+        print(f'QWEN_SKIP_EMPTY_FOLD rank={self.rank} active={self.skip_empty}', flush=True)
         self.local_rows = _use_local_rows(peers)
         self.local_input = None
         self.local_checks = [0, 0]
@@ -234,10 +239,29 @@ class Fanout:
         y = x.new_empty((16384, 2048))
         if self.last_stream is not None and stream.musa_stream != self.last_stream:
             stream.wait_event(self.done)
+        before = (self.handle, index.data_ptr(), x.data_ptr(), None if dp is None else dp.data_ptr())
+        after = (x.shape[0], stream.musa_stream)
+        fn = self.lib.fold_nonempty if self.skip_empty else self.lib.fold_rows
+        if dp is not None and not dp.numel():
+            packed.zero_()
         self.check(
-            self.lib.fold_rows(self.handle, index.data_ptr(), x.data_ptr(),
-                               None if dp is None else dp.data_ptr(), None if packed is None else packed.data_ptr(),
-                               self.order.data_ptr(), y.data_ptr(), x.shape[0], stream.musa_stream))
+            fn(*before, None if packed is None else packed.data_ptr(), self.order.data_ptr(), y.data_ptr(), *after))
+        direction = int(dp is not None)
+        if self.skip_empty and self.fold_checks[direction] < 4:
+            # All peers enter a second, complete epoch, including empty expert ranks.
+            ref = torch.empty_like(y)
+            ref_p = torch.empty_like(packed) if packed is not None else None
+            if dp is not None and not dp.numel():
+                ref_p.zero_()
+            self.check(
+                self.lib.fold_rows(*before, None if ref_p is None else ref_p.data_ptr(), self.order.data_ptr(),
+                                   ref.data_ptr(), *after))
+            self.check_completion()
+            if not torch.equal(y.view(torch.int16), ref.view(torch.int16)):
+                raise RuntimeError('EP4 nonempty row sum mismatch')
+            if ref_p is not None and not torch.equal(packed.view(torch.int16), ref_p.view(torch.int16)):
+                raise RuntimeError('EP4 nonempty probability gradient mismatch')
+            self.fold_checks[direction] += 1
         self.done.record(stream)
         self.last_stream = stream.musa_stream
         self.fold_calls[int(dp is not None)] += 1
@@ -257,6 +281,9 @@ class Fanout:
             if self.local_input is not None:
                 raise RuntimeError('Unconsumed EP4 rows')
             print(f'QWEN_SELF_ROWS rank={self.rank} calls={self.calls} checks={self.local_checks}', flush=True)
+        if self.skip_empty:
+            print(
+                f'QWEN_SKIP_EMPTY_FOLD rank={self.rank} calls={self.fold_calls} checks={self.fold_checks}', flush=True)
         if any(self.packet_calls):
             print(f'QWEN_ROUTE_IPC rank={self.rank} calls={self.packet_calls} checks={self.packet_checks}', flush=True)
         del self.dispatcher._qwen_fanout
