@@ -47,3 +47,5 @@ python -B -m unittest discover -s tests -v
 ```
 
 The hostfile launcher enables [EP4 peer exchange](docs/ep-fanout.md) with two samples per microbatch, compact permutation and local packets. Use `QWEN_EP_FANOUT=0` on hosts without full peer access.
+
+[Audio chunk packing](docs/audio-boundaries.md) copies each utterance once and caches only length-dependent indices. This experiment is disabled by default.
