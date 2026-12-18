@@ -1,0 +1,14 @@
+extern "C" int begin_join(State* s, const int64_t* idx, const uint4* x, int n, musaStream_t stream) {
+    if (s->capacity != rows + extra || !idx || n < 0 || n > rows * width * slots ||
+        (n && (!x || uintptr_t(x) % 16)) || s->epoch == UINT32_MAX || s->pending) return bad;
+    Remote p = s->peers;
+    for (auto& ptr : p.box) ptr += rows * cols;
+    if (s->epoch) wait_group<<<1, 1, 0, stream>>>(p, s->rank, s->epoch, false);
+    s->pending = ++s->epoch;
+    mark_present<<<dim3(rows / 256, width), 256, 0, stream>>>(s->peers, s->rank, idx);
+    TRY(musaGetLastError());
+    collect<true><<<480, cols, 0, stream>>>(p, s->rank, idx, x, nullptr, nullptr);
+    TRY(musaGetLastError());
+    signal<<<1, 1, 0, stream>>>(&p.flags[s->rank]->ready, s->epoch);
+    return musaGetLastError();
+}
