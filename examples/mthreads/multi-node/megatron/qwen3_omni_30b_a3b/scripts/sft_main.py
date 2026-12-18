@@ -195,6 +195,10 @@ def main():
 
         install_mate_gradients(wgrad=mate_wgrad, dgrad=mate_dgrad, split_cache=splits)
     install_cpu_pin()
+    if os.environ.get('QWEN_FROZEN_VISION_PLACEHOLDER') == '1':
+        from qwen_frozen_vision_placeholder import install as install_placeholder
+
+        install_placeholder()
     install_windowed_moe()
     install_no_core_attn_recompute()
     install_skip_rank1()
