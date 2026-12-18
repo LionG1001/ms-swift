@@ -1,0 +1,44 @@
+template<int groups,bool fuse,int mode>
+__global__ void delta_pack(const uint4* out,const uint4* dy,float* delta,uint4* dq,uint4* packed) {
+    __shared__ float tile[groups][17];
+    int j=threadIdx.x;
+    int index=blockIdx.x*(groups*16)+j;
+    // One 16-thread group handles 128 BF16 features. Permute whole rows.
+    int row=index/16;
+    if (mode==1) row=(row%8192)*64+row/8192;
+    if (mode==2) row=((row/8)%8192)*64+row%8+(row/65536)*8;
+    if (mode==3) row=((row/4)%8192)*64+(row%4)+(row/32768)*4;
+    int dest=(row%64)*8192+row/64;
+    int logical=row*16+j%16;
+    auto x=__builtin_bit_cast(Pack,out[logical]);
+    auto y=__builtin_bit_cast(Pack,dy[logical]);
+    packed[dest*16+j%16]=__builtin_bit_cast(uint4,y);
+    if(fuse) {
+        dq[2*index]=uint4{};
+        dq[2*index+1]=uint4{};
+    }
+    float t=0;
+#pragma unroll
+    for(int i=0;i<4;++i) {
+        auto a=__bfloat1622float2(x.pair[i]);
+        auto b=__bfloat1622float2(y.pair[i]);
+        t+=a.x*b.x;
+        t+=a.y*b.y;
+    }
+    tile[j/16][j%16]=t;
+    __syncthreads();
+    if (j<groups) {
+        float sum=tile[j][0];
+#pragma unroll
+        for(int k=1;k<16;++k) sum+=tile[j][k];
+        int row=blockIdx.x*groups+j;
+        if (mode==1) row=(row%8192)*64+row/8192;
+        if (mode==2) row=((row/8)%8192)*64+row%8+(row/65536)*8;
+        if (mode==3) row=((row/4)%8192)*64+row%4+(row/32768)*4;
+        delta[(row%64)*8192+row/64]=sum;
+    }
+}
+extern "C" int pack(const uint4* out,const uint4* dy,float* delta,uint4* packed,musaStream_t stream) {
+    delta_pack<64,false,2><<<8192,1024,0,stream>>>(out,dy,delta,nullptr,packed);
+    return musaGetLastError();
+}
