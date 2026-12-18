@@ -34,3 +34,14 @@ class MappingTest(unittest.TestCase):
             self.assertTrue(torch.equal(valid.sum(1), mask.sum(1)))
             self.assertTrue(torch.equal(mapping[valid], offsets[mask]))
             self.assertTrue(torch.equal(probs[valid], scores[mask]))
+
+    @unittest.skipUnless(os.environ.get('TRITON_INTERPRET') == '1', 'requires the Triton CPU interpreter')
+    def test_physical_order(self):
+        scores = torch.arange(67 * 32, dtype=torch.float32).view(67, 32)
+        mask = (scores.long() % 7 == 0)
+        counts = compact.block_counts(mask, True)
+        self.assertTrue(torch.equal(counts.sum(1).flip([0]), mask.sum(0)))
+        rows, probs = compact.build_mapping(mask, scores, True, counts=counts)
+        expected = (mask.flip([1]).T.flatten().long().cumsum(0) - 1).view(32, 67).T.flip([1])
+        self.assertTrue(torch.equal(rows[rows >= 0], expected[mask]))
+        self.assertTrue(torch.equal(probs[rows >= 0], scores[mask]))

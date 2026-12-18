@@ -98,6 +98,25 @@ class Fanout:
         self.dispatcher = MoEAllGatherTokenDispatcher
         self.dispatcher._qwen_fanout = self
 
+    def prepare_mapping(self, mask, probs, counts, reverse):
+        if self.pending_map is not None or self.writer is None:
+            raise RuntimeError('Expected one mapping per EP4 publication')
+        index, packed = compact.build_mapping(mask, probs, reverse, counts=counts)
+        ready = torch.musa.current_stream(self.device).record_event()
+        self.pending_map = (mask.data_ptr(), probs.data_ptr(), index, packed, ready)
+
+    def take_mapping(self, mask, probs):
+        if self.pending_map is None or self.pending_map[:2] != (mask.data_ptr(), probs.data_ptr()):
+            raise RuntimeError('Unexpected EP4 mapping inputs')
+        _, _, index, packed, ready = self.pending_map
+        self.pending_map = None
+        stream = torch.musa.current_stream(self.device)
+        stream.wait_event(ready)
+        index.record_stream(stream)
+        packed.record_stream(stream)
+        self.early_hits += 1
+        return index, packed
+
     def check(self, code):
         if code:
             message = self.lib.fanout_error(code).decode()
@@ -122,25 +141,6 @@ class Fanout:
         if self.enabled and not supported:
             raise RuntimeError('EP4 fanout requires a fixed layout throughout training')
         return self.enabled
-
-    def prepare_mapping(self, mask, probs, counts, reverse):
-        if self.pending_map is not None or self.writer is None:
-            raise RuntimeError('Expected one mapping per EP4 publication')
-        index, packed = compact.build_mapping(mask, probs, reverse, counts=counts)
-        ready = torch.musa.current_stream(self.device).record_event()
-        self.pending_map = (mask.data_ptr(), probs.data_ptr(), index, packed, ready)
-
-    def take_mapping(self, mask, probs):
-        if self.pending_map is None or self.pending_map[:2] != (mask.data_ptr(), probs.data_ptr()):
-            raise RuntimeError('Unexpected EP4 mapping inputs')
-        _, _, index, packed, ready = self.pending_map
-        self.pending_map = None
-        stream = torch.musa.current_stream(self.device)
-        stream.wait_event(ready)
-        index.record_stream(stream)
-        packed.record_stream(stream)
-        self.early_hits += 1
-        return index, packed
 
     def publish(self, x):
         stream = torch.musa.current_stream(self.device)
