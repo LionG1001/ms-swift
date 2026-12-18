@@ -15,6 +15,7 @@ class NonemptyFoldTests(unittest.TestCase):
 
     def setUp(self):
         self.arena = a = peer.Fanout.__new__(peer.Fanout)
+        a.rows = 16384
         a.rank = 0
         a.device = torch.device('cpu')
         a.lib = Mock()

@@ -8,6 +8,15 @@ source "$package/configs/recipe.sh"
 [[ "$MICRO_BATCH" =~ ^[12]$ && "$GLOBAL_BATCH" =~ ^[1-9][0-9]*$ ]] && (( GLOBAL_BATCH % (8 * MICRO_BATCH) == 0 ))
 [[ "$QWEN_FIRST_STAGE_LAYERS" =~ ^[1-4]?[0-9]$ && "$QWEN_LAST_STAGE_LAYERS" =~ ^[1-4]?[0-9]$ ]] &&
     (( QWEN_FIRST_STAGE_LAYERS > 0 && QWEN_LAST_STAGE_LAYERS > 0 && QWEN_FIRST_STAGE_LAYERS + QWEN_LAST_STAGE_LAYERS == 48 ))
+if [[ "$QWEN_LAST_COMPACT" == 1 ]]; then
+    for option in QWEN_EP_FANOUT QWEN_SELF_ROWS QWEN_ROUTE_IPC QWEN_SKIP_EMPTY_FOLD QWEN_LM_HEAD_CPU_POSITIONS; do
+        [[ "${!option}" == 1 ]] || { echo "QWEN_LAST_COMPACT requires $option" >&2; exit 2; }
+    done
+    [[ "$QWEN_LAST_STAGE_LAYERS" -ge 3 && "$QWEN_NO_COREATTN_RECOMP" == 1 ]] || exit 2
+elif [[ "$QWEN_LAST_SPARSE_BWD" != 0 ]]; then
+    echo 'Sparse last backward requires QWEN_LAST_COMPACT' >&2
+    exit 2
+fi
 if [[ "$PROFILE" == 1 ]]; then
     [[ "$S5000_PROFILE_STEP" =~ ^[1-9][0-9]*$ ]] && (( S5000_PROFILE_STEP <= STEPS ))
 fi
@@ -79,6 +88,10 @@ if [[ "$QWEN_EP_FANOUT" == 1 ]]; then
     export QWEN_EP_FANOUT_LIBRARY="$TMPDIR/ep-fanout.so"
     /usr/local/musa/bin/mcc -O2 -std=c++17 -fPIC -shared --offload-arch=mp_31 -DMARCH_TYPE=310 \
         "$run/project/scripts/qwen_ep_fanout.mu" -L/usr/local/musa/lib -lmusart -o "$QWEN_EP_FANOUT_LIBRARY"
+    if [[ "$NODE_RANK" == 1 && "$QWEN_LAST_COMPACT" == 1 ]]; then
+        export LAST_EP_LIBRARY="$TMPDIR/last-fanout.so"
+        /usr/local/musa/bin/mcc -O2 -std=c++17 -fPIC -shared --offload-arch=mp_31 -DMARCH_TYPE=310 -DOMNI_EP_ROWS=2048 "$run/project/scripts/qwen_ep_fanout.mu" -L/usr/local/musa/lib -lmusart -o "$LAST_EP_LIBRARY"
+    fi
 fi
 export TRITON_CACHE_DIR="$TMPDIR/triton" TORCH_EXTENSIONS_DIR="$TMPDIR/torch_extensions"
 mkdir -p "$HF_HOME"

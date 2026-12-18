@@ -250,6 +250,8 @@ class S5000MegatronCallback(MegatronCallback):
         _sync()
         if self._fanout is not None:
             self._fanout.check_completion()
+            if self._fanout.small is not None:
+                self._fanout.small.check_completion()
         wall1 = time.perf_counter()
         t1 = time.time()
         gc_timing = self._gc_timing.end_step() if self._gc_timing is not None else None
@@ -357,6 +359,9 @@ class S5000MegatronCallback(MegatronCallback):
     def on_train_end(self):
         if self._fanout is not None:
             self._fanout.close()
+            if self.rank == 8 and self._fanout.small is not None:
+                import qwen_last_fa as last_fa
+                last_fa.replay()
         if self._gc_timing is not None:
             self._gc_timing.close()
         (self.out_dir / f"metrics_rank{self.rank}.json").write_text(

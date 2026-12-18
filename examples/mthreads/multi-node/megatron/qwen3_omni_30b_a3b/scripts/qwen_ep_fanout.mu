@@ -8,8 +8,12 @@
 #include <musa/atomic>
 #include <new>
 
+#ifndef OMNI_EP_ROWS
+#define OMNI_EP_ROWS 16384
+#endif
+static_assert(OMNI_EP_ROWS == 16384 || OMNI_EP_ROWS == 2048);
 namespace {
-constexpr int cards = 8, width = 4, rows = 16384, cols = 256, slots = 8;
+constexpr int cards = 8, width = 4, rows = OMNI_EP_ROWS, cols = 256, slots = 8;
 constexpr int original_rows = rows / 2, local_rows = 7 * (rows / 16);
 static_assert(local_rows < original_rows && (rows - local_rows) % width == 0);
 constexpr int bad = -1;
