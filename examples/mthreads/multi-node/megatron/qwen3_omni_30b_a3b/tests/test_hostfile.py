@@ -77,6 +77,12 @@ class HostfileTests(unittest.TestCase):
     def calls(self):
         return [json.loads(line) for line in self.calls_file.read_text().splitlines()]
 
+    def test_split_reuse_follows_recipe(self):
+        result = self.launch('--check')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for call in self.calls():
+            self.assertNotIn('QWEN_MATE_REUSE_SPLITS', call['settings'])
+
     def test_dry_run_and_invalid_hostfile_do_not_connect(self):
         result = self.launch('--dry-run')
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -110,6 +116,16 @@ class HostfileTests(unittest.TestCase):
             self.assertEqual(settings['WORK'], self.settings['WORK'])
         self.assertEqual(starts[0]['settings']['TRIAL'], starts[1]['settings']['TRIAL'])
 
+    def test_fanout_follows_supported_host_recipe(self):
+        cases = [({}, '1'), (dict(MICRO_BATCH='1'), '0'), (dict(QWEN_LOCAL_ROUTE_PACKETS='0'), '0'),
+                 (dict(QWEN_COMPACT_PERMUTATION='0'), '0'), (dict(QWEN_EP_FANOUT='0'), '0')]
+        for options, value in cases:
+            with self.subTest(options=options):
+                result = self.launch('--check', **options)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual([c['settings']['QWEN_EP_FANOUT'] for c in self.calls()], [value, value])
+                self.calls_file.unlink()
+
     def test_pod_hostfile_and_preflight_gate(self):
         self.hostfile.write_text('192.0.2.11\n192.0.2.10 slots=8\n')
         mpi = self.root / 'mpirun'
@@ -134,6 +150,12 @@ sys.exit(4 if os.environ.get('BUSY') and args[-1] == '--pod-check' else 0)
         for hosts, _, master, steps in calls:
             self.assertEqual(hosts, '192.0.2.11 slots=1\n192.0.2.10 slots=1\n')
             self.assertEqual((master, steps), ('192.0.2.11', '100'))
+
+    def test_flat_qk_uses_recipe(self):
+        result = self.launch('--check')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for call in self.calls():
+            self.assertNotIn('QWEN_FLAT_QK_BACKWARD', call['settings'])
 
     def test_failure_requests_stop_for_this_trial(self):
         result = self.launch(FAIL_RANK_ONE='1')

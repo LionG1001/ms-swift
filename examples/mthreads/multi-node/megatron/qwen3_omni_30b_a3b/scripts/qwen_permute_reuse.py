@@ -16,7 +16,7 @@ def local_expert_columns(dispatcher, values):
     return values.index_select(1, index)
 
 
-def dispatch_with_probs(dispatcher, hidden_states, probs, permute, use_fused):
+def dispatch_with_probs(dispatcher, hidden_states, probs, permute, use_fused, split_cache=None):
     dispatcher.hidden_shape_before_permute = hidden_states.shape
     packet = getattr(dispatcher, '_qwen_local_packet', None)
     if packet is not None:
@@ -28,12 +28,24 @@ def dispatch_with_probs(dispatcher, hidden_states, probs, permute, use_fused):
         dispatcher.local_map = local_expert_columns(dispatcher, dispatcher.routing_map)
         local_probs = local_expert_columns(dispatcher, probs)
         counts = dispatcher.local_map.sum(dim=0).cpu()
+    traffic = getattr(dispatcher, '_qwen_traffic', None)
+    if traffic is not None:
+        for i, value in enumerate(counts.tolist()):
+            traffic[i] += value
     count = counts.sum().item()
     dispatcher.s5000_fused_mapping = use_fused and count > 0
-    if (dispatcher.s5000_fused_mapping and getattr(dispatcher, '_qwen_compact_permutation', False)
-            and dispatcher.local_map.shape[1] == 32 and dispatcher.local_map.dtype == torch.bool
-            and dispatcher.local_map.is_contiguous() and local_probs.is_contiguous()
-            and local_probs.dtype == torch.bfloat16 and hidden_states.shape[0] <= 262144):
+    if getattr(dispatcher, '_qwen_published', False):
+        from qwen_ep_fanout import FromPeers
+
+        dispatcher._qwen_published = False
+        dispatcher.hidden_shape_before_permute = torch.Size((dispatcher.local_map.shape[0], hidden_states.shape[1]))
+        hidden, local_probs, index, mapping = FromPeers.apply(hidden_states, dispatcher.local_map, local_probs, count,
+                                                              dispatcher._qwen_fanout)
+        dispatcher._qwen_fanout_index = index
+    elif (dispatcher.s5000_fused_mapping and getattr(dispatcher, '_qwen_compact_permutation', False)
+          and dispatcher.local_map.shape[1] == 32 and dispatcher.local_map.dtype == torch.bool
+          and dispatcher.local_map.is_contiguous() and local_probs.is_contiguous()
+          and local_probs.dtype == torch.bfloat16 and hidden_states.shape[0] <= 262144):
         from qwen_compact_permutation import CompactDispatch
 
         hidden, mapping, local_probs = CompactDispatch.apply(hidden_states, dispatcher.local_map, local_probs, count)
@@ -51,17 +63,21 @@ def dispatch_with_probs(dispatcher, hidden_states, probs, permute, use_fused):
     dispatcher.local_probs = local_probs
     dispatcher.reversed_local_input_permutation_mapping = mapping
     dispatcher.routing_map = None
+    if packet is not None and split_cache is not None:
+        # Use the final row order consumed by the grouped GEMMs.
+        split_cache.publish(counts, dispatcher._qwen_local_splits)
+        dispatcher._qwen_local_splits = None
     return hidden, counts, local_probs
 
 
-def install(*, fused=False):
+def install(*, fused=False, split_cache=None):
     from megatron.core.transformer.moe import token_dispatcher
 
     cls = token_dispatcher.MoEAllGatherTokenDispatcher
     if os.environ.get('QWEN_LOCAL_ROUTE_PACKETS') == '1':
         from qwen_local_route_packets import install as install_packets
 
-        install_packets(cls, token_dispatcher.gather_from_sequence_parallel_region)
+        install_packets(cls, token_dispatcher.gather_from_sequence_parallel_region, keep_splits=split_cache is not None)
     original_dispatch = cls.dispatch_postprocess
     original_combine = cls.combine_preprocess
     compact = os.environ.get('QWEN_COMPACT_PERMUTATION') == '1'
@@ -91,7 +107,7 @@ def install(*, fused=False):
         if not reported and os.environ.get('RANK', '0') == '0':
             print(f"QWEN_PERMUTE_REUSE active: AllGather mask+probability permutation, fused={use_fused}", flush=True)
             reported = True
-        return dispatch_with_probs(self, hidden_states, probs, token_dispatcher.permute, use_fused)
+        return dispatch_with_probs(self, hidden_states, probs, token_dispatcher.permute, use_fused, split_cache)
 
     def combine(self, hidden_states):
         if not getattr(self, 's5000_fused_mapping', False):
@@ -106,3 +122,7 @@ def install(*, fused=False):
 
     cls.dispatch_postprocess = dispatch
     cls.combine_preprocess = combine
+    if os.environ.get('QWEN_EP_FANOUT') == '1':
+        from qwen_ep_fanout import install_combine
+
+        install_combine(cls)

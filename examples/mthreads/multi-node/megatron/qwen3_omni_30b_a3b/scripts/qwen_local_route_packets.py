@@ -112,7 +112,7 @@ class LocalRoutes(torch.autograd.Function):
         return None, restore_grad(own_packets, selected), None, None
 
 
-def install(cls, gather):
+def install(cls, gather, *, keep_splits=False):
     original = cls.token_dispatch
     streams = {}
     reported = False
@@ -152,9 +152,21 @@ def install(cls, gather):
             totals = local_map.sum(dim=0)
             host = torch.empty_like(totals, device='cpu', pin_memory=True)
             host.copy_(totals, non_blocking=True)
+            # At most 4 * 65,536 tokens per local expert. Keep the CPU counts in
+            # their original dtype and include the INT32 cast in the same event.
+            if keep_splits:
+                if getattr(self, '_qwen_physical', False):
+                    totals = totals.flip([0])
+                self._qwen_local_splits = totals.to(torch.int32)
             ready = aux.record_event()
         self._qwen_local_packet = (local_map, host, ready)
-        gathered = gather(hidden, group=self.tp_ep_group, use_global_buffer=True)
+        arena = getattr(self, '_qwen_fanout', None)
+        if arena is not None and arena.eligible(self.tp_ep_group, hidden):
+            gathered = hidden.contiguous()
+            arena.publish(gathered)
+            self._qwen_published = True
+        else:
+            gathered = gather(hidden, group=self.tp_ep_group, use_global_buffer=True)
         if not reported:
             print(f"QWEN_LOCAL_ROUTE_PACKETS rank={os.environ.get('RANK', '?')} active", flush=True)
             reported = True

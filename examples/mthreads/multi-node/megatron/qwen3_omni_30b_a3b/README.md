@@ -17,11 +17,17 @@ Enter one reachable training address per line, rank 0 first. The launcher also a
 
 **Docker hosts.** From a host controller, the same command uses SSH and the pinned Docker image. Configure `WORK`, the input paths and SSH user in [configs/hosts.sh](configs/hosts.sh). When launching from a local checkout, set `REMOTE_PACKAGE_DIR` to the shared copy of the example on the workers. To prepare a fixture on a Docker host, run `bash prepare_fixture.sh` with an optional 16 kHz mono PCM16 WAV. Kubernetes selects the Pod launcher automatically. Set `LAUNCH_BACKEND=pod` or `docker` to select it explicitly.
 
+[MATE row-count reuse](docs/mate-splits.md) uses counts from sparse dispatch in both expert gradient projections.
+
 **Pipeline communication.** The pinned training-suite image runs ms-swift's default batched P2P inside each training process. It uses the WORLD process group with the opposite pipeline rank as the peer. Allow access to RDMA devices on both nodes. MCCL selects the RoCE interfaces automatically. Set `MCCL_SOCKET_IFNAME` to a reachable bootstrap interface. The launcher reserves only the rendezvous port. Dataset caches use a local temporary directory on each node, so the shared volume does not need to support dataset locks.
 
 The hostfile launcher defaults to a 100-step run with sparse local routing packets and compact expert permutation enabled. Profiling, checkpoint saves, and evaluation are disabled for this run. Use steps 6–100 and 81–100 with the same per-GPU FLOP denominator when comparing runs.
 
 The launcher prints the control and training directories. The trial contains the effective configuration in `trial.env`, node logs in `project/logs/` and step metrics in `project/results/`.
+
+## Expert placement
+
+[Adaptive EP4 placement](docs/adaptive-ep.md) uses the previous step’s traffic. It follows the existing `QWEN_EXPERT_PLACEMENT` setting and can change BF16 summation order.
 
 ## 中文启动
 
@@ -31,9 +37,13 @@ The launcher prints the control and training directories. The trial contains the
 
 固定镜像中的 ms-swift 在训练进程内使用 WORLD 组，只向配对的流水线 rank 收发张量。MCCL 自动选择 RoCE 网卡。启动脚本只预留分布式初始化端口 `PORT`。每台机器在本地临时目录中缓存数据集。
 
+[Q/K 归一化反向](docs/flat-qk.md) 在形状和数据类型匹配时自动将梯度写入分组投影布局。
+
 ## Local checks
 
 ```bash
 for script in launch_hosts.sh prepare_fixture.sh run_node.sh launch.sh; do bash -n "$script"; done
 python -B -m unittest discover -s tests -v
 ```
+
+The hostfile launcher enables [EP4 peer exchange](docs/ep-fanout.md) with two samples per microbatch, compact permutation and local packets. Use `QWEN_EP_FANOUT=0` on hosts without full peer access.
