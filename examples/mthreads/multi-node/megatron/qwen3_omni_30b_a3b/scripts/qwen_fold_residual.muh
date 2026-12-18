@@ -1,0 +1,6 @@
+extern "C" int fold_add(State* s,const int64_t* idx,const uint4* x,int n,
+                        const uint8_t* order,const uint4* residual,uint4* y,musaStream_t stream) {
+    int code=begin_join(s,idx,x,n,stream);
+    if (code) return code;
+    return finish_join(s,order,residual,y,stream);
+}
