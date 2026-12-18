@@ -42,27 +42,33 @@ def _normalize(x, weight, eps):
     return out, inv
 
 
+def _project_qkv(packed, wq, wk, eps):
+    seq, batch, _ = packed.shape
+    q, k, v = packed.view(seq, batch, 4, 1280).split((1024, 128, 128), dim=-1)
+    q = q.reshape(-1, 128).contiguous()
+    k = k.reshape(-1, 128).contiguous()
+    out_q, iq = _normalize(q, wq, eps)
+    out_k, ik = _normalize(k, wk, eps)
+    # Keeping even one narrow view of V would retain the entire 160 MiB projection.
+    saved = (q, k, wq, wk, iq, ik)
+    # Match the K strides expected by TE's disjoint Q/K/V layout check.
+    if os.environ.get('QWEN_ATTENTION_BHSD') == '1' and os.environ.get('QWEN_MROPE_BATCH_FIRST') == '1':
+        v = v.permute(1, 2, 0, 3).contiguous().permute(2, 0, 1, 3)
+    elif os.environ.get('QWEN_MROPE_BATCH_FIRST') == '1':
+        v = v.transpose(0, 1).contiguous().transpose(0, 1)
+    else:
+        v = v.contiguous()
+    return (out_q.view(seq, batch, 32, 128), out_k.view(seq, batch, 4, 128), v), saved
+
+
 class FlatQKNorm(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, packed, wq, wk, eps):
-        seq, batch, _ = packed.shape
-        q, k, v = packed.view(seq, batch, 4, 1280).split((1024, 128, 128), dim=-1)
-        q = q.reshape(-1, 128).contiguous()
-        k = k.reshape(-1, 128).contiguous()
-        out_q, iq = _normalize(q, wq, eps)
-        out_k, ik = _normalize(k, wk, eps)
-        # Keeping even one narrow view of V would retain the entire 160 MiB projection.
-        ctx.save_for_backward(q, k, wq, wk, iq, ik)
+        values, saved = _project_qkv(packed, wq, wk, eps)
+        ctx.save_for_backward(*saved)
         ctx.shape = packed.shape
-        # Match the K strides expected by TE's disjoint Q/K/V layout check.
-        if os.environ.get('QWEN_ATTENTION_BHSD') == '1' and os.environ.get('QWEN_MROPE_BATCH_FIRST') == '1':
-            v = v.permute(1, 2, 0, 3).contiguous().permute(2, 0, 1, 3)
-        elif os.environ.get('QWEN_MROPE_BATCH_FIRST') == '1':
-            v = v.transpose(0, 1).contiguous().transpose(0, 1)
-        else:
-            v = v.contiguous()
-        return out_q.view(seq, batch, 32, 128), out_k.view(seq, batch, 4, 128), v
+        return values
 
     @staticmethod
     def backward(ctx, dq, dk, dv):
@@ -96,6 +102,12 @@ def install():
     if getattr(original, '_qwen_flat_qk', False):
         return
     uses = Counter()
+    rotate = None
+    if os.environ.get('QWEN_PACKED_ROTARY') == '1':
+        from qwen_qk_rotate import install_rotary
+
+        rotate = install_rotary(SelfAttention, uses)
+
     rank = os.environ.get('RANK', '?')
 
     @wraps(original)
@@ -116,6 +128,10 @@ def install():
         if uses['flat'] == 1:
             print(f'QWEN_FLAT_QK_BACKWARD rank={rank} active', flush=True)
         packed = mixed.reshape(8192, 2, 5120).contiguous()
+        if rotate is not None:
+            result = rotate(self, packed)
+            if result is not None:
+                return result
         return FlatQKNorm.apply(packed, self.q_layernorm.weight, self.k_layernorm.weight, self.q_layernorm.eps)
 
     project._qwen_flat_qk = True
