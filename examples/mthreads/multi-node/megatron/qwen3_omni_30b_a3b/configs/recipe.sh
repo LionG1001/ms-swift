@@ -65,6 +65,7 @@ recipe_defaults=(
     QWEN_SKIP_EMPTY_FOLD=0
     QWEN_LAST_COMPACT=0
     QWEN_LAST_SPARSE_BWD=0
+    QWEN_VERIFY_WARMUP=0
     QWEN_CHECK_SMALL_EXPERTS=0
     QWEN_CROSS_ENTROPY_IMPL=te
     QWEN_WEIGHTED_SWIGLU=1
@@ -90,3 +91,11 @@ for setting in "${recipe_defaults[@]}"; do
     recipe_keys+=("$key")
 done
 unset key setting recipe_defaults
+if [[ ! $QWEN_VERIFY_WARMUP =~ ^[01]$ ]]; then
+    echo 'QWEN_VERIFY_WARMUP must be 0 or 1' >&2
+    exit 2
+fi
+# Old trial environments may export a nonzero limit. Record the effective value on both nodes.
+if [[ $QWEN_VERIFY_WARMUP == 0 ]]; then
+    QWEN_CHECK_SMALL_EXPERTS=0
+fi

@@ -37,6 +37,8 @@ The launcher prints the control and training directories. The trial contains the
 
 ## 中文启动
 
+支持 56 和 60 MP，运行时按设备选择联合 FA 的网格和专家分桶。默认关闭额外的预热精度对照，保留小专家 TE 校正、通信顺序校准和运行时安全检查。需要复核精度时运行 `QWEN_VERIFY_WARMUP=1 bash launch_hosts.sh hostfile`。开启后会额外分配参考张量，显存紧张时请先用默认配置。
+
 默认按[百步配方](docs/bf16-delivery.md)启动，无需另行加载实验环境变量。该组合限定在双机、每机 8 卡、17/31 分层和固定音频样本。末层稀疏反向的完整梯度存在数值差异。使用 `OMNI_BF16_DELIVERY=0 bash launch_hosts.sh hostfile` 关闭整套新增默认值。
 
 进入共享示例目录，编辑 `hostfile`，每行一个训练节点地址，第一行为 rank 0。执行 `bash launch_hosts.sh hostfile` 即可启动两机 16 卡。只做预检时执行 `bash launch_hosts.sh --check hostfile`。
@@ -62,4 +64,4 @@ The hostfile launcher enables [EP4 peer exchange](docs/ep-fanout.md) with two sa
 
 EP4 peer exchange uses [contiguous expert weight views](docs/physical-ep.md) for eligible BF16 projections.
 
-The host preset uses [MATE expert projections](docs/mate-forward.md) with TE correction for small experts and 128 reference checks per rank. The standalone worker fallback uses TE.
+The host preset uses [MATE expert projections](docs/mate-forward.md) with TE correction for small experts. Extra warmup comparisons default to off. To reproduce the reference checks (including 128 expert projections per rank), use `QWEN_VERIFY_WARMUP=1 bash launch_hosts.sh hostfile`. See [device selection and diagnostics](docs/bf16-delivery.md#device-selection-and-diagnostics). The standalone worker fallback uses TE.

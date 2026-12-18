@@ -4,6 +4,7 @@ import os
 import time
 import torch
 from functools import wraps
+from qwen_runtime import VERIFY_WARMUP
 
 _STATE_DTYPES = {
     'exp_avg': torch.bfloat16,
@@ -34,7 +35,7 @@ class OptimizerStatePager:
         self.wait += time.perf_counter() - start
         # Keep every original device allocation alive through the DMA. Compare
         # the first batch to an independent readback before publishing it.
-        if self.verified == 0:
+        if VERIFY_WARMUP and self.verified == 0:
             total = 0
             for _, _, value, host in copies:
                 image = host.to(value.device, non_blocking=True)

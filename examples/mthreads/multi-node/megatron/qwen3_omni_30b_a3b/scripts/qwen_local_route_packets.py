@@ -5,6 +5,7 @@ import torch.distributed as dist
 import triton
 import triton.language as tl
 from functools import wraps
+from qwen_runtime import VERIFY_WARMUP
 
 
 @triton.jit
@@ -99,7 +100,7 @@ class LocalRoutes(torch.autograd.Function):
             dist.all_gather_into_tensor(gathered, packets, group=group)
         else:
             arena.packets(packets, gathered, reduce=False)
-            if arena.packet_checks[0] < 32:
+            if VERIFY_WARMUP and arena.packet_checks[0] < 32:
                 ref = torch.empty_like(gathered)
                 dist.all_gather_into_tensor(ref, packets, group=group)
                 if not torch.equal(gathered, ref):
@@ -124,7 +125,7 @@ class LocalRoutes(torch.autograd.Function):
             dist.reduce_scatter_tensor(selected, packed, group=ctx.group)
         else:
             arena.packets(packed, selected, reduce=True)
-            if arena.packet_checks[1] < 32:
+            if VERIFY_WARMUP and arena.packet_checks[1] < 32:
                 ref = torch.empty_like(selected)
                 dist.reduce_scatter_tensor(ref, packed, group=ctx.group)
                 if not torch.equal(selected.view(torch.int16), ref.view(torch.int16)):

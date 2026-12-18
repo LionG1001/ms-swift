@@ -1,11 +1,12 @@
 """Checkpoint one chunk of the Omni audio convolution stem at a time."""
 
 import ast
-import os
 import atexit
+import os
 import torch
 from functools import partial
 from inspect import getsourcelines, unwrap
+from qwen_runtime import VERIFY_WARMUP
 from textwrap import dedent
 from torch.nn import functional as F
 from torch.utils.checkpoint import checkpoint
@@ -48,7 +49,7 @@ def _enable_first_layout(conv):
                 or conv.padding_mode != 'zeros' or conv.groups != 1 or x.ndim != 4 or x.size(1) != 1):
             return native(x, weight, bias)
         # C=1 can satisfy both contiguity tests. Force the channel stride to one.
-        if not checked:
+        if VERIFY_WARMUP and not checked:
             print(
                 f"QWEN_CONV1_ENTER rank={os.environ['RANK']} shape={x.shape} stride={x.stride()} "
                 f"weight={weight.shape} input_grad={x.requires_grad}",
@@ -58,11 +59,11 @@ def _enable_first_layout(conv):
         # The 4-D singleton-channel conversion does not preserve the transposed
         # input here. Pack the N,H,W planes and describe the singleton by stride.
         values = x[:, 0].contiguous().as_strided(x.shape, (12800, 1, 100, 1))
-        if x.size(0) not in checked:
+        if VERIFY_WARMUP and x.size(0) not in checked:
             if not torch.equal(x.cpu().contiguous().view(torch.int16), values.cpu().contiguous().view(torch.int16)):
                 raise RuntimeError('Packed audio input differs from the transposed feature planes')
         y = native(values, weight.to(memory_format=torch.channels_last), bias)
-        if x.size(0) not in checked:
+        if VERIFY_WARMUP and x.size(0) not in checked:
             with torch.no_grad():
                 # Limit temporary workspace in the first forward microbatch.
                 ref = native(x, weight, bias)

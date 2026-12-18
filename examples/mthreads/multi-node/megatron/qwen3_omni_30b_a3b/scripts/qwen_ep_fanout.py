@@ -3,6 +3,7 @@ import ctypes as C
 import os
 import qwen_compact_permutation as compact
 import torch
+from qwen_runtime import VERIFY_WARMUP
 from torch import distributed as dist
 
 
@@ -154,7 +155,7 @@ class Fanout:
         self.join_handle = self.join_state = None
         if parent is None and os.environ.get('QWEN_ROUTE_JOIN') == '1':
             if not self.skip_empty:
-                raise RuntimeError("Sparse BF16 EP required")
+                raise RuntimeError('Sparse BF16 EP required')
             self.join_stream = torch.musa.Stream(device=self.device)
             self.join_handle = C.c_void_p()
             self.check(self.lib.create_arena(C.byref(self.join_handle), device, -1, token))
@@ -229,7 +230,7 @@ class Fanout:
             stream.wait_event(self.done)
         if self.join_state is not None:
             if not reduce:
-                raise RuntimeError("Interleaved route packet during reverse EP4")
+                raise RuntimeError('Interleaved route packet during reverse EP4')
             self.check(self.lib.route_packets(self.join_handle, x.data_ptr(), y.data_ptr(), 1, stream.musa_stream))
             self.packet_calls[1] += 1
             return
@@ -285,7 +286,7 @@ class Fanout:
         if source._version != version:
             raise RuntimeError('EP4 input changed before scatter')
         direction = int(weights is None)
-        verify = output.numel() > 0 and self.local_checks[direction] < 4
+        verify = VERIFY_WARMUP and output.numel() > 0 and self.local_checks[direction] < 4
         ref = torch.empty_like(output) if verify else None
         ref_p = torch.empty_like(weights) if verify and weights is not None else None
         self.check(
@@ -335,7 +336,7 @@ class Fanout:
         if dp is not None and not dp.numel():
             packed.zero_()
         self.check(fn(*before, None if packed is None else packed.data_ptr(), order.data_ptr(), y.data_ptr(), *after))
-        if self.skip_empty and self.fold_checks[direction] < 4:
+        if VERIFY_WARMUP and self.skip_empty and self.fold_checks[direction] < 4:
             # All peers enter a second, complete epoch, including empty expert ranks.
             ref = torch.empty_like(y)
             ref_p = torch.empty_like(packed) if packed is not None else None
@@ -376,8 +377,9 @@ class Fanout:
             arena.check_completion()
             assert arena.writer is None and arena.pending_map is None and arena.local_input is None
             assert arena.calls == arena.fold_calls == arena.packet_calls == last_fa.counts
-            assert arena.fold_checks == [4, 4] and arena.skip_empty
-            assert arena.local_checks == [4, 4] and arena.packet_checks == [32, 32]
+            assert arena.skip_empty
+            if VERIFY_WARMUP:
+                assert arena.fold_checks == [4, 4] and arena.local_checks == [4, 4] and arena.packet_checks == [32, 32]
             print(
                 f'LAST_END rank={self.rank} fa={last_fa.counts} ep={arena.calls} fold={arena.fold_calls} '
                 f'fold_checks={arena.fold_checks} sparse={last_fa.sparse} packets={arena.packet_calls} '
@@ -406,7 +408,7 @@ class Fanout:
         self.check_completion()
         dist.barrier(group=self.control)
         if self.join_state is not None:
-            raise RuntimeError("Dangling route join")
+            raise RuntimeError('Dangling route join')
         if self.join_handle:
             self.check(self.lib.disconnect_arena(self.join_handle))
         self.check(self.lib.disconnect_arena(self.handle))
@@ -448,7 +450,7 @@ class FromPeers(torch.autograd.Function):
         mapping, mask = ctx.saved_tensors
         tokens = mask.shape[0]
         if ctx.arena.order is not None:
-            if ctx.route_join is not None and not torch.is_grad_enabled() and ctx.arena.fold_checks[1] >= 4:
+            if ctx.route_join is not None and not torch.is_grad_enabled() and ctx.arena.fold_calls[1] >= 4:
                 from qwen_route_join import run
                 return run(ctx.arena, ctx.route_join, ctx.forward_order, mapping, mask, dy, dp)
             local, packed = ctx.arena.fold(mapping, dy, dp, order=ctx.forward_order)

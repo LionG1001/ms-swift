@@ -3,6 +3,7 @@ import torch
 import triton
 import triton.language as tl
 from qwen_residual_rows import _residual_rows
+from qwen_runtime import VERIFY_WARMUP
 
 
 @triton.jit
@@ -92,9 +93,9 @@ def install():
                 return op(dy, x, inv, gamma, margin, centered)
             identity = bridge.consume(x, name) if bridge else None
             dx, dw = wide(dy, x, inv, gamma, 64, 1, 8, identity)
-            if identity is not None:
+            if VERIFY_WARMUP and identity is not None:
                 bridge.verify(name, (dx, dw), lambda: wide(dy, x, inv, gamma, 64, 1, 8), identity)
-            if not counts[name]:
+            if VERIFY_WARMUP and not counts[name]:
                 ref_x, ref_w = op(dy, x, inv, gamma, margin, centered)
                 raw = dx if identity is None else wide(dy, x, inv, gamma, 64, 1, 8)[0]
                 err_x, err_w = _relative(raw, ref_x), _relative(dw, ref_w)

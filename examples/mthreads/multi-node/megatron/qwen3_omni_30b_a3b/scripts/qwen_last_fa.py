@@ -4,6 +4,7 @@ import torch
 from flash_attn.backends.musa import _bottom_right_causal_mask, _resolve_extension_op
 from functools import lru_cache
 from qwen_last_plan import N, S
+from qwen_runtime import VERIFY_WARMUP
 
 _capture = []
 fwd, bwd = [_resolve_extension_op(op) for op in ('dense_fwd', 'dense_bwd')]
@@ -50,7 +51,7 @@ class SparseFA(torch.autograd.Function):
         for start, end in ((0, A), (B, S)):
             saved.extend((q[:, :, start:end].contiguous(), lse[:, :, start:end].contiguous(), rng))
         ctx.save_for_backward(*saved, out)
-        if counts[0] == 0 and os.environ.get('RANK') == '8':
+        if VERIFY_WARMUP and counts[0] == 0 and os.environ.get('RANK') == '8':
             _capture.append(plan)
             _capture.extend(t.detach().cpu() for t in (q, k, v, out))
         counts[0] += 1

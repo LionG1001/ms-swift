@@ -11,6 +11,7 @@ with patch.dict(sys.modules, {'qwen_compact_permutation': Mock()}):
     import qwen_ep_fanout as peer
 
 
+@patch.object(peer, 'VERIFY_WARMUP', True)
 class LocalInputTests(unittest.TestCase):
 
     def test_both_ep_groups_vote(self):

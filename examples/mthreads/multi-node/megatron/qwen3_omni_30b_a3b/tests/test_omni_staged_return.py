@@ -1,19 +1,20 @@
 import sys
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 
 
 class Contract(unittest.TestCase):
 
+    @patch('qwen_staged_return.VERIFY_WARMUP', True)
     def test_roundtrip_and_failures(self):
-        from types import SimpleNamespace as NS
-        import torch
-        import sys
         import contextlib
-        from unittest.mock import patch
+        import sys
+        import torch
         from qwen_staged_return import install
+        from types import SimpleNamespace as NS
 
         class Event:
 

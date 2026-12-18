@@ -56,7 +56,9 @@ if [[ ${OMNI_BF16_DELIVERY:-1} == 1 && ${QWEN_EP_FANOUT:-0} == 1 &&
     : "${QWEN_SKIP_EMPTY_FOLD:=1}"
     : "${QWEN_LAST_COMPACT:=1}"
     : "${QWEN_LAST_SPARSE_BWD:=1}"
-    : "${QWEN_CHECK_SMALL_EXPERTS:=128}"
+    if [[ ${QWEN_VERIFY_WARMUP:-0} == 1 ]]; then
+        : "${QWEN_CHECK_SMALL_EXPERTS:=128}"
+    fi
     : "${QWEN_FC2_REPLAY:=1}"
 fi
 source "$package/configs/recipe.sh"

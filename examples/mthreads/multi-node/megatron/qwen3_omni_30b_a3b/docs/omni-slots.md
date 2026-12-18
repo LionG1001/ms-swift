@@ -1,6 +1,8 @@
 # Balance local expert slots across MATE tiles
 
-Use five capacity-constrained bins and a reversible permutation inside each rank. Remap the mask prefix and device splits together and restore before global expert migration. Keep logical counts for traffic statistics.
+For 60 MPs the 48 FC1 and 24 FC2 tiles per expert each repeat every five experts. The five bins have capacities 7, 7, 6, 6, 6. For 56 MPs both periods become seven, with capacities 5, 5, 5, 5, 4, 4, 4. The period is the MP count divided by its greatest common divisor with the tile count.
+
+In either case FC1 omits one bin per MP. FC2 covers two bins on 60 MPs and three on 56 MPs. Relabel equal-capacity bins to minimize the largest FC2 load while keeping FC1's worst load unchanged. Cache the candidate permutations and use the same tie order as the original 60 MP plan. Keep the permutation local to each rank. Remap the mask prefix and device splits together and restore before global expert migration. Keep logical counts for traffic statistics.
 
 ## Integration
 
