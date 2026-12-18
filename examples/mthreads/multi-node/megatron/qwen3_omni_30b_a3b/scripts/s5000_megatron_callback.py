@@ -224,6 +224,12 @@ class S5000MegatronCallback(MegatronCallback):
             from qwen_optimizer_state_paging import install as install_state_paging
 
             install_state_paging(self.trainer, self.rank)
+        self._finish_edp = None
+        if os.environ.get('QWEN_EDP2_RELAY') == '1':
+            if os.environ.get('QWEN_ONE_GATHER') != '1' or self._fanout is None:
+                raise RuntimeError('Expected verified PP2/EP4 optimizer path')
+            from qwen_edp_bind import install
+            self._finish_edp = install(self.trainer.optimizer, self.rank)
         if self._gc_mode != 'default':
             from qwen_gc_timing import GcTiming
             from transformer_engine.pytorch.module.grouped_linear import _GroupedLinear
@@ -363,6 +369,9 @@ class S5000MegatronCallback(MegatronCallback):
         )
 
     def on_train_end(self):
+        if self._finish_edp is not None:
+            self._finish_edp()
+            self._finish_edp = None
         if self._fanout is not None:
             self._fanout.close()
             if self.rank == 8 and self._fanout.small is not None:

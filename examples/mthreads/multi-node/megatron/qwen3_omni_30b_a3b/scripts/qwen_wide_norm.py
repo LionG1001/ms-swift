@@ -2,6 +2,7 @@
 import torch
 import triton
 import triton.language as tl
+from qwen_residual_rows import _residual_rows
 
 
 @triton.jit
@@ -34,12 +35,15 @@ def _finish(parts, dw, width: tl.constexpr, count: tl.constexpr, block: tl.const
     tl.store(dw + col, grad.to(tl.bfloat16, fp_downcast_rounding='rtne'))
 
 
-def wide(dy, x, inv, gamma, n, tile, warps):
+def wide(dy, x, inv, gamma, n, tile, warps, identity=None):
     cols = gamma.numel()
     groups = x.numel() // (n * cols)
     dx, dw = torch.empty_like(x), torch.empty_like(gamma)
     partial = x.new_empty((groups, cols), dtype=torch.float32)
-    _rows[(groups, )](x, dy, inv, gamma, dx, partial, groups, n, cols, tile, num_warps=warps)
+    if identity is None:
+        _rows[(groups, )](x, dy, inv, gamma, dx, partial, groups, n, cols, tile, num_warps=warps)
+    else:
+        _residual_rows[(groups, )](identity, x, dy, inv, gamma, dx, partial, groups, n, cols, tile, num_warps=warps)
     _finish[(cols // 4, )](partial, dw, cols, groups, 4, num_warps=4)
     return dx, dw
 
@@ -75,16 +79,25 @@ def install():
     counts = Counter()
     rank = os.environ.get('RANK', '?')
 
+    bridge = None
+    if os.environ.get('QWEN_RESIDUAL') == '1':
+        import qwen_residual as bridge
+        bridge.install()
+
     def wrap(op, name):
 
         def apply(dy, x, inv, gamma, margin, centered):
             if not _eligible(dy, x, inv, gamma, margin, centered):
                 counts[name + '_other'] += 1
                 return op(dy, x, inv, gamma, margin, centered)
-            dx, dw = wide(dy, x, inv, gamma, 64, 1, 8)
+            identity = bridge.consume(x, name) if bridge else None
+            dx, dw = wide(dy, x, inv, gamma, 64, 1, 8, identity)
+            if identity is not None:
+                bridge.verify(name, (dx, dw), lambda: wide(dy, x, inv, gamma, 64, 1, 8), identity)
             if not counts[name]:
                 ref_x, ref_w = op(dy, x, inv, gamma, margin, centered)
-                err_x, err_w = _relative(dx, ref_x), _relative(dw, ref_w)
+                raw = dx if identity is None else wide(dy, x, inv, gamma, 64, 1, 8)[0]
+                err_x, err_w = _relative(raw, ref_x), _relative(dw, ref_w)
                 print(f'QWEN_WIDE_CHECK rank={rank} op={name} dx={err_x} dw={err_w}', flush=True)
                 if not (err_x <= .001 and err_w <= .005):
                     raise RuntimeError('RMSNorm gradients outside reference tolerance')

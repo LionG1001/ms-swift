@@ -127,8 +127,9 @@ def _adjacent(shards):
     return True
 
 
-def project_forward(weights, activations, out, args, options, counts):
+def project_forward(weights, activations, out, args, options, counts, *, split_cache=None):
     from mate.gemm import ragged_m_moe_gemm_16bit
+    from qwen_forward_splits import device_counts
 
     rows = options.get('m_splits')
     if (len(args) != 2 or args[1] != torch.bfloat16 or any(q is not None
@@ -149,7 +150,7 @@ def project_forward(weights, activations, out, args, options, counts):
     # The list is already in the same order as the incoming row segments.
     w = weights[0].detach().as_strided((_EXPERTS, *shape), (weights[0].numel(), shape[1], 1))
     x = activations[0].as_strided((y.shape[0], shape[1]), (shape[1], 1))
-    splits = torch.tensor(rows, dtype=torch.int32, device=x.device)
+    splits = device_counts(split_cache, rows, x, counts)
     ragged_m_moe_gemm_16bit(x, w, splits, y, gemm_mode='per_expert', major_b_mode='K', backend='mubin')
     counts['forward_' + _PROJECTIONS[shape]] += 1
     return True

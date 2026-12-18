@@ -149,6 +149,10 @@ def install_rotary(cls, counts):
     atexit.register(
         lambda: print(f"QWEN_FUSED_QK rank={os.environ['RANK']} hits={_seen} verified={_verified}", flush=True))
     current = ContextVar('omni_packed_rotation', default=None)
+    joint = os.environ.get('QWEN_JOINT_FA') == '1'
+    if joint:
+        from qwen_joint_fa import install
+        install(current)
     forward = cls.forward
     adjust = cls._adjust_key_value_for_inference
 
@@ -178,6 +182,8 @@ def install_rotary(cls, counts):
             freq._qwen_mrope_tables = tables
         qkv = PackedRotary.apply(packed, self.q_layernorm.weight, self.k_layernorm.weight, self.q_layernorm.eps,
                                  *tables[1])
+        if joint and torch.is_grad_enabled() and qkv[0].grad_fn is not None:
+            state.append((packed, self.q_layernorm.weight, self.k_layernorm.weight, qkv))
         state[2] = (qkv, tables[0])
         counts['packed_rotary'] += 1
         return qkv

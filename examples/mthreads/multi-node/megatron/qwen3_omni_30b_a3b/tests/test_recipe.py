@@ -100,6 +100,14 @@ exec /usr/bin/python3 "$@"
             timeout=12,
         )
 
+    def test_delivery_rejects_missing_dependencies(self):
+        for feature, dependency in [('STAGED_RETURN', 'EARLY_EVICT'), ('ROUTE_JOIN', 'ROUTE_IPC'),
+                                    ('DOT_PACK', 'JOINT_FA'), ('RESIDUAL', 'WIDE_NORM')]:
+            result = self.run_script('launch.sh', MASTER_PORT='29870', **{'QWEN_' + feature: '1'})
+            self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertIn('requires QWEN_' + dependency, result.stderr)
+            self.assertFalse(self.exec_file.exists())
+
     def test_host_passes_microbatch_port_and_read_only_inputs(self):
         result = self.run_script('run_node.sh', PORT='30125', MICRO_BATCH='1', QWEN_MROPE='0')
         self.assertEqual(result.returncode, 0, result.stderr)

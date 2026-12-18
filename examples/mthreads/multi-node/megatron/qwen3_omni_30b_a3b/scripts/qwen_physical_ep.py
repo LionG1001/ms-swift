@@ -31,7 +31,7 @@ def _restore_small(torch, gemm, weights, inputs, output, rows, dtype, options, c
         gemm(small_a, small_b, small_d, [None] * len(sizes), dtype, **opts)
 
 
-def install():
+def install(*, split_cache=None):
     import torch
     from megatron.core.transformer.moe.moe_layer import MoELayer
     from qwen_mate_wgrad import _adjacent
@@ -56,6 +56,7 @@ def install():
 
     counts = Counter()
     original = MoELayer.forward
+    checking = {}
     get_weights = GroupedLinear._get_weight_tensors
 
     def eligible(layer):
@@ -75,11 +76,16 @@ def install():
             proj._qwen_physical = True
         return True
 
+    from qwen_promote import make_promotion
+    promote = make_promotion(patch_small, split_cache, use_mate, eligible, checking, get_weights, counts)
+
+    if os.environ.get('QWEN_PROMOTE_WARMUP') == '1':
+        MoELayer._qwen_promote_after_vote = promote
+
     @wraps(original)
     def forward(self, *args, **kwargs):
         dispatcher = self.token_dispatcher
-        # Pin one layout for the entire lifetime of a layer, including replay
-        # and all outstanding microbatches. Warmup layers keep the original ABI.
+        # Never change the layout during any outstanding forward or replay.
         if not hasattr(dispatcher, '_qwen_physical'):
             dispatcher._qwen_physical = eligible(self)
             counts['physical' if dispatcher._qwen_physical else 'original'] += 1
@@ -114,16 +120,24 @@ def install():
             raise RuntimeError('Physical expert layout requires the BF16 bias-free grouped forward')
         # Select the experimental backend only after checking the physical layout.
         # A rejected MATE call still goes through the logical-order TE adapter.
-        if use_mate and project_forward(weights, inputs, out, args, options, counts):
+        if use_mate and project_forward(weights, inputs, out, args, options, counts, split_cache=split_cache):
             if patch_small:
                 _restore_small(torch, gemm, weights, inputs, out[0], rows, dtype, options, counts)
                 idx = counts['forward_fc1'] + counts['forward_fc2']
-                if idx <= check_limit:
+                key = weights[0].data_ptr() if checking else None
+                verify_new = checking.get(key, 0) > 0
+                if idx <= check_limit or verify_new:
                     with torch.no_grad():
                         gold = torch.empty_like(out[0])
                         opts = dict(options, single_output=False, m_splits=rows[::-1])
                         gemm(weights[::-1], inputs[::-1], list(gold.split(rows))[::-1], quantizers, dtype, **opts)
-                        counts['checked'] += 1
+                        if idx <= check_limit:
+                            counts['checked'] += 1
+                        if verify_new:
+                            counts['promotion_checks'] += 1
+                            checking[key] -= 1
+                            if not checking[key]:
+                                del checking[key]
                         if not torch.equal(out[0].view(torch.int16), gold.view(torch.int16)):
                             raise RuntimeError(f'BF16 expert output differs from logical TE at projection {idx}')
                         if idx == check_limit:

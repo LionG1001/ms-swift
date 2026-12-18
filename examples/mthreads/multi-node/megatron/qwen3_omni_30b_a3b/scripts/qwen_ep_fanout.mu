@@ -27,7 +27,8 @@ struct Remote {
 struct State {
     int rank;
     int capacity;
-    unsigned epoch;
+    unsigned epoch, pending;
+    int sum_blocks=480;
     Remote peers;
 };
 #define TRY(call)                                      \
@@ -37,8 +38,6 @@ struct State {
     } while (0)
 
 #if OMNI_PUSH_ROWS
-// Reuse the local EP group's idle fold slots for three incoming prefixes.
-// The opposite group can write only into the relay stripe or its own fold relay.
 constexpr int pushed_rows = rows / 8;
 static_assert(original_rows == rows / 2 && original_rows >= local_rows);
 template <int direct, int pushed>
@@ -55,7 +54,6 @@ __global__ void multi_publish(Remote p, int rank, const uint4* x) {
         x += (direct + ((peer + lane) % width) * stripe) * cols;
         dst = p.box[width - first + peer] + (direct + lane * stripe) * cols;
     } else if (peer == lane) {
-        // Preserve the full direct interval for the independent scatter reference.
         count = direct;
         dst = p.box[rank];
     } else {
@@ -215,11 +213,13 @@ __global__ void collect(Remote p, int rank, const int64_t* index, const uint4* i
     }
 }
 
-template <bool sparse>
-__global__ void final_sum(Remote p, int rank, const uint8_t* order, uint4* y, const uint8_t* valid) {
+template <bool sparse, bool join = false>
+__global__ void final_sum(Remote p, int rank, const uint8_t* order, uint4* y, const uint8_t* valid, const uint4* grad = nullptr) {
     int dest = rank % width, first = rank - dest;
     for (int row = blockIdx.x; row < rows; row += gridDim.x) {
         int mask = order[row];
+        Pack extra_grad;
+        if constexpr (join) extra_grad = __builtin_bit_cast(Pack, grad[row * cols + threadIdx.x]);
         Pack data[4];
 #pragma unroll
         for (int k = 0; k < 4; ++k) {
@@ -237,6 +237,7 @@ __global__ void final_sum(Remote p, int rank, const uint8_t* order, uint4* y, co
             __mt_bfloat162 value = data[0].pair[k];
 #pragma unroll
             for (int j = 1; j < 4; ++j) value = __hadd2(value, __mt_bfloat162(data[j].pair[k]));
+            if constexpr (join) value = __hadd2(__mt_bfloat162(extra_grad.pair[k]), value);
             result.pair[k] = static_cast<__mt_bfloat162_raw>(value);
         }
         y[row * cols + threadIdx.x] = __builtin_bit_cast(uint4, result);
@@ -263,7 +264,7 @@ extern "C" int create_arena(State** state, int rank, int fold, void* handle) {
     if (!s) return bad;
     *state = s;
     s->rank = rank;
-    s->capacity = rows + (fold ? extra : 0);
+    s->capacity = fold == -1 ? rows / 64 : rows + (fold ? extra : 0);
     auto& p = s->peers;
     TRY(musaMalloc(&p.box[rank], s->capacity * cols * sizeof(uint4) + sizeof(Signals)));
     p.flags[rank] = reinterpret_cast<Signals*>(p.box[rank] + s->capacity * cols);
@@ -381,6 +382,12 @@ static int fold_impl(State* s, const int64_t* idx, const uint4* x, const uint16_
     signal<<<1, 1, 0, stream>>>(&p.flags[s->rank]->consumed, s->epoch);
     return musaGetLastError();
 }
+// Sparse reverse exchange. The router has its own packet arena. No waiting for
+// remote writers until the stream has finished computing the router VJP.
+#include "qwen_route_join.muh"
+#include "qwen_sum_grid.muh"
+#include "qwen_fold_residual.muh"
+
 extern "C" int fold_rows(State* s, const int64_t* idx, const uint4* x, const uint16_t* dp, uint16_t* packed,
                          const uint8_t* order, uint4* y, int n, musaStream_t stream) {
     return fold_impl<false>(s, idx, x, dp, packed, order, y, n, stream);
@@ -474,6 +481,7 @@ int exchange_packets(State* s, const uint4* input, uint4* output, musaStream_t s
 }  // namespace
 
 extern "C" int route_packets(State* s, const uint4* input, uint4* output, int reduce, musaStream_t stream) {
+    if (s->capacity==rows/64 && reduce!=1) return bad;
     if (!input || !output || uintptr_t(input) % 16 || uintptr_t(output) % 16 || s->epoch == UINT32_MAX) return bad;
     if (reduce == 0) return exchange_packets<false>(s, input, output, stream);
     if (reduce == 1) return exchange_packets<true>(s, input, output, stream);

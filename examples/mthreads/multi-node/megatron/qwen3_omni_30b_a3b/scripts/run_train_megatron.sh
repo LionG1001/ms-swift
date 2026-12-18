@@ -148,7 +148,7 @@ echo "dist: nnodes=$NNODES node_rank=$NODE_RANK nproc_per_node=$NPROC_PER_NODE m
   --lr 1e-5 \
   --min_lr 0 \
   --lr_warmup_fraction 0 \
-  --lr_decay_style cosine \
+  --lr_decay_iters 100 --lr_decay_style cosine \
   --weight_decay 0.01 \
   --optimizer_cpu_offload false \
   --use_precision_aware_optimizer true \

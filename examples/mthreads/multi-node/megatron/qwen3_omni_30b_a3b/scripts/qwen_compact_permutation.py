@@ -19,7 +19,7 @@ def _block_counts(mask, counts, tokens, blocks, TILE: tl.constexpr, REVERSE: tl.
 
 
 @triton.jit
-def _compact(mask, probabilities, offsets, mapping, packed_probs, tokens, blocks, TILE: tl.constexpr,
+def _compact(mask, probabilities, offsets, mapping, packed_probs, tokens, blocks, inverse, TILE: tl.constexpr,
              REVERSE: tl.constexpr):
     block = tl.program_id(0)
     rows = block * TILE + tl.arange(0, TILE)
@@ -28,6 +28,8 @@ def _compact(mask, probabilities, offsets, mapping, packed_probs, tokens, blocks
     selected = tl.load(mask + pos, rows[:, None] < tokens, 0)
     flags = selected.to(tl.int32)
     physical = 31 - experts if REVERSE else experts
+    if inverse is not None:
+        physical = tl.load(inverse + physical).to(tl.int32)
     prior = physical * blocks + block - 1
     first = tl.load(offsets + prior, prior >= 0, 0)
     destination = first[None, :] + tl.cumsum(flags, 0) - 1
@@ -71,7 +73,7 @@ def block_counts(mask, reverse=False):
     return counts
 
 
-def build_mapping(mask, probs, reverse=False, *, counts=None):
+def build_mapping(mask, probs, reverse=False, *, counts=None, slots=None):
     tokens = mask.shape[0]
     tile = 64
     blocks = triton.cdiv(tokens, tile)
@@ -80,7 +82,8 @@ def build_mapping(mask, probs, reverse=False, *, counts=None):
     prefix = torch.cumsum(counts.flatten(), dim=0, dtype=torch.int32)
     mapping = torch.full((tokens, 8), -1, device=mask.device, dtype=torch.int64)
     packed_probs = torch.empty((tokens, 8), device=mask.device, dtype=probs.dtype)
-    _compact[(blocks, )](mask, probs, prefix, mapping, packed_probs, tokens, blocks, tile, reverse)
+    _compact[(blocks, )](mask, probs, prefix, mapping, packed_probs, tokens, blocks,
+                         None if slots is None else slots.inverse, tile, reverse)
     return mapping, packed_probs
 
 

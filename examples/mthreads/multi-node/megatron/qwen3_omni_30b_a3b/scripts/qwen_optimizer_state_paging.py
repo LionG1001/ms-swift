@@ -1,9 +1,9 @@
 """Keep BF16 Adam moments and master remainders off device during forward/backward."""
 
 import os
+import time
 import torch
 from functools import wraps
-import time
 
 _STATE_DTYPES = {
     'exp_avg': torch.bfloat16,
@@ -19,6 +19,7 @@ class OptimizerStatePager:
         self.host = {}
         self.paged = []
 
+        self.staged = None
         self.stream = self.pending = None
         self.launched = self.joined = self.ready = self.verified = self.fallback = 0
         self.wait = 0.
@@ -94,6 +95,8 @@ class OptimizerStatePager:
         return sum(host.numel() * host.element_size() for host in buffers.values())
 
     def restore(self):
+        if self.staged is not None:
+            self.staged.consume()
         if self.pending is not None:
             self.fallback += 1
             self.release()
@@ -125,8 +128,7 @@ def install(trainer, rank):
     if not fused:
         raise RuntimeError('Optimizer state paging requires a non-capturable TE FusedAdam shard')
     pager = OptimizerStatePager(fused)
-    from os import environ
-    if environ.get('QWEN_EARLY_EVICT') == '1':
+    if os.environ.get('QWEN_EARLY_EVICT') == '1':
         import atexit
         from megatron.core import parallel_state
         from megatron.core.pipeline_parallel import schedules
@@ -145,8 +147,15 @@ def install(trainer, rank):
                 return result
 
             schedules.forward_step = forward_step
+            if os.environ.get('QWEN_STAGED_RETURN') == '1':
+                if os.environ.get('QWEN_JOINT_FA') != '1':
+                    raise RuntimeError('Expected packed attention for staged return')
+                from qwen_staged_return import install as install_staged
+                pager.staged = install_staged(pager, schedules)
 
         def report():
+            if pager.staged is not None:
+                pager.staged.report(rank)
             print(
                 f'QWEN_EARLY_EVICT rank={rank} started={pager.launched} joined={pager.joined} '
                 f'ready={pager.ready} fallback={pager.fallback} verified={pager.verified} '
@@ -167,6 +176,8 @@ def install(trainer, rank):
     def train_step(*args, **kwargs):
         nonlocal reported_bytes
         nbytes = pager.evict()
+        if nbytes and pager.staged is not None:
+            pager.staged.remaining = trainer.args.num_microbatches
         if nbytes != reported_bytes:
             print(f"QWEN_OPTIMIZER_STATE_PAGING rank={rank} bytes={nbytes}", flush=True)
             reported_bytes = nbytes

@@ -138,11 +138,10 @@ def install(cls, gather, *, keep_splits=False):
     original = cls.token_dispatch
     streams = {}
     reported = False
-    first_reported = False
 
     @wraps(original)
     def dispatch(self, hidden, probs):
-        nonlocal reported, first_reported
+        nonlocal reported
         config = self.config
         if (hidden.device.type != 'musa' or hidden.dtype != torch.bfloat16 or probs.dtype != torch.bfloat16
                 or self.routing_map.dtype != torch.bool or self.tp_size != 1 or self.ep_size != 4
@@ -181,6 +180,9 @@ def install(cls, gather, *, keep_splits=False):
         publish = arena is not None and arena.eligible(self.tp_ep_group, hidden)
         early = publish and arena.early_map
         first = early and os.environ.get('QWEN_COUNTS_FIRST') == '1'
+        slots = getattr(self, '_qwen_slots', None)
+        if slots is not None and not (first and keep_splits and getattr(self, '_qwen_physical', False)):
+            raise RuntimeError('Slot permutation requires early physical splits')
         if early and not first:
             gathered = hidden.contiguous()
             arena.publish(gathered)
@@ -205,31 +207,32 @@ def install(cls, gather, *, keep_splits=False):
             if keep_splits:
                 if getattr(self, '_qwen_physical', False):
                     totals = totals.flip([0])
+                if slots is not None:
+                    totals = totals.index_select(0, slots.order)
+                    counts = counts.index_select(0, slots.order)
                 self._qwen_local_splits = totals.to(torch.int32)
             ready = aux.record_event()
             if early and not first:
-                arena.prepare_mapping(local_map, local_probs, counts, reverse)
+                arena.prepare_mapping(local_map, local_probs, counts, reverse, slots)
         self._qwen_local_packet = (local_map, host, ready)
         if first:
-            # Submit the pinned copy before peer writes. The host can prepare
-            # the split list while publication and compaction run on device.
+            # Finish the small CPU transfer before occupying the peer links. The auxiliary stream
+            # can finish the prefix and map while the consumer prepares the CPU split list.
             torch.musa.current_stream(device).wait_event(ready)
             gathered = hidden.contiguous()
             arena.publish(gathered)
             self._qwen_published = True
             with torch.musa.stream(aux):
-                arena.prepare_mapping(local_map, local_probs, counts, reverse)
-            if not first_reported:
-                print(f"QWEN_COUNTS_FIRST rank={os.environ.get('RANK', '?')} active", flush=True)
-                first_reported = True
+                arena.prepare_mapping(local_map, local_probs, counts, reverse, slots)
         elif publish and not early:
             gathered = hidden.contiguous()
             arena.publish(gathered)
             self._qwen_published = True
         elif not publish:
             gathered = gather(hidden, group=self.tp_ep_group, use_global_buffer=True)
-        if not reported:
-            print(f"QWEN_LOCAL_ROUTE_PACKETS rank={os.environ.get('RANK', '?')} active", flush=True)
+        if not reported and (first or os.environ.get('QWEN_COUNTS_FIRST') != '1'):
+            print(
+                f"QWEN_LOCAL_ROUTE_PACKETS counts_first={first} rank={os.environ.get('RANK', '?')} active", flush=True)
             reported = True
         return gathered, local_probs
 
