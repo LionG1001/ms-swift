@@ -21,6 +21,10 @@ if [[ "$PROFILE" == 1 ]]; then
     [[ "$S5000_PROFILE_STEP" =~ ^[1-9][0-9]*$ ]] && (( S5000_PROFILE_STEP <= STEPS ))
 fi
 
+if [[ "$QWEN_PUSH_ROWS" != 0 && ( "$QWEN_PUSH_ROWS" != 1 || "$QWEN_SELF_ROWS" != 1 || "$QWEN_EP_FANOUT" != 1 ) ]]; then
+    echo 'QWEN_PUSH_ROWS requires EP4 peer exchange and local input reads' >&2
+    exit 2
+fi
 root="${QWEN_ROOT:-/repro}"
 run="$root/trials/$TRIAL"
 export MODEL="${MODEL_DIR:-$root/models/Qwen3-Omni-30B-A3B-Instruct}"
@@ -86,7 +90,7 @@ if [[ "$QWEN_EP_FANOUT" == 1 ]]; then
         exit 2
     fi
     export QWEN_EP_FANOUT_LIBRARY="$TMPDIR/ep-fanout.so"
-    /usr/local/musa/bin/mcc -O2 -std=c++17 -fPIC -shared --offload-arch=mp_31 -DMARCH_TYPE=310 \
+    /usr/local/musa/bin/mcc -O2 -std=c++17 -fPIC -shared --offload-arch=mp_31 -DMARCH_TYPE=310 -DOMNI_PUSH_ROWS="$QWEN_PUSH_ROWS" \
         "$run/project/scripts/qwen_ep_fanout.mu" -L/usr/local/musa/lib -lmusart -o "$QWEN_EP_FANOUT_LIBRARY"
     if [[ "$NODE_RANK" == 1 && "$QWEN_LAST_COMPACT" == 1 ]]; then
         export LAST_EP_LIBRARY="$TMPDIR/last-fanout.so"
