@@ -8,6 +8,15 @@ source "$package/configs/recipe.sh"
 [[ "$MICRO_BATCH" =~ ^[12]$ && "$GLOBAL_BATCH" =~ ^[1-9][0-9]*$ ]] && (( GLOBAL_BATCH % (8 * MICRO_BATCH) == 0 ))
 [[ "$QWEN_FIRST_STAGE_LAYERS" =~ ^[1-4]?[0-9]$ && "$QWEN_LAST_STAGE_LAYERS" =~ ^[1-4]?[0-9]$ ]] &&
     (( QWEN_FIRST_STAGE_LAYERS > 0 && QWEN_LAST_STAGE_LAYERS > 0 && QWEN_FIRST_STAGE_LAYERS + QWEN_LAST_STAGE_LAYERS == 48 ))
+if [[ "$QWEN_LAST_COMPACT" == 1 ]]; then
+    for option in QWEN_EP_FANOUT QWEN_SELF_ROWS QWEN_ROUTE_IPC QWEN_SKIP_EMPTY_FOLD QWEN_LM_HEAD_CPU_POSITIONS; do
+        [[ "${!option}" == 1 ]] || { echo "QWEN_LAST_COMPACT requires $option" >&2; exit 2; }
+    done
+    [[ "$QWEN_LAST_STAGE_LAYERS" -ge 3 && "$QWEN_NO_COREATTN_RECOMP" == 1 ]] || exit 2
+elif [[ "$QWEN_LAST_SPARSE_BWD" != 0 ]]; then
+    echo 'Sparse last backward requires QWEN_LAST_COMPACT' >&2
+    exit 2
+fi
 if [[ "$PROFILE" == 1 ]]; then
     [[ "$S5000_PROFILE_STEP" =~ ^[1-9][0-9]*$ ]] && (( S5000_PROFILE_STEP <= STEPS ))
 fi
@@ -62,15 +71,6 @@ export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
 export TMPDIR="$(mktemp -d /tmp/omni-sft.XXXXXXXX)"
 export HF_HOME="$TMPDIR/hf"
 export MODELSCOPE_CACHE="$HF_HOME/modelscope"
-if [[ "$QWEN_LAST_COMPACT" == 1 ]]; then
-    for option in QWEN_EP_FANOUT QWEN_SELF_ROWS QWEN_ROUTE_IPC QWEN_SKIP_EMPTY_FOLD QWEN_LM_HEAD_CPU_POSITIONS; do
-        [[ "${!option}" == 1 ]] || { echo "QWEN_LAST_COMPACT requires $option" >&2; exit 2; }
-    done
-    [[ "$QWEN_LAST_STAGE_LAYERS" -ge 3 && "$QWEN_NO_COREATTN_RECOMP" == 1 ]] || exit 2
-elif [[ "$QWEN_LAST_SPARSE_BWD" != 0 ]]; then
-    echo 'Sparse last backward requires QWEN_LAST_COMPACT' >&2
-    exit 2
-fi
 if [[ "$QWEN_EP_FANOUT" == 1 ]]; then
     if [[ "$MICRO_BATCH" != 2 || "$QWEN_COMPACT_PERMUTATION" != 1 || "$QWEN_LOCAL_ROUTE_PACKETS" != 1 ]]; then
         echo 'QWEN_EP_FANOUT requires MBS 2 with compact permutation and local route packets' >&2
