@@ -1,5 +1,6 @@
 """Keep BF16 Adam moments and master remainders off device during forward/backward."""
 
+import os
 import torch
 from functools import wraps
 
@@ -63,6 +64,10 @@ def install(trainer, rank):
     from transformer_engine.pytorch.optimizers import FusedAdam
 
     optimizer = trainer.optimizer
+    if os.environ.get('QWEN_ONE_GATHER') == '1':
+        from qwen_one_gather import install as install_gather
+
+        install_gather(optimizer, rank)
     if getattr(optimizer.step, '_qwen_state_paging', False):
         return
     chain = getattr(optimizer, 'chained_optimizers', (optimizer, ))
