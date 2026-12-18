@@ -71,7 +71,7 @@ class PacketTests(unittest.TestCase):
     def test_ineligible_buffer(self):
         x = torch.empty((16384, 8), dtype=torch.int32)
         y = torch.empty((65536, 8), dtype=torch.int32)
-        arena = Mock(device=x.device, writer=None)
+        arena = Mock(device=x.device, writer=None, rows=16384)
         for src, dst in [(x.float(), y), (x[1:], y), (x, y[1:]), (x, y.t().contiguous().t())]:
             with self.assertRaisesRegex(RuntimeError, 'Invalid EP'):
                 peer.Fanout.packets(arena, src, dst, reduce=False)

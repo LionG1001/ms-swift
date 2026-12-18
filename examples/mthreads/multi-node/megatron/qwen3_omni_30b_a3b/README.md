@@ -13,6 +13,8 @@ bash launch_hosts.sh hostfile
 
 Enter one reachable training address per line, rank 0 first. The launcher also accepts `HOST slots=8`. It checks both nodes before starting 100 steps. Run `bash launch_hosts.sh --check hostfile` to perform only the checks.
 
+[Experimental last-block compaction](docs/last-compact.md) keeps all keys and values for audio SFT with sparse supervision. Both options are off by default.
+
 **Prepared training Pods.** Run the command inside either of two eight-GPU training-suite Pods. Mount the example, model and fixture at the same paths on both Pods. The launcher uses Open MPI 5 and passwordless SSH with registered host keys to start one torchrun supervisor per Pod. Configure the SSH port (`POD_SSH_PORT`, default 22) in [configs/hosts.sh](configs/hosts.sh) and the bootstrap interface (`MCCL_SOCKET_IFNAME`) in [configs/recipe.sh](configs/recipe.sh). The default Pod workspace is the shared example directory. Place the model at `models/Qwen3-Omni-30B-A3B-Instruct` and the prepared fixture at `fixtures/qwen`, or set `MODEL_DIR` and `DATA_DIR`. The image or `AUDIO_DEPS_DIR` must provide the audio dependencies.
 
 **Docker hosts.** From a host controller, the same command uses SSH and the pinned Docker image. Configure `WORK`, the input paths and SSH user in [configs/hosts.sh](configs/hosts.sh). When launching from a local checkout, set `REMOTE_PACKAGE_DIR` to the shared copy of the example on the workers. To prepare a fixture on a Docker host, run `bash prepare_fixture.sh` with an optional 16 kHz mono PCM16 WAV. Kubernetes selects the Pod launcher automatically. Set `LAUNCH_BACKEND=pod` or `docker` to select it explicitly.

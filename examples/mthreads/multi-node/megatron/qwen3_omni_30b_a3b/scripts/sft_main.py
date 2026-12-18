@@ -235,6 +235,9 @@ def main():
             import qwen_fc2_replay
             qwen_fc2_replay.install()
     install_layernorm_checkpoint()
+    if os.environ.get('QWEN_LAST_COMPACT') == '1' and int(os.environ['RANK']) >= 8:
+        from qwen_last_layer import install as install_last
+        install_last()
     _enable_profiler()
     _cap_stdio()
     sys.argv[0] = 'megatron-sft'
