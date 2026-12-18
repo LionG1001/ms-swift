@@ -203,6 +203,10 @@ def main():
     install_no_core_attn_recompute()
     install_skip_rank1()
     _enable_continuous_batch_prefetch()
+    if os.environ.get('QWEN_ATTENTION_BHSD') == '1':
+        from qwen_flash_direct_output import _validate_layout
+
+        _validate_layout(os.environ)
     if os.environ.get('QWEN_MROPE') == '1':
         from qwen_mrope import install as install_qwen_mrope
 

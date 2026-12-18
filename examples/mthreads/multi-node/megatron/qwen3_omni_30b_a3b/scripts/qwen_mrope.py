@@ -146,6 +146,7 @@ def _rotate_grouped_heads(
     backward: tl.constexpr,
     interpreter: tl.constexpr,
     batch_first: tl.constexpr,
+    bhsd: tl.constexpr,
 ):
     token = tl.program_id(0) * token_tile + tl.arange(0, token_tile)
     head = tl.program_id(1) * head_tile + tl.arange(0, head_tile)
@@ -175,7 +176,12 @@ def _rotate_grouped_heads(
     )
     if batch_first:
         token = (token % batch) * (tokens // batch) + token // batch
-    target = (token[:, None, None] * heads + head[None, :, None]) * (2 * half) + dim[None, None, :]
+    if bhsd:
+        length = tokens // batch
+        target = (((token // length * heads)[:, None, None] + head[None, :, None]) * length +
+                  (token % length)[:, None, None]) * (2 * half) + dim[None, None, :]
+    else:
+        target = (token[:, None, None] * heads + head[None, :, None]) * (2 * half) + dim[None, None, :]
     tl.store(output + target, result_left, mask)
     tl.store(output + target + half, result_right, mask)
 
@@ -184,7 +190,10 @@ def rotate_pairs(source, cos, sin, block, *, backward=False):
     _, batch, heads, width = source.shape
     if block == 2048 and width == 128 and heads in (4, 32) and source.device.type == 'musa':
         batch_first = not backward and os.environ.get('QWEN_MROPE_BATCH_FIRST') == '1'
-        if batch_first:
+        bhsd = batch_first and os.environ.get('QWEN_ATTENTION_BHSD') == '1'
+        if bhsd:
+            output = source.new_empty((batch, heads, source.shape[0], width)).permute(2, 0, 1, 3)
+        elif batch_first:
             output = source.new_empty((batch, source.shape[0], heads, width)).transpose(0, 1)
         else:
             output = source.new_empty(source.shape)
@@ -205,6 +214,7 @@ def rotate_pairs(source, cos, sin, block, *, backward=False):
             backward,
             False,
             batch_first,
+            bhsd,
             num_warps=8,
             enable_fp_fusion=False,
         )
