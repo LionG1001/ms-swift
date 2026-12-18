@@ -23,12 +23,13 @@ class MappingTest(unittest.TestCase):
             blocks = (n + 63) // 64
             storage = torch.full((blocks * 32 + 64, ), -55, dtype=torch.int32)
             out = storage[:blocks * 32].view(32, blocks)
-            compact._tile_counts[(blocks, )](mask, out, n, blocks, 64)
+            compact._tile_counts[(blocks, )](mask, out, n, blocks, 64, False)
             self.assertTrue(torch.all(storage[blocks * 32:] == -55))
             expected = torch.stack([t.sum(0) for t in mask.split(64)], 1)
             self.assertTrue(torch.equal(out, expected))
             with patch.dict(os.environ, QWEN_COUNTS_FIRST='1', QWEN_EARLY_MAP='1'):
                 self.assertTrue(torch.equal(compact.block_counts(mask), expected))
+                self.assertTrue(torch.equal(compact.block_counts(mask, True), expected.flip([0])))
 
     @unittest.skipUnless(os.environ.get('TRITON_INTERPRET') == '1', 'requires the Triton CPU interpreter')
     def test_columns_and_holes(self):
