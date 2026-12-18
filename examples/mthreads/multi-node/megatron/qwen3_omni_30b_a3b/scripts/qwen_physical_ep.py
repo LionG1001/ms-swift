@@ -7,6 +7,30 @@ from contextvars import ContextVar
 from functools import wraps
 
 
+def _restore_small(torch, gemm, weights, inputs, output, rows, dtype, options, counts):
+    """Recompute short BF16 segments with the grouped TE path used by the reference."""
+    # Preserve the logical order and original physical output views.
+    active = [i for i in range(31, -1, -1) if 0 < rows[i] <= 256]
+    if active:
+        pieces = output.split(rows)
+        small_a = [weights[i] for i in active]
+        small_b = [inputs[i] for i in active]
+        small_d = [pieces[i] for i in active]
+        sizes = [rows[i] for i in active]
+        counts['small_experts'] += len(active)
+        counts['small_calls'] += 1
+        if len(active) == 1:
+            # A singleton call can choose a different kernel. Keep a grouped call
+            # with a second, independent destination that is never consumed.
+            small_a.append(small_a[0])
+            small_b.append(small_b[0])
+            small_d.append(torch.empty_like(small_d[0]))
+            sizes.append(sizes[0])
+            counts['singleton'] += 1
+        opts = dict(options, single_output=False, m_splits=sizes)
+        gemm(small_a, small_b, small_d, [None] * len(sizes), dtype, **opts)
+
+
 def install():
     import torch
     from megatron.core.transformer.moe.moe_layer import MoELayer
@@ -19,6 +43,13 @@ def install():
     physical = ContextVar('physical_projection', default=False)
 
     use_mate = os.environ.get('QWEN_EXPERT_FORWARD', 'te') == 'mate'
+    mode = os.environ.get('QWEN_TE_SMALL_EXPERTS', '0')
+    if mode not in ('0', '1'):
+        raise ValueError('QWEN_TE_SMALL_EXPERTS must be 0 or 1')
+    patch_small = mode == '1'
+    check_limit = int(os.environ.get('QWEN_CHECK_SMALL_EXPERTS', '0'))
+    if (patch_small and not use_mate) or check_limit < 0 or (check_limit and not patch_small):
+        raise ValueError('Small expert checks require MATE forward and TE small expert replay')
     if use_mate:
         from qwen_mate_wgrad import project_forward
         from transformer_engine.pytorch.cpp_extensions import gemm as te_gemm
@@ -84,6 +115,20 @@ def install():
         # Select the experimental backend only after checking the physical layout.
         # A rejected MATE call still goes through the logical-order TE adapter.
         if use_mate and project_forward(weights, inputs, out, args, options, counts):
+            if patch_small:
+                _restore_small(torch, gemm, weights, inputs, out[0], rows, dtype, options, counts)
+                idx = counts['forward_fc1'] + counts['forward_fc2']
+                if idx <= check_limit:
+                    with torch.no_grad():
+                        gold = torch.empty_like(out[0])
+                        opts = dict(options, single_output=False, m_splits=rows[::-1])
+                        gemm(weights[::-1], inputs[::-1], list(gold.split(rows))[::-1], quantizers, dtype, **opts)
+                        counts['checked'] += 1
+                        if not torch.equal(out[0].view(torch.int16), gold.view(torch.int16)):
+                            raise RuntimeError(f'BF16 expert output differs from logical TE at projection {idx}')
+                        if idx == check_limit:
+                            print(f"QWEN_SMALL_CHECK rank={os.environ['RANK']} checked={idx} "
+                                  'mismatch=0', flush=True)
             empty = te_gemm._empty_tensor()
             return out, [empty] * 32, [empty] * 32
         dest = list(out[0].split(rows))[::-1]
