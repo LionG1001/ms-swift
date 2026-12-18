@@ -59,6 +59,14 @@ class Balance:
 
         self.layers = sorted((m for m in model.modules() if isinstance(m, MoELayer)),
                              key=lambda layer: layer.layer_number)
+        import os
+        self.slots = None
+        if os.environ.get('QWEN_SLOT_BALANCE') == '1':
+            import qwen_slot_runtime
+            self.slots = qwen_slot_runtime
+        self.promote = os.environ.get('QWEN_PROMOTE_WARMUP') == '1'
+        if self.promote and self.slots is None:
+            raise RuntimeError('Expected expert slot balancing')
         self.active = False
         cfg = model.ddp_config
         if (not self.layers or cfg.overlap_grad_reduce or getattr(cfg, 'overlap_param_gather', False)
@@ -99,6 +107,12 @@ class Balance:
         self.stats = [[0] * 32 for _ in self.layers]
         exchange(self.layers, self.plans, self.group)
         set_layout(self.layers, self.plans, self.owners, self.lane)
+        if self.promote and self.step == 2:
+            promoted = sum(layer._qwen_promote_after_vote() for layer in self.layers)
+            if promoted != 2:
+                raise RuntimeError(f'Expected two post-vote expert layers, got {promoted}')
+        if self.slots:
+            self.slots.begin(self)
         for layer, stats in zip(self.layers, self.stats, strict=True):
             layer.token_dispatcher._qwen_traffic = stats
         self.active = True
@@ -106,12 +120,16 @@ class Balance:
     def finish(self):
         if not self.active:
             return
+        if self.slots:
+            self.slots.finish(self)
         exchange(self.layers, self.plans, self.group, grads=True)
         set_layout(self.layers, [()] * len(self.layers), self.owners, self.lane)
         for layer in self.layers:
             del layer.token_dispatcher._qwen_traffic
         current = self.gather(self.stats)
         baseline = [remap(hist, p) for hist, p in zip(current, self.plans, strict=True)]
+        if self.slots:
+            self.previous = baseline
         changes = sum(map(len, self.plans))
         self.moves += changes
         self.active = False

@@ -33,9 +33,7 @@ class ForwardTests(unittest.TestCase):
         stack.enter_context(patch.object(mate, '_PROJECTIONS', {(3, 5): 'fc1', (5, 2): 'fc2'}))
         # Only the split upload is mocked. Run view construction with actual storage offsets.
         self.upload = Mock(return_value='splits')
-        stack.enter_context(
-            patch.object(mate, 'torch', SimpleNamespace(tensor=self.upload, bfloat16=torch.bfloat16,
-                                                        int32=torch.int32)))
+        stack.enter_context(patch('qwen_forward_splits.torch', SimpleNamespace(tensor=self.upload, int32=torch.int32)))
         self.counts = Counter()
         self.rows = [0, 2, 0, 1] * 8
 
@@ -64,6 +62,16 @@ class ForwardTests(unittest.TestCase):
             self.assertEqual(self.ragged.call_args.kwargs,
                              dict(gemm_mode='per_expert', major_b_mode='K', backend='mubin'))
             self.assertEqual(self.counts['forward_' + key], 1)
+
+    def test_cached_physical_order(self):
+        args = self.fixture()
+        cache = Mock()
+        self.counts['split_check'] = 16
+        options = dict(m_splits=self.rows, single_output=True, use_bias=False)
+        self.assertTrue(mate.project_forward(*args[:3], args[3:], options, self.counts, split_cache=cache))
+        cache.get.assert_called_once_with(self.rows, device)
+        self.assertIs(self.ragged.call_args.args[2], cache.get.return_value)
+        self.upload.assert_not_called()
 
     def test_fallback(self):
         args = self.fixture()

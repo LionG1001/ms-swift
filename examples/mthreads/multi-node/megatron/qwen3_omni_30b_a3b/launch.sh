@@ -25,6 +25,27 @@ if [[ "$QWEN_PUSH_ROWS" != 0 && ( "$QWEN_PUSH_ROWS" != 1 || "$QWEN_SELF_ROWS" !=
     echo 'QWEN_PUSH_ROWS requires EP4 peer exchange and local input reads' >&2
     exit 2
 fi
+# Fail before starting torchrun when an override breaks a required producer/consumer pair.
+requires() {
+    local feature=$1 key
+    shift
+    if [[ ${!feature} == 1 ]]; then
+        for key in "$@"; do
+            [[ ${!key} == 1 ]] || { echo "$feature requires $key" >&2; exit 2; }
+        done
+    fi
+}
+requires QWEN_SLOT_BALANCE QWEN_FORWARD_SPLITS QWEN_EXPERT_PLACEMENT QWEN_EARLY_MAP QWEN_COUNTS_FIRST
+requires QWEN_PROMOTE_WARMUP QWEN_SLOT_BALANCE QWEN_TE_SMALL_EXPERTS
+requires QWEN_JOINT_FA QWEN_PACKED_ROTARY QWEN_ATTENTION_BHSD QWEN_FLASH_DIRECT_BWD QWEN_EP_FANOUT
+requires QWEN_DOT_PACK QWEN_JOINT_FA
+requires QWEN_RESIDUAL QWEN_WIDE_NORM
+requires QWEN_PREPACK QWEN_ATTENTION_BHSD QWEN_MROPE_BATCH_FIRST
+requires QWEN_EARLY_EVICT QWEN_OPTIMIZER_STATE_PAGING
+requires QWEN_STAGED_RETURN QWEN_EARLY_EVICT QWEN_JOINT_FA
+requires QWEN_EDP2_RELAY QWEN_ONE_GATHER QWEN_EP_FANOUT
+requires QWEN_ROUTE_JOIN QWEN_ROUTE_IPC QWEN_SKIP_EMPTY_FOLD QWEN_EP_FANOUT
+requires QWEN_FOLD_RESIDUAL QWEN_RESIDUAL QWEN_SKIP_EMPTY_FOLD QWEN_EP_FANOUT
 root="${QWEN_ROOT:-/repro}"
 run="$root/trials/$TRIAL"
 export MODEL="${MODEL_DIR:-$root/models/Qwen3-Omni-30B-A3B-Instruct}"
@@ -88,6 +109,14 @@ if [[ "$QWEN_EP_FANOUT" == 1 ]]; then
     if [[ "$MICRO_BATCH" != 2 || "$QWEN_COMPACT_PERMUTATION" != 1 || "$QWEN_LOCAL_ROUTE_PACKETS" != 1 ]]; then
         echo 'QWEN_EP_FANOUT requires MBS 2 with compact permutation and local route packets' >&2
         exit 2
+    fi
+    if [[ "$QWEN_JOINT_FA" == 1 ]]; then
+        export QWEN_MATE_DELTA_LIB="$TMPDIR/qwen-delta.so"
+        /usr/local/musa/bin/mcc -O3 -std=c++17 -fPIC -shared --offload-arch=mp_31 -DMARCH_TYPE=310 "$run/project/scripts/qwen_joint_delta.mu" -L/usr/local/musa/lib -lmusart -o "$QWEN_MATE_DELTA_LIB"
+    fi
+    if [[ "$QWEN_EDP2_RELAY" == 1 ]]; then
+        export QWEN_EDP2_LIBRARY="$TMPDIR/edp2.so"
+        /usr/local/musa/bin/mcc -O2 -std=c++17 -fPIC -shared --offload-arch=mp_31 -DMARCH_TYPE=310 "$run/project/scripts/qwen_edp2.mu" -L/usr/local/musa/lib -lmusart -o "$QWEN_EDP2_LIBRARY"
     fi
     export QWEN_EP_FANOUT_LIBRARY="$TMPDIR/ep-fanout.so"
     /usr/local/musa/bin/mcc -O2 -std=c++17 -fPIC -shared --offload-arch=mp_31 -DMARCH_TYPE=310 -DOMNI_PUSH_ROWS="$QWEN_PUSH_ROWS" \

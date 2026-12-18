@@ -25,6 +25,10 @@ def _library(path):
     lib = C.CDLL(path)
     ptr, integer = C.c_void_p, C.c_int
     signatures = {
+        'set_sum_grid': (integer, [ptr, integer]),
+        'begin_join': (integer, [ptr, ptr, ptr, integer, ptr]),
+        'finish_join': (integer, [ptr, ptr, ptr, ptr, ptr]),
+        'fold_add': (integer, [ptr, ptr, ptr, integer, ptr, ptr, ptr, ptr]),
         'handle_size': (C.c_size_t, []),
         'pushed_layout': (integer, []),
         'fanout_error': (C.c_char_p, [integer]),
@@ -118,7 +122,7 @@ class Fanout:
         request = os.environ.get('QWEN_SELF_ROWS') == '1'
         skip_empty = os.environ.get('QWEN_SKIP_EMPTY_FOLD') == '1' and self.order is not None
         pushed = bool(self.lib.pushed_layout())
-        expected_push = getattr(self, 'rows', 16384) == 16384 and os.environ.get('QWEN_PUSH_ROWS') == '1'
+        expected_push = parent is None and os.environ.get('QWEN_PUSH_ROWS') == '1'
         dist.all_gather_object(
             peers, (device, token.raw, request, skip_empty, pushed, expected_push), group=self.control)
         self.push_rows = _push_enabled(peers, pushed)
@@ -131,6 +135,10 @@ class Fanout:
         self.local_checks = [0, 0]
         if parent is None:
             print(f'QWEN_SELF_ROWS rank={self.rank} active={self.local_rows}', flush=True)
+        if parent is None:
+            grid = int(os.environ.get('QWEN_EP_SUM_BLOCKS', '480'))
+            self.check(self.lib.set_sum_grid(self.handle, grid))
+            print(f'EP_SUM_GRID rank={self.rank} blocks={grid}', flush=True)
         self.check(self.lib.connect_arena(self.handle, b''.join(p[1] for p in peers)))
         self.done = torch.musa.Event()
         self.last_stream = None
@@ -143,6 +151,16 @@ class Fanout:
         self.enabled = None
         self.dispatcher = MoEAllGatherTokenDispatcher
         self.small = None
+        self.join_handle = self.join_state = None
+        if parent is None and os.environ.get('QWEN_ROUTE_JOIN') == '1':
+            if not self.skip_empty:
+                raise RuntimeError("Sparse BF16 EP required")
+            self.join_stream = torch.musa.Stream(device=self.device)
+            self.join_handle = C.c_void_p()
+            self.check(self.lib.create_arena(C.byref(self.join_handle), device, -1, token))
+            buffers = [None] * 8
+            dist.all_gather_object(buffers, token.raw, group=self.control)
+            self.check(self.lib.connect_arena(self.join_handle, b''.join(buffers)))
         if parent is None:
             self.dispatcher._qwen_fanout = self
             if self.rank >= 8 and os.environ.get('QWEN_LAST_COMPACT') == '1':
@@ -151,25 +169,6 @@ class Fanout:
             # First use in layer 48 only after the original EP4 vote in layer 19.
             self.warmup = False
             self.enabled = self.route_ipc = True
-
-    def prepare_mapping(self, mask, probs, counts, reverse):
-        if self.pending_map is not None or self.writer is None:
-            raise RuntimeError('Expected one mapping per EP4 publication')
-        index, packed = compact.build_mapping(mask, probs, reverse, counts=counts)
-        ready = torch.musa.current_stream(self.device).record_event()
-        self.pending_map = (mask.data_ptr(), probs.data_ptr(), index, packed, ready)
-
-    def take_mapping(self, mask, probs):
-        if self.pending_map is None or self.pending_map[:2] != (mask.data_ptr(), probs.data_ptr()):
-            raise RuntimeError('Unexpected EP4 mapping inputs')
-        _, _, index, packed, ready = self.pending_map
-        self.pending_map = None
-        stream = torch.musa.current_stream(self.device)
-        stream.wait_event(ready)
-        index.record_stream(stream)
-        packed.record_stream(stream)
-        self.early_hits += 1
-        return index, packed
 
     def check(self, code):
         if code:
@@ -200,6 +199,25 @@ class Fanout:
             raise RuntimeError('EP4 fanout requires a fixed layout throughout training')
         return self.enabled
 
+    def prepare_mapping(self, mask, probs, counts, reverse, slots=None):
+        if self.pending_map is not None or self.writer is None:
+            raise RuntimeError('Expected one mapping per EP4 publication')
+        index, packed = compact.build_mapping(mask, probs, reverse, counts=counts, slots=slots)
+        ready = torch.musa.current_stream(self.device).record_event()
+        self.pending_map = (mask.data_ptr(), probs.data_ptr(), index, packed, ready)
+
+    def take_mapping(self, mask, probs):
+        if self.pending_map is None or self.pending_map[:2] != (mask.data_ptr(), probs.data_ptr()):
+            raise RuntimeError('Unexpected EP4 mapping inputs')
+        _, _, index, packed, ready = self.pending_map
+        self.pending_map = None
+        stream = torch.musa.current_stream(self.device)
+        stream.wait_event(ready)
+        index.record_stream(stream)
+        packed.record_stream(stream)
+        self.early_hits += 1
+        return index, packed
+
     def packets(self, x, y, *, reduce):
         dtype = torch.bfloat16 if reduce else torch.int32
         src, dst = (4 * self.rows, self.rows) if reduce else (self.rows, 4 * self.rows)
@@ -209,6 +227,12 @@ class Fanout:
         stream = torch.musa.current_stream(self.device)
         if self.last_stream is not None and self.last_stream != stream.musa_stream:
             stream.wait_event(self.done)
+        if self.join_state is not None:
+            if not reduce:
+                raise RuntimeError("Interleaved route packet during reverse EP4")
+            self.check(self.lib.route_packets(self.join_handle, x.data_ptr(), y.data_ptr(), 1, stream.musa_stream))
+            self.packet_calls[1] += 1
+            return
         self.check(self.lib.route_packets(self.handle, x.data_ptr(), y.data_ptr(), int(reduce), stream.musa_stream))
         self.done.record(stream)
         self.last_stream = stream.musa_stream
@@ -336,6 +360,10 @@ class Fanout:
         self.check(self.lib.read_timeout(self.handle, C.byref(epoch)))
         if epoch.value:
             raise TimeoutError(f'EP4 peer timeout at exchange {epoch.value}')
+        if self.join_handle:
+            self.check(self.lib.read_timeout(self.join_handle, C.byref(epoch)))
+            if epoch.value:
+                raise TimeoutError(f'EP4 router gradient timeout {epoch.value}')
 
     def close(self):
         if self.small is not None:
@@ -346,7 +374,7 @@ class Fanout:
                 raise RuntimeError('Incomplete last layer batches')
             torch.musa.synchronize(self.device)
             arena.check_completion()
-            assert arena.writer is None and arena.local_input is None
+            assert arena.writer is None and arena.pending_map is None and arena.local_input is None
             assert arena.calls == arena.fold_calls == arena.packet_calls == last_fa.counts
             assert arena.fold_checks == [4, 4] and arena.skip_empty
             assert arena.local_checks == [4, 4] and arena.packet_checks == [32, 32]
@@ -377,8 +405,14 @@ class Fanout:
         torch.musa.synchronize(self.device)
         self.check_completion()
         dist.barrier(group=self.control)
+        if self.join_state is not None:
+            raise RuntimeError("Dangling route join")
+        if self.join_handle:
+            self.check(self.lib.disconnect_arena(self.join_handle))
         self.check(self.lib.disconnect_arena(self.handle))
         dist.barrier(group=self.control)
+        if self.join_handle:
+            self.check(self.lib.release_arena(self.join_handle))
         self.check(self.lib.release_arena(self.handle))
         dist.destroy_process_group(self.control)
         if self.early_map:
@@ -390,7 +424,10 @@ class FromPeers(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, x, mask, probs, rows, layout):
-        arena, reverse = layout
+        arena, reverse = layout[:2]
+        state = layout[2] if len(layout) > 2 else None
+        ctx.route_join = state if (state is not None and arena.join_handle and x.requires_grad and probs.requires_grad
+                                   and x.data_ptr() == state['ptr'] and x.is_contiguous()) else None
         if arena.early_map:
             index, packed = arena.take_mapping(mask, probs)
         else:
@@ -411,6 +448,9 @@ class FromPeers(torch.autograd.Function):
         mapping, mask = ctx.saved_tensors
         tokens = mask.shape[0]
         if ctx.arena.order is not None:
+            if ctx.route_join is not None and not torch.is_grad_enabled() and ctx.arena.fold_checks[1] >= 4:
+                from qwen_route_join import run
+                return run(ctx.arena, ctx.route_join, ctx.forward_order, mapping, mask, dy, dp)
             local, packed = ctx.arena.fold(mapping, dy, dp, order=ctx.forward_order)
             dense = dp.new_empty(mask.shape)
             compact._unpack_grad[((tokens + 63) // 64, )](mask, packed, dense, tokens, 64)
@@ -433,6 +473,9 @@ class ToPeers(torch.autograd.Function):
         ctx.arena = arena
         ctx.rows = x.shape[0]
         if arena.order is not None:
+            if os.environ.get('QWEN_FOLD_RESIDUAL') == '1':
+                from qwen_fold_residual import forward
+                return forward(arena, x, index, dispatcher)
             return arena.fold(index, x)[0]
         if ctx.rows:
             restored = unpermute(dispatcher, x)

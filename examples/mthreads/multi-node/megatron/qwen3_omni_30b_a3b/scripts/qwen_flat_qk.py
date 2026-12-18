@@ -43,6 +43,15 @@ def _normalize(x, weight, eps):
 
 
 def _project_qkv(packed, wq, wk, eps):
+    if (os.environ.get('QWEN_PREPACK') == '1' and os.environ.get('QWEN_ATTENTION_BHSD') == '1'
+            and os.environ.get('QWEN_MROPE_BATCH_FIRST') == '1' and packed.is_contiguous()
+            and packed.shape == (8192, 2, 5120) and packed.dtype == torch.bfloat16):
+        from qwen_prepack import run
+        return run(packed, wq, wk, eps, _original_qkv)
+    return _original_qkv(packed, wq, wk, eps)
+
+
+def _original_qkv(packed, wq, wk, eps):
     seq, batch, _ = packed.shape
     q, k, v = packed.view(seq, batch, 4, 1280).split((1024, 128, 128), dim=-1)
     q = q.reshape(-1, 128).contiguous()

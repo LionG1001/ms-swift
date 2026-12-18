@@ -19,6 +19,46 @@ source "$package/configs/hosts.sh"
 if [[ ${MICRO_BATCH:-2} == 2 && $QWEN_COMPACT_PERMUTATION == 1 && $QWEN_LOCAL_ROUTE_PACKETS == 1 ]]; then
     : "${QWEN_EP_FANOUT:=1}"
 fi
+# Apply the combined BF16 recipe only to the measured two-stage shape.
+# The worker receives ordinary recipe keys and validates them again on both hosts.
+if [[ ${OMNI_BF16_DELIVERY:-1} == 1 && ${QWEN_EP_FANOUT:-0} == 1 &&
+      ${MICRO_BATCH:-2} == 2 && ${GLOBAL_BATCH:-512} == 512 &&
+      ${QWEN_FIRST_STAGE_LAYERS:-17} == 17 && ${QWEN_LAST_STAGE_LAYERS:-31} == 31 &&
+      ${QWEN_EXPERT_FORWARD:-mate} == mate ]]; then
+    : "${QWEN_AUDIO_BOUNDARIES:=1}"
+    : "${QWEN_EARLY_MAP:=1}"
+    : "${QWEN_MROPE_BATCH_FIRST:=1}"
+    : "${QWEN_FROZEN_VISION_PLACEHOLDER:=1}"
+    : "${QWEN_WIDE_NORM:=1}"
+    : "${QWEN_ONE_GATHER:=1}"
+    : "${QWEN_EDP2_RELAY:=1}"
+    : "${QWEN_COUNTS_FIRST:=1}"
+    : "${QWEN_EXPERT_FORWARD:=mate}"
+    : "${QWEN_TE_SMALL_EXPERTS:=1}"
+    : "${QWEN_ATTENTION_BHSD:=1}"
+    : "${QWEN_PACKED_ROTARY:=1}"
+    : "${QWEN_PREPACK:=1}"
+    : "${QWEN_FIRST_CONV_NHWC:=1}"
+    : "${QWEN_FORWARD_SPLITS:=1}"
+    : "${QWEN_ROUTE_IPC:=1}"
+    : "${QWEN_SELF_ROWS:=1}"
+    : "${QWEN_PUSH_ROWS:=1}"
+    : "${QWEN_SLOT_BALANCE:=1}"
+    : "${QWEN_PROMOTE_WARMUP:=1}"
+    : "${QWEN_JOINT_FA:=1}"
+    : "${QWEN_DOT_PACK:=1}"
+    : "${QWEN_RESIDUAL:=1}"
+    : "${QWEN_EARLY_EVICT:=1}"
+    : "${QWEN_STAGED_RETURN:=1}"
+    : "${QWEN_ROUTE_JOIN:=1}"
+    : "${QWEN_FOLD_RESIDUAL:=1}"
+    : "${QWEN_EP_SUM_BLOCKS:=192}"
+    : "${QWEN_SKIP_EMPTY_FOLD:=1}"
+    : "${QWEN_LAST_COMPACT:=1}"
+    : "${QWEN_LAST_SPARSE_BWD:=1}"
+    : "${QWEN_CHECK_SMALL_EXPERTS:=128}"
+    : "${QWEN_FC2_REPLAY:=1}"
+fi
 source "$package/configs/recipe.sh"
 remote_package=${REMOTE_PACKAGE_DIR:-$package}
 
