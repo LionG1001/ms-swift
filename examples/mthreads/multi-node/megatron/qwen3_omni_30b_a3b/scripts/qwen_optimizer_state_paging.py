@@ -3,6 +3,7 @@
 import os
 import torch
 from functools import wraps
+import time
 
 _STATE_DTYPES = {
     'exp_avg': torch.bfloat16,
@@ -17,6 +18,38 @@ class OptimizerStatePager:
         self.optimizers = tuple(optimizers)
         self.host = {}
         self.paged = []
+
+        self.stream = self.pending = None
+        self.launched = self.joined = self.ready = self.verified = self.fallback = 0
+        self.wait = 0.
+
+    def release(self):
+        if self.pending is None:
+            return
+        start = time.perf_counter()
+        event, copies = self.pending
+        self.ready += int(event.query())
+        event.synchronize()
+        self.wait += time.perf_counter() - start
+        # Keep every original device allocation alive through the DMA. Compare
+        # the first batch to an independent readback before publishing it.
+        if self.verified == 0:
+            total = 0
+            for _, _, value, host in copies:
+                image = host.to(value.device, non_blocking=True)
+                if not torch.equal(value.view(torch.int16), image.view(torch.int16)):
+                    raise RuntimeError('Adam state mismatch at eviction')
+                total += host.numel() * host.element_size()
+                del image
+            self.verified = total
+        self.publish(copies)
+        self.joined += 1
+        self.pending = None
+
+    def publish(self, copies):
+        for state, name, value, host in copies:
+            state[name] = host
+            self.paged.append((state, name, value.device, host))
 
     def evict(self):
         self.restore()
@@ -37,19 +70,33 @@ class OptimizerStatePager:
         if not copies:
             self.host = buffers
             return 0
-        # Keep the device allocations live until the DMA reads have completed.
-        try:
-            for _, _, value, host in copies:
-                host.copy_(value, non_blocking=True)
-        finally:
-            torch.musa.current_stream().synchronize()
-        for state, name, value, host in copies:
-            state[name] = host
-            self.paged.append((state, name, value.device, host))
+        if self.stream is None:
+            try:
+                for _, _, value, host in copies:
+                    host.copy_(value, non_blocking=True)
+            finally:
+                torch.musa.current_stream().synchronize()
+            self.publish(copies)
+        else:
+            self.stream.wait_stream(torch.musa.current_stream())
+            try:
+                with torch.musa.stream(self.stream):
+                    for _, _, value, host in copies:
+                        host.copy_(value, non_blocking=True)
+                    done = torch.musa.Event()
+                    done.record()
+            except BaseException:
+                self.stream.synchronize()
+                raise
+            self.pending = done, copies
+            self.launched += 1
         self.host = buffers
         return sum(host.numel() * host.element_size() for host in buffers.values())
 
     def restore(self):
+        if self.pending is not None:
+            self.fallback += 1
+            self.release()
         if not self.paged:
             return
         # Stage all allocations before publishing them so a failed restore leaves
@@ -78,6 +125,35 @@ def install(trainer, rank):
     if not fused:
         raise RuntimeError('Optimizer state paging requires a non-capturable TE FusedAdam shard')
     pager = OptimizerStatePager(fused)
+    from os import environ
+    if environ.get('QWEN_EARLY_EVICT') == '1':
+        import atexit
+        from megatron.core import parallel_state
+        from megatron.core.pipeline_parallel import schedules
+        if (parallel_state.get_pipeline_model_parallel_world_size() != 2
+                or parallel_state.get_virtual_pipeline_model_parallel_world_size() is not None):
+            raise RuntimeError('Early eviction expects non-interleaved PP2')
+        if parallel_state.get_pipeline_model_parallel_rank() == 0:
+            pager.stream = torch.musa.Stream()
+            original_forward = schedules.forward_step
+
+            @wraps(original_forward)
+            def forward_step(*args, **kwargs):
+                result = original_forward(*args, **kwargs)
+                if pager.pending is not None:
+                    pager.release()
+                return result
+
+            schedules.forward_step = forward_step
+
+        def report():
+            print(
+                f'QWEN_EARLY_EVICT rank={rank} started={pager.launched} joined={pager.joined} '
+                f'ready={pager.ready} fallback={pager.fallback} verified={pager.verified} '
+                f'pending={int(pager.pending is not None)} wait={pager.wait:.6f}',
+                flush=True)
+
+        atexit.register(report)
     original_train = trainer.train_step
     original_update = optimizer.step
     reported_bytes = None
