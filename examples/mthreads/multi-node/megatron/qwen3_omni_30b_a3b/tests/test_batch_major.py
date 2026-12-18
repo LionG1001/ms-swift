@@ -22,8 +22,11 @@ class LayoutTest(unittest.TestCase):
             q = data(h)
             grad = data(h).transpose(0, 1).contiguous().transpose(0, 1)
             out = torch.empty_like(q.transpose(0, 1).contiguous()).transpose(0, 1)
-            for back, value in [(False, q), (True, grad)]:
-                target = torch.empty(q.shape, dtype=q.dtype) if back else out
+            packed = torch.empty((2, h, 9, 128), dtype=q.dtype).permute(2, 0, 1, 3)
+            packed_grad = grad.permute(1, 2, 0, 3).contiguous().permute(2, 0, 1, 3)
+            for back, value, bhsd in [(False, q, False), (True, grad, False), (False, q, True),
+                                      (True, packed_grad, False)]:
+                target = torch.empty(q.shape, dtype=q.dtype) if back else (packed if bhsd else out)
                 tile, heads = (4, 8) if h == 32 else (8, 4)
                 _rotate_grouped_heads[((18 + tile - 1) // tile, h // heads)](
                     value,
@@ -40,6 +43,7 @@ class LayoutTest(unittest.TestCase):
                     back,
                     True,
                     not back,
+                    bhsd,
                     num_warps=8,
                     enable_fp_fusion=False)
                 ref = rotate_pairs(value, c, s, 2048, backward=back)
