@@ -1,10 +1,11 @@
 """Exercise the physical view hooks on CPU and check the row contract."""
 import importlib.util
+import os
 import sys
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 source = Path(__file__).resolve().parents[1] / 'scripts/qwen_physical_ep.py'
 spec = importlib.util.spec_from_file_location('qwen_physical_ep', source)
@@ -15,6 +16,12 @@ spec.loader.exec_module(physical)
 class PhysicalTests(unittest.TestCase):
 
     def test_view_is_pinned_per_layer(self):
+        self.check_order('te')
+
+    def test_mate_requires_physical_context_and_falls_back_in_logical_order(self):
+        self.check_order('mate')
+
+    def check_order(self, backend):
 
         bf16 = object()
         seen = []
@@ -56,14 +63,18 @@ class PhysicalTests(unittest.TestCase):
             return [v.offset for v in values] == list(range(32))
 
         module = SimpleNamespace(GroupedLinear=Projection, general_grouped_gemm=gemm)
+        dispatch = Mock(return_value=False)
         modules = {
+            'transformer_engine.pytorch.cpp_extensions':
+            SimpleNamespace(gemm=SimpleNamespace(_empty_tensor=lambda: None)),
             'torch': SimpleNamespace(bfloat16=bf16),
             'megatron.core.transformer.moe.moe_layer': SimpleNamespace(MoELayer=Layer),
             'transformer_engine.pytorch.module': SimpleNamespace(grouped_linear=module),
-            'qwen_mate_wgrad': SimpleNamespace(_adjacent=adjacent),
+            'qwen_mate_wgrad': SimpleNamespace(_adjacent=adjacent, project_forward=dispatch),
         }
         with patch.dict(sys.modules, modules), patch.object(physical.atexit, 'register'):
-            physical.install()
+            with patch.dict(os.environ, QWEN_EXPERT_FORWARD=backend):
+                physical.install()
         layer = Layer()
         for _ in range(2):
             for values, proj in zip(layer.forward(), vars(layer.experts).values(), strict=True):
@@ -88,6 +99,16 @@ class PhysicalTests(unittest.TestCase):
             proj.forward(inputs, dest, rows, use_bias=True)
         module.general_grouped_gemm(proj.params, inputs, [dest])
         self.assertEqual(seen.pop()[:3], (inputs[::-1], inputs, [dest]))
+        if backend == 'mate':
+            dispatch.assert_called_once()
+            dispatch.return_value = True
+            out, bias, gelu = proj.forward(inputs, dest, rows)
+            self.assertEqual(out, [dest])
+            self.assertEqual(bias + gelu, [None] * 64)
+            self.assertEqual(dispatch.call_count, 2)
+            self.assertFalse(seen)
+        else:
+            dispatch.assert_not_called()
         for attr in ('warmup', 'shape', 'layout', 'fp8', 'bias', 'dtype'):
             other = Layer()
             if attr == 'warmup':

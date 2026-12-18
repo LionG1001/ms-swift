@@ -18,6 +18,11 @@ def install():
     gemm = grouped_linear.general_grouped_gemm
     physical = ContextVar('physical_projection', default=False)
 
+    use_mate = os.environ.get('QWEN_EXPERT_FORWARD', 'te') == 'mate'
+    if use_mate:
+        from qwen_mate_wgrad import project_forward
+        from transformer_engine.pytorch.cpp_extensions import gemm as te_gemm
+
     counts = Counter()
     original = MoELayer.forward
     get_weights = GroupedLinear._get_weight_tensors
@@ -76,6 +81,11 @@ def install():
         if (not options.get('single_output') or options.get('use_bias') or any(q is not None for q in quantizers)
                 or dtype != torch.bfloat16 or len(rows) != 32):
             raise RuntimeError('Physical expert layout requires the BF16 bias-free grouped forward')
+        # Select the experimental backend only after checking the physical layout.
+        # A rejected MATE call still goes through the logical-order TE adapter.
+        if use_mate and project_forward(weights, inputs, out, args, options, counts):
+            empty = te_gemm._empty_tensor()
+            return out, [empty] * 32, [empty] * 32
         dest = list(out[0].split(rows))[::-1]
         options.update(single_output=False, m_splits=rows[::-1])
         _, bias, gelu = gemm(weights[::-1], inputs[::-1], dest, quantizers, dtype, **options)

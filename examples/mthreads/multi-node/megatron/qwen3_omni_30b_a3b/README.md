@@ -51,3 +51,5 @@ python -B -m unittest discover -s tests -v
 The hostfile launcher enables [EP4 peer exchange](docs/ep-fanout.md) with two samples per microbatch, compact permutation and local packets. Use `QWEN_EP_FANOUT=0` on hosts without full peer access.
 
 EP4 peer exchange uses [contiguous expert weight views](docs/physical-ep.md) for eligible BF16 projections.
+
+The default expert forward uses TE in logical order. See [MATE expert projections](docs/mate-forward.md) for an experimental BF16 backend and its numerical differences.
