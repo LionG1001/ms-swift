@@ -108,7 +108,7 @@ class Fanout:
         request = os.environ.get('QWEN_SELF_ROWS') == '1'
         skip_empty = os.environ.get('QWEN_SKIP_EMPTY_FOLD') == '1' and self.order is not None
         pushed = bool(self.lib.pushed_layout())
-        expected_push = os.environ.get('QWEN_PUSH_ROWS') == '1'
+        expected_push = getattr(self, 'rows', 16384) == 16384 and os.environ.get('QWEN_PUSH_ROWS') == '1'
         dist.all_gather_object(
             peers, (device, token.raw, request, skip_empty, pushed, expected_push), group=self.control)
         self.push_rows = _push_enabled(peers, pushed)

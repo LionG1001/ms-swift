@@ -15,6 +15,8 @@ Enter one reachable training address per line, rank 0 first. The launcher also a
 
 **Prepared training Pods.** Run the command inside either of two eight-GPU training-suite Pods. Mount the example, model and fixture at the same paths on both Pods. The launcher uses Open MPI 5 and passwordless SSH with registered host keys to start one torchrun supervisor per Pod. Configure the SSH port (`POD_SSH_PORT`, default 22) in [configs/hosts.sh](configs/hosts.sh) and the bootstrap interface (`MCCL_SOCKET_IFNAME`) in [configs/recipe.sh](configs/recipe.sh). The default Pod workspace is the shared example directory. Place the model at `models/Qwen3-Omni-30B-A3B-Instruct` and the prepared fixture at `fixtures/qwen`, or set `MODEL_DIR` and `DATA_DIR`. The image or `AUDIO_DEPS_DIR` must provide the audio dependencies.
 
+[Direct prefix publication for EP4](docs/push-rows.md) optionally sends part of each input to peers while publishing relay stripes. It is disabled by default.
+
 **Docker hosts.** From a host controller, the same command uses SSH and the pinned Docker image. Configure `WORK`, the input paths and SSH user in [configs/hosts.sh](configs/hosts.sh). When launching from a local checkout, set `REMOTE_PACKAGE_DIR` to the shared copy of the example on the workers. To prepare a fixture on a Docker host, run `bash prepare_fixture.sh` with an optional 16 kHz mono PCM16 WAV. Kubernetes selects the Pod launcher automatically. Set `LAUNCH_BACKEND=pod` or `docker` to select it explicitly.
 
 **Pipeline communication.** The pinned training-suite image runs ms-swift's default batched P2P inside each training process. It uses the WORLD process group with the opposite pipeline rank as the peer. Allow access to RDMA devices on both nodes. MCCL selects the RoCE interfaces automatically. Set `MCCL_SOCKET_IFNAME` to a reachable bootstrap interface. The launcher reserves only the rendezvous port. Dataset caches use a local temporary directory on each node, so the shared volume does not need to support dataset locks.
@@ -41,5 +43,3 @@ python -B -m unittest discover -s tests -v
 [EP4 row restoration and reduction](docs/ep-fold.md) automatically calibrates the BF16 reduction order when peer exchange starts.
 
 The hostfile launcher enables [EP4 peer exchange](docs/ep-fanout.md) with two samples per microbatch, compact permutation and local packets. Use `QWEN_EP_FANOUT=0` on hosts without full peer access.
-
-[Direct prefix publication for EP4](docs/push-rows.md) optionally sends part of each input to peers while publishing relay stripes. It is disabled by default.

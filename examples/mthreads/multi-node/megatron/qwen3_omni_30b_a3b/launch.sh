@@ -12,6 +12,10 @@ if [[ "$PROFILE" == 1 ]]; then
     [[ "$S5000_PROFILE_STEP" =~ ^[1-9][0-9]*$ ]] && (( S5000_PROFILE_STEP <= STEPS ))
 fi
 
+if [[ "$QWEN_PUSH_ROWS" != 0 && ( "$QWEN_PUSH_ROWS" != 1 || "$QWEN_SELF_ROWS" != 1 || "$QWEN_EP_FANOUT" != 1 ) ]]; then
+    echo 'QWEN_PUSH_ROWS requires EP4 peer exchange and local input reads' >&2
+    exit 2
+fi
 root="${QWEN_ROOT:-/repro}"
 run="$root/trials/$TRIAL"
 export MODEL="${MODEL_DIR:-$root/models/Qwen3-Omni-30B-A3B-Instruct}"
@@ -62,10 +66,6 @@ export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
 export TMPDIR="$(mktemp -d /tmp/omni-sft.XXXXXXXX)"
 export HF_HOME="$TMPDIR/hf"
 export MODELSCOPE_CACHE="$HF_HOME/modelscope"
-if [[ "$QWEN_PUSH_ROWS" != 0 && ( "$QWEN_PUSH_ROWS" != 1 || "$QWEN_SELF_ROWS" != 1 || "$QWEN_EP_FANOUT" != 1 ) ]]; then
-    echo 'QWEN_PUSH_ROWS requires EP4 peer exchange and local input reads' >&2
-    exit 2
-fi
 if [[ "$QWEN_EP_FANOUT" == 1 ]]; then
     if [[ "$MICRO_BATCH" != 2 || "$QWEN_COMPACT_PERMUTATION" != 1 || "$QWEN_LOCAL_ROUTE_PACKETS" != 1 ]]; then
         echo 'QWEN_EP_FANOUT requires MBS 2 with compact permutation and local route packets' >&2
