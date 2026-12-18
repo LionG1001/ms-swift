@@ -1,4 +1,5 @@
 """Compact the local 32-expert TE row map while preserving expert-column order."""
+import os
 import torch
 import transformer_engine_torch as tex
 import triton
@@ -49,11 +50,24 @@ def _unpack_grad(mask, compact, dense, tokens, TILE: tl.constexpr):
     tl.store(dense + pos, values, valid)
 
 
+@triton.jit
+def _tile_counts(mask, totals, tokens, blocks, size: tl.constexpr, reverse: tl.constexpr):
+    tile = tl.program_id(0)
+    row = tile * size + tl.arange(0, size)
+    col = tl.arange(0, 32)
+    value = tl.load(mask + row[:, None] * 32 + col[None, :], row[:, None] < tokens, 0)
+    dest = 31 - col if reverse else col
+    tl.store(totals + dest * blocks + tile, tl.sum(value.to(tl.float32), 0).to(tl.int32))
+
+
 def block_counts(mask, reverse=False):
     tokens = mask.shape[0]
     blocks = triton.cdiv(tokens, 64)
     counts = torch.empty((32, blocks), device=mask.device, dtype=torch.int32)
-    _block_counts[(blocks, 32)](mask, counts, tokens, blocks, 64, reverse)
+    if os.environ.get('QWEN_COUNTS_FIRST') == '1':
+        _tile_counts[(blocks, )](mask, counts, tokens, blocks, 64, reverse)
+    else:
+        _block_counts[(blocks, 32)](mask, counts, tokens, blocks, 64, reverse)
     return counts
 
 
