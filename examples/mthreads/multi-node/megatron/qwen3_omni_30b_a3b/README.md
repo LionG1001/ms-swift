@@ -43,6 +43,8 @@ The launcher prints the control and training directories. The trial contains the
 
 [Q/K 归一化反向](docs/flat-qk.md) 在形状和数据类型匹配时自动将梯度写入分组投影布局。
 
+[Audio chunk packing](docs/audio-boundaries.md) copies each utterance once and caches only length-dependent indices. This experiment is disabled by default.
+
 ## Local checks
 
 ```bash
