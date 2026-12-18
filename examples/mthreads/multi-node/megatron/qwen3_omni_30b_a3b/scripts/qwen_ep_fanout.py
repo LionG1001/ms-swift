@@ -6,6 +6,14 @@ import torch
 from torch import distributed as dist
 
 
+def _use_local_rows(peers):
+    # Both EP groups write into the opposite group's relay segments. The
+    # direct/relay boundary has to match across all eight devices.
+    if [p[0] for p in peers] != list(range(8)):
+        raise RuntimeError('Inconsistent local MUSA device ordering')
+    return all(p[2] for p in peers)
+
+
 def _library(path):
     lib = C.CDLL(path)
     ptr, integer = C.c_void_p, C.c_int
@@ -16,6 +24,8 @@ def _library(path):
         'connect_arena': (integer, [ptr, ptr]),
         'route_packets': (integer, [ptr, ptr, ptr, integer, ptr]),
         'publish': (integer, [ptr, ptr, ptr]),
+        'publish_local': (integer, [ptr, ptr, ptr]),
+        'consume_local': (integer, [ptr, ptr, ptr, ptr, ptr, integer, ptr, ptr, ptr, ptr]),
         'consume': (integer, [ptr, ptr, ptr, ptr, ptr, integer, ptr]),
         'fold_rows': (integer, [ptr, ptr, ptr, ptr, ptr, ptr, ptr, integer, ptr]),
         'read_timeout': (integer, [ptr, C.POINTER(C.c_uint)]),
@@ -86,9 +96,12 @@ class Fanout:
         token = C.create_string_buffer(self.lib.handle_size())
         self.check(self.lib.create_arena(C.byref(self.handle), device, 1, token))
         peers = [None] * 8
-        dist.all_gather_object(peers, (device, token.raw), group=self.control)
-        if [p[0] for p in peers] != list(range(8)):
-            raise RuntimeError('Inconsistent local MUSA device ordering')
+        request = os.environ.get('QWEN_SELF_ROWS') == '1'
+        dist.all_gather_object(peers, (device, token.raw, request), group=self.control)
+        self.local_rows = _use_local_rows(peers)
+        self.local_input = None
+        self.local_checks = [0, 0]
+        print(f'QWEN_SELF_ROWS rank={self.rank} active={self.local_rows}', flush=True)
         self.check(self.lib.connect_arena(self.handle, b''.join(p[1] for p in peers)))
         self.done = torch.musa.Event()
         self.last_stream = None
@@ -171,7 +184,14 @@ class Fanout:
             raise RuntimeError('Unexpected EP4 publish state or buffer')
         if self.last_stream is not None and stream.musa_stream != self.last_stream:
             stream.wait_event(self.done)
-        self.check(self.lib.publish(self.handle, x.data_ptr(), stream.musa_stream))
+        # A contiguous backward input may be a temporary. Keep the source
+        # alive until the consumer has been submitted on the same stream.
+        if self.local_rows:
+            version = x._version
+            self.check(self.lib.publish_local(self.handle, x.data_ptr(), stream.musa_stream))
+            self.local_input = (x, version)
+        else:
+            self.check(self.lib.publish(self.handle, x.data_ptr(), stream.musa_stream))
         x.record_stream(stream)
         self.writer = stream.musa_stream
 
@@ -187,15 +207,38 @@ class Fanout:
                     or not probs.is_contiguous()):
                 raise ValueError('Invalid compact EP4 probabilities')
             weights = probs.new_empty(rows)
-        self.check(
-            self.lib.consume(self.handle, index.data_ptr(), None if probs is None else probs.data_ptr(),
-                             output.data_ptr(), None if weights is None else weights.data_ptr(), rows,
-                             stream.musa_stream))
+        args = (self.handle, index.data_ptr(), None if probs is None else probs.data_ptr(), output.data_ptr(),
+                None if weights is None else weights.data_ptr(), rows, stream.musa_stream)
+        if self.local_rows:
+            self._consume_local(args, output, weights)
+        else:
+            self.check(self.lib.consume(*args))
         self.done.record(stream)
         self.last_stream = stream.musa_stream
         self.writer = None
         self.calls[int(probs is None)] += 1
         return output, weights
+
+    def _consume_local(self, args, output, weights):
+        source, version = self.local_input
+        if source._version != version:
+            raise RuntimeError('EP4 input changed before scatter')
+        direction = int(weights is None)
+        verify = output.numel() > 0 and self.local_checks[direction] < 4
+        ref = torch.empty_like(output) if verify else None
+        ref_p = torch.empty_like(weights) if verify and weights is not None else None
+        self.check(
+            self.lib.consume_local(*args, source.data_ptr(),
+                                   ref.data_ptr() if verify else None,
+                                   ref_p.data_ptr() if ref_p is not None else None))
+        self.local_input = None
+        if verify:
+            if not torch.equal(output.view(torch.int16), ref.view(torch.int16)):
+                raise RuntimeError('EP4 local row output mismatch')
+            if ref_p is not None and not torch.equal(weights.view(torch.int16), ref_p.view(torch.int16)):
+                raise RuntimeError('EP4 local row weight mismatch')
+            self.check_completion()
+            self.local_checks[direction] += 1
 
     def fold(self, index, x, dp=None):
         stream = torch.musa.current_stream(self.device)
@@ -232,6 +275,10 @@ class Fanout:
         if self.order is not None:
             print(
                 f'QWEN_EP_FOLD rank={self.rank} forward={self.fold_calls[0]} backward={self.fold_calls[1]}', flush=True)
+        if self.local_rows:
+            if self.local_input is not None:
+                raise RuntimeError('Unconsumed EP4 rows')
+            print(f'QWEN_SELF_ROWS rank={self.rank} calls={self.calls} checks={self.local_checks}', flush=True)
         if any(self.packet_calls):
             print(f'QWEN_ROUTE_IPC rank={self.rank} calls={self.packet_calls} checks={self.packet_checks}', flush=True)
         del self.dispatcher._qwen_fanout
