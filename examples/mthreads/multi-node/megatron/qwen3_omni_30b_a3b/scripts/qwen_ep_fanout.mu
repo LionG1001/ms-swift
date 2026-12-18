@@ -104,7 +104,7 @@ __global__ void scatter(Remote p, int first, int lane, const int64_t* index, con
 
 // Source and destination each own a different phase of the exchange.
 // Within a phase all ranks use the same stripe assignment.
-constexpr int push = 6, relay = 6, bands = 16, stripe_rows = rows / bands / width;
+constexpr int relay = 6, bands = 16, stripe_rows = rows / bands / width;
 constexpr int relay_rows = relay * stripe_rows;
 constexpr int extra = width * rows + width * (width - 1) * relay_rows;
 
@@ -112,7 +112,21 @@ struct alignas(16) Pack {
     __mt_bfloat162_raw pair[4];
 };
 
+// During a fold, the direct publication region is idle and belongs exclusively
+// to this EP4. The first 64 KiB hold one presence byte per source and row.
+// Publish all flags, including zeros, before signaling readiness.
+static_assert(width * rows <= local_rows * cols * sizeof(uint4));
+static_assert(rows % 256 == 0);
+__global__ void mark_present(Remote p, int rank, const int64_t* index) {
+    int lane = rank % width, dst = blockIdx.y;
+    auto* valid = reinterpret_cast<uint8_t*>(p.box[rank - lane + dst]) + lane * rows;
+    int row = blockIdx.x * blockDim.x + threadIdx.x;
+    valid[row] = index[(dst * rows + row) * slots] >= 0;
+}
+
+template <bool sparse>
 __device__ inline uint4* address(const Remote& p, int first, int src, int dst, int row) {
+    constexpr int push = sparse ? 5 : 6;
     int band = row % bands;
     if (src == dst || band < push) return p.box[first + dst] + (src * rows + row) * cols;
     if (band >= push + relay) return p.box[first + src] + (dst * rows + row) * cols;
@@ -123,6 +137,7 @@ __device__ inline uint4* address(const Remote& p, int first, int src, int dst, i
     return p.box[width - first + via] + (width * rows + offset) * cols;
 }
 
+template <bool sparse>
 __global__ void collect(Remote p, int rank, const int64_t* index, const uint4* input, const uint16_t* dp,
                         uint16_t* packed) {
     int lane = rank % width, first = rank - lane;
@@ -131,9 +146,12 @@ __global__ void collect(Remote p, int rank, const int64_t* index, const uint4* i
         int row = pos / width;
         int token = dest * rows + row;
         const auto* map = index + slots * token;
-        auto* slot = address(p, first, lane, dest, row);
-        // Match TE's local FP32 accumulation in expert order, including an
-        // explicit zero write for tokens with no matching local expert.
+        if (sparse && map[0] < 0) {
+            if (dp && threadIdx.x < slots) packed[token * slots + threadIdx.x] = 0;
+            continue;
+        }
+        auto* slot = address<sparse>(p, first, lane, dest, row);
+        // Match TE's local FP32 accumulation in expert order.
         float2 acc[4] = {};
 #pragma unroll
         for (int j = 0; j < slots; ++j) {
@@ -159,7 +177,8 @@ __global__ void collect(Remote p, int rank, const int64_t* index, const uint4* i
     }
 }
 
-__global__ void final_sum(Remote p, int rank, const uint8_t* order, uint4* y) {
+template <bool sparse>
+__global__ void final_sum(Remote p, int rank, const uint8_t* order, uint4* y, const uint8_t* valid) {
     int dest = rank % width, first = rank - dest;
     for (int row = blockIdx.x; row < rows; row += gridDim.x) {
         int mask = order[row];
@@ -167,7 +186,12 @@ __global__ void final_sum(Remote p, int rank, const uint8_t* order, uint4* y) {
 #pragma unroll
         for (int k = 0; k < 4; ++k) {
             int src = (mask >> (2 * k)) & 3;
-            data[k] = __builtin_bit_cast(Pack, address(p, first, src, dest, row)[threadIdx.x]);
+            // A missing source contributes positive zero at its original position.
+            // Keep all three rounded BF16 additions, even on completely empty rows.
+            uint4 value = {};
+            if (!sparse || valid[src * rows + row])
+                value = address<sparse>(p, first, src, dest, row)[threadIdx.x];
+            data[k] = __builtin_bit_cast(Pack, value);
         }
         Pack result{};
 #pragma unroll
@@ -274,7 +298,8 @@ extern "C" int consume_local(State* s, const int64_t* idx, const uint16_t* probs
                              musaStream_t stream, const uint4* input, uint4* ref, uint16_t* ref_p) {
     return consume_impl<local_rows, true>(s, idx, probs, y, out, n, stream, input, ref, ref_p);
 }
-extern "C" int fold_rows(State* s, const int64_t* idx, const uint4* x, const uint16_t* dp, uint16_t* packed,
+template <bool sparse>
+static int fold_impl(State* s, const int64_t* idx, const uint4* x, const uint16_t* dp, uint16_t* packed,
                          const uint8_t* order, uint4* y, int n, musaStream_t stream) {
     if (s->capacity != rows + extra || !order || !idx || !y || n < 0 || n > rows * width * slots ||
         (n && (!x || uintptr_t(x) % 16)) || (dp && !packed) || s->epoch == UINT32_MAX)
@@ -283,14 +308,27 @@ extern "C" int fold_rows(State* s, const int64_t* idx, const uint4* x, const uin
     for (auto& ptr : p.box) ptr += rows * cols;
     if (s->epoch) wait_group<<<1, 1, 0, stream>>>(p, s->rank, s->epoch, false);
     ++s->epoch;
-    collect<<<480, cols, 0, stream>>>(p, s->rank, idx, x, dp, packed);
+    if (sparse) {
+        mark_present<<<dim3(rows / 256, width), 256, 0, stream>>>(s->peers, s->rank, idx);
+        TRY(musaGetLastError());
+    }
+    collect<sparse><<<480, cols, 0, stream>>>(p, s->rank, idx, x, dp, packed);
     TRY(musaGetLastError());
     signal<<<1, 1, 0, stream>>>(&p.flags[s->rank]->ready, s->epoch);
     wait_group<<<1, 1, 0, stream>>>(p, s->rank, s->epoch, true);
-    final_sum<<<480, cols, 0, stream>>>(p, s->rank, order, y);
+    const auto* valid = reinterpret_cast<const uint8_t*>(s->peers.box[s->rank]);
+    final_sum<sparse><<<480, cols, 0, stream>>>(p, s->rank, order, y, valid);
     TRY(musaGetLastError());
     signal<<<1, 1, 0, stream>>>(&p.flags[s->rank]->consumed, s->epoch);
     return musaGetLastError();
+}
+extern "C" int fold_rows(State* s, const int64_t* idx, const uint4* x, const uint16_t* dp, uint16_t* packed,
+                         const uint8_t* order, uint4* y, int n, musaStream_t stream) {
+    return fold_impl<false>(s, idx, x, dp, packed, order, y, n, stream);
+}
+extern "C" int fold_nonempty(State* s, const int64_t* idx, const uint4* x, const uint16_t* dp, uint16_t* packed,
+                         const uint8_t* order, uint4* y, int n, musaStream_t stream) {
+    return fold_impl<true>(s, idx, x, dp, packed, order, y, n, stream);
 }
 extern "C" int read_timeout(State* s, unsigned* epoch) {
     return musaMemcpy(epoch, &s->peers.flags[s->rank]->timeout, sizeof(*epoch), musaMemcpyDeviceToHost);
