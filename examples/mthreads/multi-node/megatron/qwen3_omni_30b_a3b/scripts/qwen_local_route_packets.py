@@ -112,7 +112,7 @@ class LocalRoutes(torch.autograd.Function):
         return None, restore_grad(own_packets, selected), None, None
 
 
-def install(cls, gather):
+def install(cls, gather, *, keep_splits=False):
     original = cls.token_dispatch
     streams = {}
     reported = False
@@ -171,6 +171,12 @@ def install(cls, gather):
                 totals = local_map.sum(dim=0)
             host = torch.empty_like(totals, device='cpu', pin_memory=True)
             host.copy_(totals, non_blocking=True)
+            # At most 4 * 65,536 tokens per local expert. Keep the CPU counts in
+            # their original dtype and include the INT32 cast in the same event.
+            if keep_splits:
+                if getattr(self, '_qwen_physical', False):
+                    totals = totals.flip([0])
+                self._qwen_local_splits = totals.to(torch.int32)
             ready = aux.record_event()
             if early and not first:
                 arena.prepare_mapping(local_map, local_probs, counts, reverse)
