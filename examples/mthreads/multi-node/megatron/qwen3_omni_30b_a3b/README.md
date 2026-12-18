@@ -39,6 +39,8 @@ The launcher prints the control and training directories. The trial contains the
 
 [Q/K 归一化反向](docs/flat-qk.md) 在形状和数据类型匹配时自动将梯度写入分组投影布局。
 
+[Audio chunk packing](docs/audio-boundaries.md) copies each utterance once and caches only length-dependent indices. This experiment is disabled by default.
+
 ## Local checks
 
 ```bash
@@ -47,5 +49,3 @@ python -B -m unittest discover -s tests -v
 ```
 
 The hostfile launcher enables [EP4 peer exchange](docs/ep-fanout.md) with two samples per microbatch, compact permutation and local packets. Use `QWEN_EP_FANOUT=0` on hosts without full peer access.
-
-[Audio chunk packing](docs/audio-boundaries.md) copies each utterance once and caches only length-dependent indices. This experiment is disabled by default.
