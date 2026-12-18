@@ -160,15 +160,18 @@ def install(cls, gather):
                 from qwen_compact_permutation import block_counts
 
                 local_probs.record_stream(aux)
-                counts = block_counts(local_map)
+                reverse = getattr(self, '_qwen_physical', False)
+                counts = block_counts(local_map, reverse)
                 totals = counts.sum(dim=1)
+                if reverse:
+                    totals = totals.flip([0])
             else:
                 totals = local_map.sum(dim=0)
             host = torch.empty_like(totals, device='cpu', pin_memory=True)
             host.copy_(totals, non_blocking=True)
             ready = aux.record_event()
             if early:
-                arena.prepare_mapping(local_map, local_probs, counts)
+                arena.prepare_mapping(local_map, local_probs, counts, reverse)
         self._qwen_local_packet = (local_map, host, ready)
         if publish and not early:
             gathered = hidden.contiguous()

@@ -7,23 +7,27 @@ from transformer_engine.pytorch.constants import TE_DType
 
 
 @triton.jit
-def _block_counts(mask, counts, tokens, blocks, TILE: tl.constexpr):
+def _block_counts(mask, counts, tokens, blocks, TILE: tl.constexpr, REVERSE: tl.constexpr):
     block = tl.program_id(0)
     rows = block * TILE + tl.arange(0, TILE)
     expert = tl.program_id(1)
     selected = tl.load(mask + rows * 32 + expert, rows < tokens, 0)
+    if REVERSE:
+        expert = 31 - expert
     tl.store(counts + expert * blocks + block, tl.sum(selected.to(tl.int32), 0))
 
 
 @triton.jit
-def _compact(mask, probabilities, offsets, mapping, packed_probs, tokens, blocks, TILE: tl.constexpr):
+def _compact(mask, probabilities, offsets, mapping, packed_probs, tokens, blocks, TILE: tl.constexpr,
+             REVERSE: tl.constexpr):
     block = tl.program_id(0)
     rows = block * TILE + tl.arange(0, TILE)
     experts = tl.arange(0, 32)
     pos = rows[:, None] * 32 + experts[None, :]
     selected = tl.load(mask + pos, rows[:, None] < tokens, 0)
     flags = selected.to(tl.int32)
-    prior = experts * blocks + block - 1
+    physical = 31 - experts if REVERSE else experts
+    prior = physical * blocks + block - 1
     first = tl.load(offsets + prior, prior >= 0, 0)
     destination = first[None, :] + tl.cumsum(flags, 0) - 1
     slot = tl.cumsum(flags, 1) - 1
@@ -45,24 +49,24 @@ def _unpack_grad(mask, compact, dense, tokens, TILE: tl.constexpr):
     tl.store(dense + pos, values, valid)
 
 
-def block_counts(mask):
+def block_counts(mask, reverse=False):
     tokens = mask.shape[0]
     blocks = triton.cdiv(tokens, 64)
     counts = torch.empty((32, blocks), device=mask.device, dtype=torch.int32)
-    _block_counts[(blocks, 32)](mask, counts, tokens, blocks, 64)
+    _block_counts[(blocks, 32)](mask, counts, tokens, blocks, 64, reverse)
     return counts
 
 
-def build_mapping(mask, probs, *, counts=None):
+def build_mapping(mask, probs, reverse=False, *, counts=None):
     tokens = mask.shape[0]
     tile = 64
     blocks = triton.cdiv(tokens, tile)
     if counts is None:
-        counts = block_counts(mask)
+        counts = block_counts(mask, reverse)
     prefix = torch.cumsum(counts.flatten(), dim=0, dtype=torch.int32)
     mapping = torch.full((tokens, 8), -1, device=mask.device, dtype=torch.int64)
     packed_probs = torch.empty((tokens, 8), device=mask.device, dtype=probs.dtype)
-    _compact[(blocks, )](mask, probs, prefix, mapping, packed_probs, tokens, blocks, tile)
+    _compact[(blocks, )](mask, probs, prefix, mapping, packed_probs, tokens, blocks, tile, reverse)
     return mapping, packed_probs
 
 
