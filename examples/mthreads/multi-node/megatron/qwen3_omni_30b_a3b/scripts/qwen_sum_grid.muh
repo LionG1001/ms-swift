@@ -1,0 +1,58 @@
+__global__ void prefetch_sum(Remote p, int rank, const uint8_t* order, uint4* y, const uint8_t* valid, const uint4* grad = nullptr) {
+    constexpr bool sparse=true,join=true;
+    int dest = rank % width, first = rank - dest;
+    for (int q=blockIdx.x;q<rows;q+=gridDim.x){
+        int row=q;
+        uint8_t present[4]{};
+        {
+#pragma unroll
+            for(int k=0;k<4;++k)present[k]=valid[((order[row]>>(2*k))&3)*rows+row];
+        }
+        int mask = order[row];
+        Pack extra_grad;
+        extra_grad = __builtin_bit_cast(Pack, grad[row * cols + threadIdx.x]);
+        Pack data[4];
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            int src = (mask >> (2 * k)) & 3;
+            // A missing source contributes positive zero at its original position.
+            // Keep all three rounded BF16 additions, even on completely empty rows.
+            uint4 value = {};
+            if (present[k])
+                value = address<sparse>(p, first, src, dest, row)[threadIdx.x];
+            data[k] = __builtin_bit_cast(Pack, value);
+        }
+        Pack result{};
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            __mt_bfloat162 value = data[0].pair[k];
+#pragma unroll
+            for (int j = 1; j < 4; ++j) value = __hadd2(value, __mt_bfloat162(data[j].pair[k]));
+            if constexpr (join) value = __hadd2(__mt_bfloat162(extra_grad.pair[k]), value);
+            result.pair[k] = static_cast<__mt_bfloat162_raw>(value);
+        }
+        y[row * cols + threadIdx.x] = __builtin_bit_cast(uint4, result);
+    }
+}
+
+extern "C" int set_sum_grid(State* s, int blocks) {
+    if (!s || s->pending || s->epoch || blocks<120 || blocks>960) return bad;
+    s->sum_blocks=blocks;
+    return 0;
+}
+extern "C" int finish_join(State* s, const uint8_t* order, const uint4* grad, uint4* y, musaStream_t stream) {
+    if (!order || !y || !grad || uintptr_t(grad) % 16 || !s->pending || s->pending != s->epoch) return bad;
+    Remote p = s->peers;
+    for (auto& ptr : p.box) ptr += rows * cols;
+    wait_group<<<1, 1, 0, stream>>>(p, s->rank, s->epoch, true);
+    const auto* valid = reinterpret_cast<const uint8_t*>(s->peers.box[s->rank]);
+    if (s->sum_blocks==480) {
+        final_sum<true,true><<<480, cols, 0, stream>>>(p, s->rank, order, y, valid, grad);
+    } else {
+        prefetch_sum<<<s->sum_blocks, cols, 0, stream>>>(p, s->rank, order, y, valid, grad);
+    }
+    TRY(musaGetLastError());
+    signal<<<1, 1, 0, stream>>>(&p.flags[s->rank]->consumed, s->epoch);
+    s->pending=0;
+    return musaGetLastError();
+}
