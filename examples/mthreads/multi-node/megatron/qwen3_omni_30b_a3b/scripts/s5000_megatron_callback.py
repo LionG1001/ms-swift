@@ -22,6 +22,7 @@ from flops_mbu import (DTYPE_BYTES, PEAK_BANDWIDTH_GBPS, PEAK_TFLOPS_DATASHEET, 
                        audio_weight_bytes, compulsory_bytes, forward_flops, llm_activation_bytes, llm_weight_bytes,
                        mbu_pct, mfu_pct)
 from pathlib import Path
+from qwen_runtime import VERIFY_WARMUP
 from typing import Any, Dict, List, Optional
 
 from swift.megatron.callbacks.base import MegatronCallback
@@ -211,7 +212,7 @@ class S5000MegatronCallback(MegatronCallback):
     def on_train_begin(self):
         # Make room for conv1 output, its reference and the following activation
         # before the first receive can be pending on another pipeline stage.
-        if os.environ.get('QWEN_FIRST_CONV_NHWC') == '1' and self.rank < 8:
+        if VERIFY_WARMUP and os.environ.get('QWEN_FIRST_CONV_NHWC') == '1' and self.rank < 8:
             tmp = torch.empty(2048 * 1024**2, device='musa', dtype=torch.uint8)  # noqa: F841
             del tmp
             print(f"QWEN_CONV_RESERVE rank={self.rank} bytes={2048 * 1024**2}", flush=True)

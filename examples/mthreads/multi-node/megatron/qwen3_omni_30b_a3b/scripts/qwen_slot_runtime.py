@@ -1,11 +1,11 @@
-"""Balance cyclic MATE dW work across the five residues of the stored expert index."""
+"""Balance cyclic MATE dW work across the physical MP residues of the stored expert index."""
 import os
 import torch
-from qwen_balance_plan import remap
-from qwen_slot_plan import plan
-
 import triton
 import triton.language as tl
+from qwen_balance_plan import remap
+from qwen_runtime import VERIFY_WARMUP, physical_mps
+from qwen_slot_plan import plan
 
 
 @triton.jit
@@ -60,7 +60,7 @@ def move(layer, slots, restore, check):
     for proj in (layer.experts.linear_fc1, layer.experts.linear_fc2):
         for grad in ([False, True] if restore else [False]):
             x = storage(proj, grad)
-            inplace(x, order, check)
+            inplace(x, order, VERIFY_WARMUP and check)
 
 
 def begin(state):
@@ -73,7 +73,7 @@ def begin(state):
             continue
         # Previous counts are by owner, accounting for this step's ownership exchange.
         rows = remap(hist, swaps)[state.lane][::-1]
-        order = plan(rows)
+        order = plan(rows, physical_mps(state.device))
         slots = Slots(order, state.device)
         move(layer, slots, False, state.step == 2 and state.slot_count == 0)
         dispatch._qwen_slots = slots

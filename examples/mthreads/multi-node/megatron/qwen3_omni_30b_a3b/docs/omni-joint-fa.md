@@ -1,6 +1,6 @@
 # Join causal attention backward with QK rotation and normalization
 
-Keep the native forward. Restrict backward to the checked BHSD layout, 60 MPs and a pinned MUBIN digest. Share state for GQA reduction, inverse rotation and QK gradients. The optional dO path requires the separate packing header.
+Keep the native forward. Restrict backward to the checked BHSD layout, 56 or 60 physical MPs and a pinned MUBIN digest. Share state for GQA reduction, inverse rotation and QK gradients. The optional dO path requires the separate packing header.
 
 ## Integration
 

@@ -1,10 +1,11 @@
 """Merge the ordinary MoE residual into the last BF16 store of the forward EP sum."""
-from contextvars import ContextVar
-from functools import wraps
 import atexit
 import os
 import torch
 from collections import Counter
+from contextvars import ContextVar
+from functools import wraps
+from qwen_runtime import VERIFY_WARMUP
 
 SHAPE = (8192, 2, 2048)
 current = ContextVar('qwen_fold_residual', default=None)
@@ -42,7 +43,7 @@ def install(cls):
 
 def forward(arena, x, index, dispatcher):
     state = current.get()
-    if state is None or not arena.skip_empty or arena.rows != 16384 or arena.fold_checks[0] < 4:
+    if state is None or not arena.skip_empty or arena.rows != 16384 or arena.fold_calls[0] < 4:
         return arena.fold(index, x)[0]
     residual = state['residual']
     if (dispatcher is not state['dispatcher'] or state['used'] or x.device != residual.device
@@ -51,7 +52,7 @@ def forward(arena, x, index, dispatcher):
             or index.shape != (65536, 8)):
         raise RuntimeError('Unsupported EP4 residual path')
     x = x.contiguous()
-    if counts['checked'] < 8:
+    if VERIFY_WARMUP and counts['checked'] < 8:
         state['ref'] = arena.fold(index, x)[0]
         arena.fold_calls[0] -= 1
     y = x.new_empty((16384, 2048))

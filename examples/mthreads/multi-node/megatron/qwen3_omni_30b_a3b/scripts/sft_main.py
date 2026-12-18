@@ -6,6 +6,7 @@ import os
 import signal
 import sys
 from functools import wraps
+from qwen_runtime import VERIFY_WARMUP
 
 
 def _configure_runtime():
@@ -175,7 +176,7 @@ def main():
     if os.environ.get('QWEN_PERMUTE_PREFIX') == '1':
         from qwen_te_permutation_prefix import enable_te_permutation_prefix
 
-        prefix_counts = enable_te_permutation_prefix(verify_first_call=True)
+        prefix_counts = enable_te_permutation_prefix(verify_first_call=VERIFY_WARMUP)
         if prefix_counts['unavailable']:
             raise RuntimeError('The MUSA Transformer Engine row-map ABI is unavailable')
         atexit.register(

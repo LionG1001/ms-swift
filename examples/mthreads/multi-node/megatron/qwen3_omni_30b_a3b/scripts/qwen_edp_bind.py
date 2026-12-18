@@ -1,10 +1,11 @@
 """Only wire the single local expert bucket in the verified BF16 PP2/EP4 schedule."""
 
-from contextlib import nullcontext
-from types import FunctionType, MethodType
 import torch
 import torch.distributed as dist
+from contextlib import nullcontext
 from qwen_edp2 import Pair
+from qwen_runtime import VERIFY_WARMUP
+from types import FunctionType, MethodType
 
 
 def verified_chunk(pair, x, reduce, group):
@@ -71,7 +72,7 @@ def install(optimizer, rank):
                 or x.dtype != torch.bfloat16 or y.dtype != x.dtype or not x.is_contiguous() or not y.is_contiguous()
                 or y.data_ptr() != x.data_ptr() + 2 * n * (pair.rank // 4)):
             raise RuntimeError('Unexpected EDP2 shard')
-        if not calls[reduce]:
+        if VERIFY_WARMUP and not calls[reduce]:
             checked[reduce] = verified_chunk(pair, x, reduce, comm)
             print(f'EDP2_LIVE rank={rank} reduce={int(reduce)} bytes={checked[reduce]}', flush=True)
         else:

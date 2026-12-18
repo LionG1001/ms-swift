@@ -1,8 +1,9 @@
 """Return small Adam state batches during only the final PP0 backward."""
 
 import time
-from functools import wraps
 import torch
+from functools import wraps
+from qwen_runtime import VERIFY_WARMUP
 
 
 class StagedReturn:
@@ -74,7 +75,7 @@ class StagedReturn:
         for (state, name, x, h), (target, key, dev, host) in zip(self.copies, self.pager.paged, strict=True):
             if state is not target or name != key or host is not h or state[name] is not h or x.device != dev:
                 raise RuntimeError('Paged Adam state changed during staged return')
-        if not self.joined:
+        if VERIFY_WARMUP and not self.joined:
             for _, _, x, h in self.copies:
                 expected = h.to(x.device, non_blocking=True)
                 if not torch.equal(expected.view(torch.int16), x.view(torch.int16)):

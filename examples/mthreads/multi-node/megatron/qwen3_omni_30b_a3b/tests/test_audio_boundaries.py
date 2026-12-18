@@ -5,6 +5,7 @@ import unittest
 from collections import Counter
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 from qwen_audio_boundaries import layout, pack, wrap_encoder  # noqa: E402
@@ -39,6 +40,7 @@ class AudioBoundaryTest(unittest.TestCase):
                 self.assertEqual(padded.stride(), expected.stride())
                 self.assertEqual(tuple(lengths.tolist()), chunks)
 
+    @patch('qwen_audio_boundaries.VERIFY_WARMUP', True)
     def test_new_audio_with_repeated_lengths(self):
         sizes = torch.tensor([101, 99])
         first = self.run(self.encoder, torch.zeros(4, 200), sizes)

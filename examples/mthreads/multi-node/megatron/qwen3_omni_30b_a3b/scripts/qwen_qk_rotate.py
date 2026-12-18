@@ -8,6 +8,7 @@ from contextvars import ContextVar
 from functools import wraps
 from qwen_flat_qk import _project_qkv, _qk_grad
 from qwen_mrope import _paired_results, coefficients, rotate_pairs
+from qwen_runtime import VERIFY_WARMUP
 
 
 @triton.jit
@@ -79,7 +80,7 @@ class PackedRotary(torch.autograd.Function):
         if torch.is_grad_enabled():
             raise RuntimeError('Fused QK requires first-order gradients')
         dx = q.new_empty((8192, 2, 5120))
-        check = _verified < 8
+        check = VERIFY_WARMUP and _verified < 8
         if check:
             ref = torch.empty_like(dx)
             ref.view(8192, 2, 4, 1280)[..., 1152:].copy_(dv)

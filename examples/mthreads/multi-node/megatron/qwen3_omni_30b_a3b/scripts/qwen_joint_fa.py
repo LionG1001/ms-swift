@@ -2,17 +2,18 @@
 Use only in the verified Omni attention subgraph with exactly one QKV consumer.
 """
 
-import os
 import atexit
-from functools import lru_cache
-from types import SimpleNamespace
 import ctypes as C
+import os
 import torch
 import triton
 import triton.language as tl
+from functools import lru_cache
+from qwen_flash_direct_bwd import _backward, _supported
 from qwen_mrope import _paired_results
 from qwen_qk_rotate import _fused_norm
-from qwen_flash_direct_bwd import _backward, _supported
+from qwen_runtime import VERIFY_WARMUP, physical_mps
+from types import SimpleNamespace
 
 taken = completed = verified = native = packed_calls = 0
 pack_do = os.environ.get('QWEN_DOT_PACK') == '1'
@@ -20,18 +21,13 @@ pack_do = os.environ.get('QWEN_DOT_PACK') == '1'
 
 @lru_cache(None)
 def runtime_for_device():
-    from mate.jit.mubin.gemm import gemm_api as gemm
-
-    if gemm.get_physical_num_mps(torch.device('musa', torch.musa.current_device())) != 60:
-        raise RuntimeError('Expected S5000 with 60 MPs')
-    from mate.jit.mubin.flash_attention_bwd.flash_attention_bwd_api import (
-        _get_flash_attention_bwd_mubin_runtime,
-        render_mubin_launcher,
-        get_mubin_launch_function,
-        get_asm_dtype_from_torch_dtype,
-    )
-    from pathlib import Path
+    mps = physical_mps(torch.device('musa', torch.musa.current_device()))
     import hashlib
+    from mate.jit.mubin.flash_attention_bwd.flash_attention_bwd_api import (_get_flash_attention_bwd_mubin_runtime,
+                                                                            get_asm_dtype_from_torch_dtype,
+                                                                            get_mubin_launch_function,
+                                                                            render_mubin_launcher)
+    from pathlib import Path
 
     runtime = _get_flash_attention_bwd_mubin_runtime()
     spec = runtime.get_asm_id(torch.bfloat16, True, 128, True, is_persistence=True)
@@ -91,7 +87,7 @@ def runtime_for_device():
         pack = C.CDLL(os.environ['QWEN_MATE_DELTA_LIB']).pack
         pack.argtypes = [C.c_void_p] * 5
         pack.restype = C.c_int
-    return launch, path, op, pack
+    return launch, path, op, pack, mps
 
 
 @triton.jit
@@ -239,7 +235,7 @@ def joint_grad(state, dy, source):
                                                                                 for t in (q, k, v, out, dy))):
         raise RuntimeError('Unexpected FA backward shape, strides or flags')
     global packed_calls
-    launch, path, op, pack = runtime_for_device()
+    launch, path, op, pack, mps = runtime_for_device()
     delta = torch.empty_like(lse)
     dq = torch.empty((2, 32, 8192, 128), device=q.device, dtype=torch.float32)
     dk, dv = [torch.empty_like(dq).transpose(1, 2) for _ in range(2)]
@@ -251,7 +247,7 @@ def joint_grad(state, dy, source):
             raise RuntimeError('Unexpected dO output strides')
         if pack(out.data_ptr(), dy.data_ptr(), delta.data_ptr(), packed_dy.data_ptr(), stream):
             raise RuntimeError('Failed to pack dO')
-        if verified < 3:
+        if VERIFY_WARMUP and verified < 3:
             ref_delta = torch.empty_like(delta)
             if op(out.data_ptr(), dy.data_ptr(), ref_delta.data_ptr(), dq.data_ptr(), stream, 0):
                 raise RuntimeError('Failed to prepare reference delta')
@@ -263,14 +259,14 @@ def joint_grad(state, dy, source):
     elif op(out.data_ptr(), dy.data_ptr(), delta.data_ptr(), dq.data_ptr(), stream, 0):
         raise RuntimeError('Failed to prepare causal FA gradient')
     dq.zero_()
-    launch(path, q, k, v, packed_dy, lse, delta, dq, dk, dv, state.softmax_scale, 60)
+    launch(path, q, k, v, packed_dy, lse, delta, dq, dk, dv, state.softmax_scale, mps)
     del packed_dy
     dest = q.new_empty((8192, 2, 5120))
     b = torch.empty_like(k)
     _reduce[(8192, )](dk, b, 1024, num_warps=4)
     _vpack[(8192, )](dv, dest, 1024, num_warps=4)
     result = finish(dq.transpose(1, 2), b, dest, factors, c, s, True)
-    if verified < 3:
+    if VERIFY_WARMUP and verified < 3:
         from flash_attn.backends.musa import _resolve_extension_op
 
         # Check the exact same MUBIN output before testing independent FA launches.

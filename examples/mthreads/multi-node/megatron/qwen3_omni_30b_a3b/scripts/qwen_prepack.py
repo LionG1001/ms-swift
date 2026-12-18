@@ -5,6 +5,7 @@ import torch
 import triton
 import triton.language as tl
 from qwen_flat_qk import _normalize
+from qwen_runtime import VERIFY_WARMUP
 
 
 @triton.jit
@@ -54,7 +55,7 @@ def run(x, wq, wk, eps, reference):
     global _seen, _checked
     values, saved = qkv(x, wq, wk, eps, 1, 4, True)
     _seen += 1
-    if _checked < 4:
+    if VERIFY_WARMUP and _checked < 4:
         expected, prior = reference(x, wq, wk, eps)
         for a, b in zip(values + saved, expected + prior, strict=True):
             if (a.shape != b.shape or a.stride() != b.stride() or a.dtype != b.dtype

@@ -4,6 +4,7 @@ import os
 import torch
 from collections import Counter
 from functools import lru_cache, wraps
+from qwen_runtime import VERIFY_WARMUP
 
 
 def layout(sizes, n_window):
@@ -68,7 +69,7 @@ def wrap_encoder(original, ops, stats, target='musa'):
             raise RuntimeError('Audio metadata modified in place')
         lengths, valid, cu = metadata
         padded = pack(input_features, width, chunks, copies)
-        if stats['checked'] < 2:
+        if VERIFY_WARMUP and stats['checked'] < 2:
             expected, lens = ops.chunk_and_pad_features(input_features, feature_lens, self.n_window)
             indices = ops.get_valid_indices(lens, self.n_window)
             sums = ops.get_audio_cu_seqlens(lens, feature_lens, self.n_window_infer, self.n_window)

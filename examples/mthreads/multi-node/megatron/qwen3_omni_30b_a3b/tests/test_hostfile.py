@@ -187,7 +187,8 @@ class HostfileTests(unittest.TestCase):
             'QWEN_SKIP_EMPTY_FOLD': '1',
             'QWEN_LAST_COMPACT': '1',
             'QWEN_LAST_SPARSE_BWD': '1',
-            'QWEN_CHECK_SMALL_EXPERTS': '128',
+            'QWEN_CHECK_SMALL_EXPERTS': '0',
+            'QWEN_VERIFY_WARMUP': '0',
             'QWEN_CROSS_ENTROPY_IMPL': 'te',
             'QWEN_WEIGHTED_SWIGLU': '1',
             'QWEN_FC2_REPLAY': '1',
@@ -205,6 +206,28 @@ class HostfileTests(unittest.TestCase):
         self.assertEqual(len(checks), 2)
         for call in checks:
             self.assertEqual({k: call['settings'][k] for k in expected}, expected)
+
+    def test_opt_in_warmup_checks(self):
+        result = self.launch('--check', QWEN_VERIFY_WARMUP='1')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(self.calls()), 2)
+        for call in self.calls():
+            self.assertEqual(call['settings']['QWEN_VERIFY_WARMUP'], '1')
+            self.assertEqual(call['settings']['QWEN_CHECK_SMALL_EXPERTS'], '128')
+
+    def test_disabled_warmup_overrides_stale_expert_limit(self):
+        result = self.launch('--check', QWEN_VERIFY_WARMUP='0', QWEN_CHECK_SMALL_EXPERTS='128')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(self.calls()), 2)
+        for call in self.calls():
+            self.assertEqual(call['settings']['QWEN_CHECK_SMALL_EXPERTS'], '0')
+            for feature in ('TE_SMALL_EXPERTS', 'PROMOTE_WARMUP', 'JOINT_FA', 'SLOT_BALANCE', 'STAGED_RETURN'):
+                self.assertEqual(call['settings']['QWEN_' + feature], '1')
+
+    def test_reject_invalid_warmup_flag(self):
+        result = self.launch('--dry-run', QWEN_VERIFY_WARMUP='2')
+        self.assertEqual(result.returncode, 2)
+        self.assertIn('QWEN_VERIFY_WARMUP', result.stderr)
 
     def test_disable_combined_defaults(self):
         result = self.launch('--check', OMNI_BF16_DELIVERY='0')

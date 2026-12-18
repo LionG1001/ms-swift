@@ -4,6 +4,7 @@ import atexit
 import os
 import torch
 from functools import wraps
+from qwen_runtime import VERIFY_WARMUP
 
 
 def _supported(q, k, v, dropout_p, causal, window_size, softcap, alibi_slopes, return_softmax):
@@ -112,7 +113,7 @@ def _install_head_view():
                         for x in tensors)):
             return original(self, *tensors, *args, **kwargs)
         result = candidate(self, *tensors, *args, **kwargs)
-        if not hits:
+        if VERIFY_WARMUP and not hits:
             with torch.no_grad():
                 ref = original(self, *tensors, *args, **kwargs)
                 if not torch.equal(ref.contiguous().view(torch.int16), result.contiguous().view(torch.int16)):

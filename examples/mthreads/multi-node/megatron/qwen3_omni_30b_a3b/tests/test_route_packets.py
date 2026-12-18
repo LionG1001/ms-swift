@@ -12,6 +12,7 @@ with patch.dict(sys.modules, {'qwen_compact_permutation': Mock()}):
     import qwen_local_route_packets as route
 
 
+@patch.object(route, 'VERIFY_WARMUP', True)
 class PacketTests(unittest.TestCase):
 
     def transaction(self, ipc, *, faulty=None, checks=0):

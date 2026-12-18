@@ -1,12 +1,12 @@
 """Overlap the router VJP with EP4 input gradient folding. No global gradient queue."""
 import atexit
-from collections import Counter
-from functools import wraps
 import os
-
 import torch
 import triton
 import triton.language as tl
+from collections import Counter
+from functools import wraps
+from qwen_runtime import VERIFY_WARMUP
 
 
 @triton.jit
@@ -99,7 +99,7 @@ def run(arena, state, order, mapping, mask, dy, dp):
     dy = dy.contiguous()
     dp = dp.contiguous()
     ref = None
-    if _counts['checked'] < 8:
+    if VERIFY_WARMUP and _counts['checked'] < 8:
         ref, packed = arena.fold(mapping, dy, dp, order=order)
         arena.fold_calls[1] -= 1
         prob = torch.empty_like(mask, dtype=dp.dtype)

@@ -11,6 +11,7 @@ with patch.dict(sys.modules, {'qwen_compact_permutation': Mock()}):
     import qwen_ep_fanout as peer
 
 
+@patch.object(peer, 'VERIFY_WARMUP', True)
 class NonemptyFoldTests(unittest.TestCase):
 
     def setUp(self):
@@ -79,3 +80,13 @@ class NonemptyFoldTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'mismatch'):
                 self.call(self.bad == 'packed')
         self.assertEqual(self.arena.fold_checks, [0, 0])
+
+    def test_no_extra_epoch_without_verification(self):
+        with patch.object(peer, 'VERIFY_WARMUP', False):
+            for _ in range(4):
+                self.call()
+                self.call(True)
+        self.assertEqual(self.arena.fold_checks, [0, 0])
+        self.assertEqual(self.arena.fold_calls, [4, 4])
+        self.assertEqual(self.arena.lib.fold_nonempty.call_count, 8)
+        self.arena.lib.fold_rows.assert_not_called()
