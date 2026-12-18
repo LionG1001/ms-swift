@@ -1,5 +1,6 @@
-// Two independent EP4 groups share eight links' endpoints. A GPU owns the first
-// half of its arena. The other group uses the second half as passive storage.
+// Two independent EP4 groups share eight cards. Each optional fold exchange
+// occupies a separate region beyond the original 64 MiB fanout buffer.
+#include <musa_bf16.h>
 #include <musa_runtime.h>
 
 #include <cstdint>
@@ -20,6 +21,7 @@ struct Remote {
 };
 struct State {
     int rank;
+    int capacity;
     unsigned epoch;
     Remote peers;
 };
@@ -39,8 +41,7 @@ __global__ void publish_rows(Remote p, int rank, const uint4* x) {
         src += (direct + ((peer + lane) % width) * stripe) * cols;
         dst = p.box[width - (rank - lane) + peer] + (direct + lane * stripe) * cols;
     }
-    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < count * cols; i += gridDim.x * blockDim.x)
-        dst[i] = src[i];
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < count * cols; i += gridDim.x * blockDim.x) dst[i] = src[i];
 }
 
 __global__ void wait_group(Remote p, int rank, unsigned epoch, bool ready) {
@@ -94,13 +95,92 @@ __global__ void scatter(Remote p, int first, int lane, const int64_t* index, con
         }
     }
 }
+
+// Source and destination each own a different phase of the exchange.
+// Within a phase all ranks use the same stripe assignment.
+constexpr int push = 6, relay = 6, bands = 16, stripe_rows = rows / bands / width;
+constexpr int relay_rows = relay * stripe_rows;
+constexpr int extra = width * rows + width * (width - 1) * relay_rows;
+
+struct alignas(16) Pack {
+    __mt_bfloat162_raw pair[4];
+};
+
+__device__ inline uint4* address(const Remote& p, int first, int src, int dst, int row) {
+    int band = row % bands;
+    if (src == dst || band < push) return p.box[first + dst] + (src * rows + row) * cols;
+    if (band >= push + relay) return p.box[first + src] + (dst * rows + row) * cols;
+    // Give each directed nonlocal pair a private slot on every relay.
+    int via = (src + dst + row / bands) % width;
+    int slot = src * (width - 1) + dst - int(dst > src);
+    int offset = slot * relay_rows + (band - push) * stripe_rows + row / (bands * width);
+    return p.box[width - first + via] + (width * rows + offset) * cols;
+}
+
+__global__ void collect(Remote p, int rank, const int64_t* index, const uint4* input, const uint16_t* dp,
+                        uint16_t* packed) {
+    int lane = rank % width, first = rank - lane;
+    for (int pos = blockIdx.x; pos < width * rows; pos += gridDim.x) {
+        int dest = (pos + lane) % width;
+        int row = pos / width;
+        int token = dest * rows + row;
+        const auto* map = index + slots * token;
+        auto* slot = address(p, first, lane, dest, row);
+        // Match TE's local FP32 accumulation in expert order, including an
+        // explicit zero write for tokens with no matching local expert.
+        float2 acc[4] = {};
+#pragma unroll
+        for (int j = 0; j < slots; ++j) {
+            int target = map[j];
+            if (target < 0) break;
+            auto data = __builtin_bit_cast(Pack, input[target * cols + threadIdx.x]);
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                auto v = __bfloat1622float2(data.pair[k]);
+                acc[k].x += v.x;
+                acc[k].y += v.y;
+            }
+        }
+        Pack result{};
+#pragma unroll
+        for (int k = 0; k < 4; ++k)
+            result.pair[k] = static_cast<__mt_bfloat162_raw>(__floats2bfloat162_rn(acc[k].x, acc[k].y));
+        slot[threadIdx.x] = __builtin_bit_cast(uint4, result);
+        if (dp && threadIdx.x < slots) {
+            int target = map[threadIdx.x];
+            packed[token * slots + threadIdx.x] = target >= 0 ? dp[target] : 0;
+        }
+    }
+}
+
+__global__ void final_sum(Remote p, int rank, const uint8_t* order, uint4* y) {
+    int dest = rank % width, first = rank - dest;
+    for (int row = blockIdx.x; row < rows; row += gridDim.x) {
+        int mask = order[row];
+        Pack data[4];
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            int src = (mask >> (2 * k)) & 3;
+            data[k] = __builtin_bit_cast(Pack, address(p, first, src, dest, row)[threadIdx.x]);
+        }
+        Pack result{};
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            __mt_bfloat162 value = data[0].pair[k];
+#pragma unroll
+            for (int j = 1; j < 4; ++j) value = __hadd2(value, __mt_bfloat162(data[j].pair[k]));
+            result.pair[k] = static_cast<__mt_bfloat162_raw>(value);
+        }
+        y[row * cols + threadIdx.x] = __builtin_bit_cast(uint4, result);
+    }
+}
 }  // namespace
 
 extern "C" size_t handle_size() { return sizeof(musaIpcMemHandle_t); }
 extern "C" const char* fanout_error(int code) {
     return code == bad ? "Invalid fanout device, shape, epoch or topology" : musaGetErrorString(musaError_t(code));
 }
-extern "C" int create_arena(State** state, int rank, void* handle) {
+extern "C" int create_arena(State** state, int rank, int fold, void* handle) {
     int device = -1;
     TRY(musaGetDevice(&device));
     if (rank < 0 || rank >= cards || rank != device) return bad;
@@ -108,9 +188,10 @@ extern "C" int create_arena(State** state, int rank, void* handle) {
     if (!s) return bad;
     *state = s;
     s->rank = rank;
+    s->capacity = rows + (fold ? extra : 0);
     auto& p = s->peers;
-    TRY(musaMalloc(&p.box[rank], rows * cols * sizeof(uint4) + sizeof(Signals)));
-    p.flags[rank] = reinterpret_cast<Signals*>(p.box[rank] + rows * cols);
+    TRY(musaMalloc(&p.box[rank], s->capacity * cols * sizeof(uint4) + sizeof(Signals)));
+    p.flags[rank] = reinterpret_cast<Signals*>(p.box[rank] + s->capacity * cols);
     TRY(musaMemset(p.flags[rank], 0, sizeof(Signals)));
     TRY(musaDeviceSynchronize());
     musaIpcMemHandle_t token{};
@@ -129,7 +210,7 @@ extern "C" int connect_arena(State* s, const char* handles) {
             void* ptr = nullptr;
             TRY(musaIpcOpenMemHandle(&ptr, token, musaIpcMemLazyEnablePeerAccess));
             s->peers.box[i] = static_cast<uint4*>(ptr);
-            s->peers.flags[i] = reinterpret_cast<Signals*>(s->peers.box[i] + rows * cols);
+            s->peers.flags[i] = reinterpret_cast<Signals*>(s->peers.box[i] + s->capacity * cols);
         }
     return 0;
 }
@@ -156,6 +237,24 @@ extern "C" int consume(State* s, const int64_t* idx, const uint16_t* probs, uint
         TRY(musaGetLastError());
     }
     signal<<<1, 1, 0, stream>>>(&s->peers.flags[s->rank]->consumed, s->epoch);
+    return musaGetLastError();
+}
+extern "C" int fold_rows(State* s, const int64_t* idx, const uint4* x, const uint16_t* dp, uint16_t* packed,
+                         const uint8_t* order, uint4* y, int n, musaStream_t stream) {
+    if (s->capacity != rows + extra || !order || !idx || !y || n < 0 || n > rows * width * slots ||
+        (n && (!x || uintptr_t(x) % 16)) || (dp && !packed) || s->epoch == UINT32_MAX)
+        return bad;
+    Remote p = s->peers;
+    for (auto& ptr : p.box) ptr += rows * cols;
+    if (s->epoch) wait_group<<<1, 1, 0, stream>>>(p, s->rank, s->epoch, false);
+    ++s->epoch;
+    collect<<<480, cols, 0, stream>>>(p, s->rank, idx, x, dp, packed);
+    TRY(musaGetLastError());
+    signal<<<1, 1, 0, stream>>>(&p.flags[s->rank]->ready, s->epoch);
+    wait_group<<<1, 1, 0, stream>>>(p, s->rank, s->epoch, true);
+    final_sum<<<480, cols, 0, stream>>>(p, s->rank, order, y);
+    TRY(musaGetLastError());
+    signal<<<1, 1, 0, stream>>>(&p.flags[s->rank]->consumed, s->epoch);
     return musaGetLastError();
 }
 extern "C" int read_timeout(State* s, unsigned* epoch) {

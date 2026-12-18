@@ -190,6 +190,18 @@ exec /usr/bin/python3 "$@"
         self.assertFalse((root / 'source.sha256.pending').exists())
         self.assertNotEqual(self.run_script('launch.sh', MASTER_PORT='29870').returncode, 0)
 
+    def test_expert_forward_configuration(self):
+        for backend, message in [('unknown', 'must be te or mate'), ('mate', 'requires EP4')]:
+            result = self.run_script(
+                'launch.sh',
+                MASTER_PORT='29870',
+                TRIAL=f'bad_{backend}',
+                QWEN_EP_FANOUT='0',
+                QWEN_EXPERT_FORWARD=backend)
+            self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertIn(message, result.stderr)
+            self.assertFalse(self.exec_file.exists())
+
     def test_fanout_requires_compatible_dispatch(self):
         for index, option in enumerate(['MICRO_BATCH', 'QWEN_LOCAL_ROUTE_PACKETS', 'QWEN_COMPACT_PERMUTATION']):
             settings = dict(MICRO_BATCH='2', QWEN_LOCAL_ROUTE_PACKETS='1', QWEN_COMPACT_PERMUTATION='1')
