@@ -273,3 +273,77 @@ extern "C" int release_arena(State* s) {
     delete s;
     return 0;
 }
+
+// The first 2 MiB of each rank's direct publication region are private
+// to the corresponding EP4 group. Peer relays touch only the second half.
+// Reuse this address range *between* activation and fold exchanges.
+namespace {
+constexpr int ag_words = rows * slots * sizeof(int32_t) / sizeof(uint4);
+constexpr int rs_words = rows * slots * sizeof(uint16_t) / sizeof(uint4);
+static_assert(ag_words * width <= direct * cols);
+static_assert(rs_words * width <= direct * cols);
+
+template<bool reduce>
+__global__ void packet_send(Remote p, int rank, const uint4* input) {
+    const int peer = blockIdx.y;
+    const int n = reduce ? rs_words : ag_words;
+    auto* dst = p.box[rank] + (reduce ? peer * n : 0);
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x)
+        dst[i] = input[(reduce ? peer * n : 0) + i];
+}
+
+template<bool reduce>
+__global__ void packet_receive(Remote p, int rank, uint4* output) {
+    const int lane = rank % width;
+    const int peer = blockIdx.y;
+    const int n = reduce ? rs_words : ag_words;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
+        if constexpr (!reduce) {
+            auto* src = p.box[rank - lane + peer];
+            output[peer * n + i] = src[i];
+        } else {
+            // Each valid top-8 slot has exactly one owner. All other
+            // contributors are +0. Keep the three BF16 additions for -0.
+            Pack parts[width];
+#pragma unroll
+            for (int j = 0; j < width; ++j) {
+                auto* src = p.box[rank - lane + j] + lane * n;
+                parts[j] = __builtin_bit_cast(Pack, src[i]);
+            }
+            Pack result{};
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                __mt_bfloat162 v = parts[0].pair[k];
+#pragma unroll
+                for (int j = 1; j < width; ++j) v = __hadd2(v, __mt_bfloat162(parts[j].pair[k]));
+                result.pair[k] = static_cast<__mt_bfloat162_raw>(v);
+            }
+            output[i] = __builtin_bit_cast(uint4, result);
+        }
+    }
+}
+
+template<bool reduce>
+int exchange_packets(State* s, const uint4* input, uint4* output, musaStream_t stream) {
+    constexpr int blocks = 16;
+    auto& p = s->peers;
+    if (s->epoch) wait_group<<<1, 1, 0, stream>>>(p, s->rank, s->epoch, false);
+    ++s->epoch;
+    packet_send<reduce><<<dim3(blocks, reduce ? width : 1), 256, 0, stream>>>(
+        p, s->rank, input);
+    TRY(musaGetLastError());
+    signal<<<1, 1, 0, stream>>>(&p.flags[s->rank]->ready, s->epoch);
+    wait_group<<<1, 1, 0, stream>>>(p, s->rank, s->epoch, true);
+    packet_receive<reduce><<<dim3(blocks, reduce ? 1 : width), 256, 0, stream>>>(p,s->rank,output);
+    TRY(musaGetLastError());
+    signal<<<1, 1, 0, stream>>>(&p.flags[s->rank]->consumed, s->epoch);
+    return musaGetLastError();
+}
+}  // namespace
+
+extern "C" int route_packets(State* s, const uint4* input, uint4* output, int reduce, musaStream_t stream) {
+    if (!input || !output || uintptr_t(input) % 16 || uintptr_t(output) % 16 || s->epoch == UINT32_MAX) return bad;
+    if (reduce == 0) return exchange_packets<false>(s, input, output, stream);
+    if (reduce == 1) return exchange_packets<true>(s, input, output, stream);
+    return bad;
+}

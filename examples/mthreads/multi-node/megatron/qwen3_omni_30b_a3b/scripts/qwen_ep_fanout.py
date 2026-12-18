@@ -14,6 +14,7 @@ def _library(path):
         'fanout_error': (C.c_char_p, [integer]),
         'create_arena': (integer, [C.POINTER(ptr), integer, integer, ptr]),
         'connect_arena': (integer, [ptr, ptr]),
+        'route_packets': (integer, [ptr, ptr, ptr, integer, ptr]),
         'publish': (integer, [ptr, ptr, ptr]),
         'consume': (integer, [ptr, ptr, ptr, ptr, ptr, integer, ptr]),
         'fold_rows': (integer, [ptr, ptr, ptr, ptr, ptr, ptr, ptr, integer, ptr]),
@@ -75,6 +76,9 @@ class Fanout:
                 self.control = group
 
         self.fold_calls = [0, 0]
+        self.route_ipc = False
+        self.packet_calls = [0, 0]
+        self.packet_checks = [0, 0]
         self.order = _reduction_order(self.group, self.device)
         print(f'QWEN_EP_FOLD rank={self.rank} calibrated={self.order is not None}', flush=True)
         self.lib = _library(os.environ['QWEN_EP_FANOUT_LIBRARY'])
@@ -134,13 +138,31 @@ class Fanout:
             group is self.group and x.shape == (16384, 2048) and x.dtype == torch.bfloat16 and x.device == self.device
             and getattr(permutation, 'use_musa_kernel', None) is True)
         if self.enabled is None:
-            vote = x.new_tensor([int(supported)], dtype=torch.int32)
+            # All lanes must select the same transport, even if one requested a fallback.
+            requested = os.environ.get('QWEN_ROUTE_IPC') == '1'
+            vote = x.new_tensor([int(supported), int(requested)], dtype=torch.int32)
             dist.all_reduce(vote, op=dist.ReduceOp.MIN, group=self.group)
-            self.enabled = bool(vote.item())
+            supported_all, requested_all = vote.tolist()
+            self.enabled = bool(supported_all)
+            self.route_ipc = self.enabled and bool(requested_all)
             print(f'QWEN_EP_FANOUT rank={self.rank} active={self.enabled}', flush=True)
         if self.enabled and not supported:
             raise RuntimeError('EP4 fanout requires a fixed layout throughout training')
         return self.enabled
+
+    def packets(self, x, y, *, reduce):
+        dtype = torch.bfloat16 if reduce else torch.int32
+        src, dst = (65536, 16384) if reduce else (16384, 65536)
+        if (self.writer is not None or x.shape != (src, 8) or y.shape != (dst, 8)
+                or any(t.device != self.device or t.dtype != dtype or not t.is_contiguous() for t in (x, y))):
+            raise RuntimeError('Invalid EP route packet buffers or pending publish')
+        stream = torch.musa.current_stream(self.device)
+        if self.last_stream is not None and self.last_stream != stream.musa_stream:
+            stream.wait_event(self.done)
+        self.check(self.lib.route_packets(self.handle, x.data_ptr(), y.data_ptr(), int(reduce), stream.musa_stream))
+        self.done.record(stream)
+        self.last_stream = stream.musa_stream
+        self.packet_calls[int(reduce)] += 1
 
     def publish(self, x):
         stream = torch.musa.current_stream(self.device)
@@ -210,6 +232,8 @@ class Fanout:
         if self.order is not None:
             print(
                 f'QWEN_EP_FOLD rank={self.rank} forward={self.fold_calls[0]} backward={self.fold_calls[1]}', flush=True)
+        if any(self.packet_calls):
+            print(f'QWEN_ROUTE_IPC rank={self.rank} calls={self.packet_calls} checks={self.packet_checks}', flush=True)
         del self.dispatcher._qwen_fanout
         torch.musa.synchronize(self.device)
         self.check_completion()

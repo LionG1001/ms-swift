@@ -90,11 +90,22 @@ def restore_grad(packets, grad):
 class LocalRoutes(torch.autograd.Function):
 
     @staticmethod
-    def forward(ctx, route, probs, lookup, group):
+    def forward(ctx, route, probs, lookup, group, arena):
         packets = pack_metadata(route, probs)
         ep = dist.get_world_size(group)
         gathered = packets.new_empty((packets.shape[0] * ep, 8))
-        dist.all_gather_into_tensor(gathered, packets, group=group)
+        ctx.arena = arena
+        if arena is None:
+            dist.all_gather_into_tensor(gathered, packets, group=group)
+        else:
+            arena.packets(packets, gathered, reduce=False)
+            if arena.packet_checks[0] < 32:
+                ref = torch.empty_like(gathered)
+                dist.all_gather_into_tensor(ref, packets, group=group)
+                if not torch.equal(gathered, ref):
+                    raise RuntimeError('Active expert packet mismatch')
+                arena.check_completion()
+                arena.packet_checks[0] += 1
         mask, local_probs = unpack_local(gathered, lookup)
         ctx.save_for_backward(gathered, lookup)
         ctx.group = group
@@ -108,8 +119,19 @@ class LocalRoutes(torch.autograd.Function):
         packed = pack_local_grad(packets, lookup, dprobs)
         own_packets = packets[ctx.slice]
         selected = packed.new_empty(own_packets.shape)
-        dist.reduce_scatter_tensor(selected, packed, group=ctx.group)
-        return None, restore_grad(own_packets, selected), None, None
+        arena = ctx.arena
+        if arena is None:
+            dist.reduce_scatter_tensor(selected, packed, group=ctx.group)
+        else:
+            arena.packets(packed, selected, reduce=True)
+            if arena.packet_checks[1] < 32:
+                ref = torch.empty_like(selected)
+                dist.reduce_scatter_tensor(ref, packed, group=ctx.group)
+                if not torch.equal(selected.view(torch.int16), ref.view(torch.int16)):
+                    raise RuntimeError('Probability gradient packet mismatch')
+                arena.check_completion()
+                arena.packet_checks[1] += 1
+        return None, restore_grad(own_packets, selected), None, None, None
 
 
 def install(cls, gather, *, keep_splits=False):
@@ -141,8 +163,15 @@ def install(cls, gather, *, keep_splits=False):
                 columns[expert] = index
             cached = (ids, torch.tensor(columns, device=device, dtype=torch.int32))
             self._qwen_packet_lookup = cached
+        # Activate only after a successful EP4 vote. Preserve this decision on
+        # the autograd context so that the first two backwards still use MCCL
+        # unless their corresponding forward was recomputed.
+        peer = getattr(self, '_qwen_fanout', None)
+        use_ipc = peer is not None and peer.route_ipc
+        if use_ipc and (self.tp_ep_group is not peer.group or probs.shape[0] != 16384):
+            raise RuntimeError('EP4 packet topology or size changed after voting')
         local_map, local_probs = LocalRoutes.apply(self.routing_map.contiguous(), probs.contiguous(), cached[1],
-                                                   self.tp_ep_group)
+                                                   self.tp_ep_group, peer if use_ipc else None)
         self.routing_map = None
         if device not in streams:
             streams[device] = torch.musa.Stream(device=device)
