@@ -90,6 +90,9 @@ class Fanout:
         self.last_stream = None
         self.writer = None
         self.calls = [0, 0]
+        self.early_map = os.environ.get('QWEN_EARLY_MAP') == '1'
+        self.pending_map = None
+        self.early_hits = 0
         self.warmup = True
         self.enabled = None
         self.dispatcher = MoEAllGatherTokenDispatcher
@@ -119,6 +122,25 @@ class Fanout:
         if self.enabled and not supported:
             raise RuntimeError('EP4 fanout requires a fixed layout throughout training')
         return self.enabled
+
+    def prepare_mapping(self, mask, probs, counts, reverse):
+        if self.pending_map is not None or self.writer is None:
+            raise RuntimeError('Expected one mapping per EP4 publication')
+        index, packed = compact.build_mapping(mask, probs, reverse, counts=counts)
+        ready = torch.musa.current_stream(self.device).record_event()
+        self.pending_map = (mask.data_ptr(), probs.data_ptr(), index, packed, ready)
+
+    def take_mapping(self, mask, probs):
+        if self.pending_map is None or self.pending_map[:2] != (mask.data_ptr(), probs.data_ptr()):
+            raise RuntimeError('Unexpected EP4 mapping inputs')
+        _, _, index, packed, ready = self.pending_map
+        self.pending_map = None
+        stream = torch.musa.current_stream(self.device)
+        stream.wait_event(ready)
+        index.record_stream(stream)
+        packed.record_stream(stream)
+        self.early_hits += 1
+        return index, packed
 
     def publish(self, x):
         stream = torch.musa.current_stream(self.device)
@@ -196,6 +218,8 @@ class Fanout:
         dist.barrier(group=self.control)
         self.check(self.lib.release_arena(self.handle))
         dist.destroy_process_group(self.control)
+        if self.early_map:
+            print(f'QWEN_EARLY_MAP rank={self.rank} hits={self.early_hits}', flush=True)
         print(f'QWEN_EP_FANOUT rank={self.rank} forward={self.calls[0]} backward={self.calls[1]}', flush=True)
 
 
@@ -204,7 +228,10 @@ class FromPeers(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, mask, probs, rows, layout):
         arena, reverse = layout
-        index, packed = compact.build_mapping(mask, probs, reverse)
+        if arena.early_map:
+            index, packed = arena.take_mapping(mask, probs)
+        else:
+            index, packed = compact.build_mapping(mask, probs, reverse)
         y, p = arena.fanout(index, rows, packed)
         transposed = index.T.contiguous()
         ctx.group = arena.group

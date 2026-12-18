@@ -49,12 +49,20 @@ def _unpack_grad(mask, compact, dense, tokens, TILE: tl.constexpr):
     tl.store(dense + pos, values, valid)
 
 
-def build_mapping(mask, probs, reverse=False):
+def block_counts(mask, reverse=False):
+    tokens = mask.shape[0]
+    blocks = triton.cdiv(tokens, 64)
+    counts = torch.empty((32, blocks), device=mask.device, dtype=torch.int32)
+    _block_counts[(blocks, 32)](mask, counts, tokens, blocks, 64, reverse)
+    return counts
+
+
+def build_mapping(mask, probs, reverse=False, *, counts=None):
     tokens = mask.shape[0]
     tile = 64
     blocks = triton.cdiv(tokens, tile)
-    counts = torch.empty((32, blocks), device=mask.device, dtype=torch.int32)
-    _block_counts[(blocks, 32)](mask, counts, tokens, blocks, tile, reverse)
+    if counts is None:
+        counts = block_counts(mask, reverse)
     prefix = torch.cumsum(counts.flatten(), dim=0, dtype=torch.int32)
     mapping = torch.full((tokens, 8), -1, device=mask.device, dtype=torch.int64)
     packed_probs = torch.empty((tokens, 8), device=mask.device, dtype=probs.dtype)
