@@ -55,7 +55,12 @@ class FlatQKNorm(torch.autograd.Function):
         # Keeping even one narrow view of V would retain the entire 160 MiB projection.
         ctx.save_for_backward(q, k, wq, wk, iq, ik)
         ctx.shape = packed.shape
-        return out_q.view(seq, batch, 32, 128), out_k.view(seq, batch, 4, 128), v.contiguous()
+        # Match the K strides expected by TE's disjoint Q/K/V layout check.
+        if os.environ.get('QWEN_MROPE_BATCH_FIRST') == '1':
+            v = v.transpose(0, 1).contiguous().transpose(0, 1)
+        else:
+            v = v.contiguous()
+        return out_q.view(seq, batch, 32, 128), out_k.view(seq, batch, 4, 128), v
 
     @staticmethod
     def backward(ctx, dq, dk, dv):

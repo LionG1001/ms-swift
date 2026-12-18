@@ -145,6 +145,7 @@ def _rotate_grouped_heads(
     head_tile: tl.constexpr,
     backward: tl.constexpr,
     interpreter: tl.constexpr,
+    batch_first: tl.constexpr,
 ):
     token = tl.program_id(0) * token_tile + tl.arange(0, token_tile)
     head = tl.program_id(1) * head_tile + tl.arange(0, head_tile)
@@ -172,6 +173,8 @@ def _rotate_grouped_heads(
         backward,
         interpreter,
     )
+    if batch_first:
+        token = (token % batch) * (tokens // batch) + token // batch
     target = (token[:, None, None] * heads + head[None, :, None]) * (2 * half) + dim[None, None, :]
     tl.store(output + target, result_left, mask)
     tl.store(output + target + half, result_right, mask)
@@ -179,8 +182,12 @@ def _rotate_grouped_heads(
 
 def rotate_pairs(source, cos, sin, block, *, backward=False):
     _, batch, heads, width = source.shape
-    output = source.new_empty(source.shape)
     if block == 2048 and width == 128 and heads in (4, 32) and source.device.type == 'musa':
+        batch_first = not backward and os.environ.get('QWEN_MROPE_BATCH_FIRST') == '1'
+        if batch_first:
+            output = source.new_empty((batch, source.shape[0], heads, width)).transpose(0, 1)
+        else:
+            output = source.new_empty(source.shape)
         tokens = source.shape[0] * batch
         token_tile, head_tile = (4, 8) if heads == 32 else (8, 4)
         _rotate_grouped_heads[(triton.cdiv(tokens, token_tile), triton.cdiv(heads, head_tile))](
@@ -197,10 +204,12 @@ def rotate_pairs(source, cos, sin, block, *, backward=False):
             head_tile,
             backward,
             False,
+            batch_first,
             num_warps=8,
             enable_fp_fusion=False,
         )
         return output
+    output = source.new_empty(source.shape)
     size = source.numel() // 2
     _rotate_pairs[(triton.cdiv(size, block), )](
         source,
@@ -248,6 +257,9 @@ def install():
     counts = Counter()
     paired = os.environ.get('QWEN_MROPE_PAIRED', '0') == '1'
     paired_block = int(os.environ.get('QWEN_MROPE_PAIRED_BLOCK', '1024'))
+    batch_first = os.environ.get('QWEN_MROPE_BATCH_FIRST') == '1'
+    if batch_first and (not paired or paired_block != 2048):
+        raise ValueError('Batch-first storage requires paired RoPE with block 2048 and flat Q/K backward')
     if paired and paired_block not in (1024, 2048):
         raise ValueError('Paired mRoPE supports tile sizes 1024 and 2048')
     if paired:
@@ -303,6 +315,8 @@ def install():
                     counts['paired'] += 1
                     if paired_block == 2048 and t.shape[2] in (4, 32):
                         counts['grouped_heads'] += 1
+                        if batch_first:
+                            counts['batch_first'] += 1
                     return PairedMRoPE.apply(t, *tables, paired_block)
                 return MRoPE.apply(t, *tables)
 
