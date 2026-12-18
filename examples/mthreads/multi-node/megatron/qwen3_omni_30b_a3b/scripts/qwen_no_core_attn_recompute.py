@@ -13,6 +13,9 @@ def install_audio_options():
         from qwen_audio_qkv import install as install_packed_qkv
 
         install_packed_qkv()
+    if os.environ.get('QWEN_AUDIO_BOUNDARIES') == '1':
+        from qwen_audio_boundaries import install as install_boundaries
+        install_boundaries()
     retained = int(os.environ.get('QWEN_AUDIO_NO_CHECKPOINT_LAYERS', '0'))
     conv_chunk_size = int(os.environ.get('QWEN_AUDIO_CONV_CHUNK_SIZE', '0'))
     if retained == 0 and conv_chunk_size == 0:
