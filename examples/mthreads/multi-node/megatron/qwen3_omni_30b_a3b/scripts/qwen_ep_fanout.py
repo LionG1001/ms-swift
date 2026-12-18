@@ -12,10 +12,11 @@ def _library(path):
     signatures = {
         'handle_size': (C.c_size_t, []),
         'fanout_error': (C.c_char_p, [integer]),
-        'create_arena': (integer, [C.POINTER(ptr), integer, ptr]),
+        'create_arena': (integer, [C.POINTER(ptr), integer, integer, ptr]),
         'connect_arena': (integer, [ptr, ptr]),
         'publish': (integer, [ptr, ptr, ptr]),
         'consume': (integer, [ptr, ptr, ptr, ptr, ptr, integer, ptr]),
+        'fold_rows': (integer, [ptr, ptr, ptr, ptr, ptr, ptr, ptr, integer, ptr]),
         'read_timeout': (integer, [ptr, C.POINTER(C.c_uint)]),
         'disconnect_arena': (integer, [ptr]),
         'release_arena': (integer, [ptr]),
@@ -24,6 +25,34 @@ def _library(path):
         fn = getattr(lib, name)
         fn.restype, fn.argtypes = result, params
     return lib
+
+
+def _reduction_order(group, device):
+    """Identify the row-wise BF16 sum chain of this EP group's native collective."""
+    from itertools import combinations
+
+    lane = dist.get_rank(group)
+    others = [i for i in range(4) if i != lane]
+    # Private CPU RNG. Do not advance any of the model's random streams.
+    gen = torch.Generator(device='cpu').manual_seed(22531)
+    x = torch.randn((4, 2048), dtype=torch.float32, device='cpu', generator=gen).bfloat16()
+    data = x[lane].to(device).expand(65536, -1).contiguous()
+    result = data.new_empty((16384, 2048))
+    dist.reduce_scatter_tensor(result, data, group=group)
+    words = result.cpu().view(torch.int16)
+    # In a ring, the owner is the last addend. Validate every element and
+    # reject ambiguous rows or other accumulation algorithms for the whole group.
+    matches = torch.zeros(16384, device='cpu', dtype=torch.int32)
+    order = torch.zeros_like(matches, dtype=torch.uint8)
+    for a, b in combinations(others, 2):
+        c, = [i for i in others if i != a and i != b]
+        expected = ((x[a] + x[b]) + x[c]) + x[lane]
+        selected = (words == expected.view(torch.int16)).all(dim=1)
+        matches += selected
+        order[selected] = a | (b << 2) | (c << 4) | (lane << 6)
+    valid = (matches == 1).all().int().reshape(1).to(device)
+    dist.all_reduce(valid, op=dist.ReduceOp.MIN, group=group)
+    return order.to(device) if valid.item() else None
 
 
 class Fanout:
@@ -45,10 +74,13 @@ class Fanout:
             if start <= self.rank < start + 8:
                 self.control = group
 
+        self.fold_calls = [0, 0]
+        self.order = _reduction_order(self.group, self.device)
+        print(f'QWEN_EP_FOLD rank={self.rank} calibrated={self.order is not None}', flush=True)
         self.lib = _library(os.environ['QWEN_EP_FANOUT_LIBRARY'])
         self.handle = C.c_void_p()
         token = C.create_string_buffer(self.lib.handle_size())
-        self.check(self.lib.create_arena(C.byref(self.handle), device, token))
+        self.check(self.lib.create_arena(C.byref(self.handle), device, 1, token))
         peers = [None] * 8
         dist.all_gather_object(peers, (device, token.raw), group=self.control)
         if [p[0] for p in peers] != list(range(8)):
@@ -121,6 +153,31 @@ class Fanout:
         self.calls[int(probs is None)] += 1
         return output, weights
 
+    def fold(self, index, x, dp=None):
+        stream = torch.musa.current_stream(self.device)
+        if (self.order is None or self.writer is not None or x.ndim != 2 or x.shape[1] != 2048
+                or x.dtype != torch.bfloat16 or x.device != self.device or index.shape != (65536, 8)
+                or index.dtype != torch.int64 or not index.is_contiguous() or index.device != self.device):
+            raise RuntimeError('Unexpected EP4 reduction state or buffer')
+        x = x.contiguous()
+        packed = None
+        if dp is not None:
+            if dp.shape != (x.shape[0], ) or dp.dtype != x.dtype or dp.device != self.device:
+                raise ValueError('Unexpected EP4 probability gradient')
+            dp = dp.contiguous()
+            packed = dp.new_empty(index.shape)
+        y = x.new_empty((16384, 2048))
+        if self.last_stream is not None and stream.musa_stream != self.last_stream:
+            stream.wait_event(self.done)
+        self.check(
+            self.lib.fold_rows(self.handle, index.data_ptr(), x.data_ptr(),
+                               None if dp is None else dp.data_ptr(), None if packed is None else packed.data_ptr(),
+                               self.order.data_ptr(), y.data_ptr(), x.shape[0], stream.musa_stream))
+        self.done.record(stream)
+        self.last_stream = stream.musa_stream
+        self.fold_calls[int(dp is not None)] += 1
+        return y, packed
+
     def check_completion(self):
         epoch = C.c_uint()
         self.check(self.lib.read_timeout(self.handle, C.byref(epoch)))
@@ -128,6 +185,9 @@ class Fanout:
             raise TimeoutError(f'EP4 peer timeout at exchange {epoch.value}')
 
     def close(self):
+        if self.order is not None:
+            print(
+                f'QWEN_EP_FOLD rank={self.rank} forward={self.fold_calls[0]} backward={self.fold_calls[1]}', flush=True)
         del self.dispatcher._qwen_fanout
         torch.musa.synchronize(self.device)
         self.check_completion()
@@ -142,13 +202,15 @@ class Fanout:
 class FromPeers(torch.autograd.Function):
 
     @staticmethod
-    def forward(ctx, x, mask, probs, rows, arena):
-        index, packed = compact.build_mapping(mask, probs)
+    def forward(ctx, x, mask, probs, rows, layout):
+        arena, reverse = layout
+        index, packed = compact.build_mapping(mask, probs, reverse)
         y, p = arena.fanout(index, rows, packed)
         transposed = index.T.contiguous()
         ctx.group = arena.group
         ctx.mark_non_differentiable(index, transposed)
-        ctx.save_for_backward(transposed, mask)
+        ctx.arena = arena
+        ctx.save_for_backward(index if arena.order is not None else transposed, mask)
         return y, p, index, transposed
 
     @staticmethod
@@ -157,6 +219,11 @@ class FromPeers(torch.autograd.Function):
         # ReduceScatter order. Even an empty expert rank must participate.
         mapping, mask = ctx.saved_tensors
         tokens = mask.shape[0]
+        if ctx.arena.order is not None:
+            local, packed = ctx.arena.fold(mapping, dy, dp)
+            dense = dp.new_empty(mask.shape)
+            compact._unpack_grad[((tokens + 63) // 64, )](mask, packed, dense, tokens, 64)
+            return local, None, dense, None, None
         if dy.numel():
             gathered, dense = compact.unpack_gradients(mapping, mask, dy, dp)
         else:
@@ -174,6 +241,8 @@ class ToPeers(torch.autograd.Function):
         ctx.save_for_backward(index)
         ctx.arena = arena
         ctx.rows = x.shape[0]
+        if arena.order is not None:
+            return arena.fold(index, x)[0]
         if ctx.rows:
             restored = unpermute(dispatcher, x)
         else:
